@@ -37,4 +37,7 @@ compile_commands.json
 # AI
 .codebase-memory/
 .codegraph/
+AGENTS.local.md
+README.local.md
+LESSONS.local.md
 

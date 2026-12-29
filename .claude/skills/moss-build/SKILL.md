@@ -10,7 +10,8 @@ Build → Run → Test — always in this order.
 Build with CMake presets; run and test from the build's artifact manifest (build/<preset>/moss-artifacts.json).
 ```
 
-Moss targets 3 architectures (ARM64, x64, RISC-V 64) × 3 build types (debug, release, relwithdebinfo) = 9 presets. Each workflow preset configures, builds, and runs CTest, which boots the validation kernel in QEMU. CMake, Ninja and CTest come from the uv dev group, so run them through `uv run`.
+三架构有 9 个常规工作流，另有 3 个显式选择的 coverage 工作流。每个工作流依次配置、构建、运行 CTest，
+只有测试阶段需要 QEMU。CMake、Ninja 和 CTest 由 uv 管理。修改构建或测试注册前查[构建规则](../../../cmake/AGENTS.md)。
 
 ## Step 1 — Build
 
@@ -20,16 +21,19 @@ Pick the right command based on scope:
 |------|---------|
 | Build one preset (fastest, no QEMU) | `uv run cmake --preset arm64-debug && uv run cmake --build --preset arm64-debug` |
 | One preset: configure + build + CTest | `uv run cmake --workflow --preset arm64-debug` |
-| All 9 workflows, run concurrently | `uv run build.py` |
+| 并行运行 9 个常规工作流 | `uv run build.py` |
+| 显式运行覆盖率工作流 | `uv run cmake --workflow --preset arm64-coverage` |
 | Limit concurrent workflows | `uv run build.py -j 2` |
 | One architecture, all build types | `uv run build.py --arch arm64` |
 | One build type, all architectures | `uv run build.py --build-type debug` |
 | One specific workflow | `uv run build.py --preset x64-release` |
-| Clean before building | `uv run build.py --clean` |
+| 预览清理范围（`--clean` 会删除整个 `build/` 和 `install/`，含交接记录） | `uv run build.py --clean --dry-run` |
 | Preview what would build | `uv run build.py --dry-run` |
 | List available presets | `uv run cmake --list-presets workflow` |
 
-Presets are `{arm64,x64,riscv64}-{debug,release,relwithdebinfo}`, e.g. `arm64-debug`, `x64-release`, `riscv64-relwithdebinfo`. Each builds into `build/<preset>`, and its test preset is `<preset>-test`. Configuring without a preset is a fatal error. After the first configure, `uv run cmake --build --preset <preset>` alone is enough.
+必须通过 preset 配置：`{arm64,x64,riscv64}-{debug,release,relwithdebinfo,coverage}`。
+默认输出在 `build/<preset>/`，测试 preset 为 `<preset>-test`。配置后用 `uv run cmake --build --preset <preset>` 增量构建。
+`uv run build.py` 的架构和构建类型筛选不包含 coverage；需要时用 `--preset <arch>-coverage`。
 
 The project uses `-Weverything -Werror` — every warning is a build failure. Fix all warnings before proceeding.
 
@@ -47,22 +51,28 @@ uv run qemu.py --manifest build/arm64-debug/moss-artifacts.json --dry-run       
 
 Other options: `--machine`, `--cpu`, `--dtb`, `--timeout <seconds>`, `--qemu <executable>`. Extra QEMU arguments go after `--`. The console multiplexes the serial port and the QEMU monitor: `Ctrl-a c` toggles the monitor, `Ctrl-a x` quits.
 
-Tests boot the separate validation kernel (`moss.test.elf`):
+### 选择验证入口
 
-```bash
-uv run ctest --preset arm64-debug-test                             # all CTest entries
-uv run ctest --preset arm64-debug-test -R moss-production-boot     # one CTest entry
-uv run cmake --build --preset arm64-debug --target test-kernel     # functional + application tests (label "kernel")
-uv run scripts/kernel_validation.py run --manifest build/arm64-debug/moss-artifacts.json --workload users.signals   # one suite
+常规 CTest 注册短套件 `moss-functional-*`、框架自测 `moss-framework-*` 和生产镜像的 `moss-supervisor-reset`。
+前两类启动独立验证镜像 `moss.test.elf`。`test-kernel` 只跑带 `kernel` 标签的测试，实际集合取决于架构和 preset。
+
+```sh
+uv run ctest --preset arm64-debug-test -N
+uv run ctest --preset arm64-debug-test
+uv run ctest --preset arm64-debug-test -R '^moss-functional-users[.]vm$' --no-tests=error --output-on-failure
+uv run cmake --build --preset arm64-debug --target test-kernel
 ```
 
-CTest entries:
-- All presets: `moss-functional`, `moss-applications`, `moss-framework`, `moss-production-boot`, `moss-supervisor-reset`.
-- x64: `moss-pvh-initrd`.
-- ARM64 Debug: `moss-console-input`, `moss-console-registration`.
-- Release: `moss-benchmark` (also the `benchmark-kernel` target).
+定向运行按 suite 选择，`--workload` 可重复，ID 见 `scripts/kernel_validation.py` 的 `CATALOG`。
+常规 CTest 未注册的套件、完整生产启动、应用、GDB 控制台、x64 PVH、基准和稳定性检查须显式调用运行器：
 
-The 30-minute `stability-kernel` target is not part of CTest. The smallest selectable unit is a suite (`--workload`, repeatable); suite IDs are the keys of `CATALOG` in `scripts/kernel_validation.py`. Reports go to `build/<preset>/validation/<id>/results.json`. See `docs/kernel-validation-usage.md` for all runner options.
+```sh
+uv run scripts/kernel_validation.py run --manifest build/arm64-debug/moss-artifacts.json --workload users.signals
+uv run scripts/check_production_boot.py --manifest build/arm64-debug/moss-artifacts.json
+```
+
+验证报告默认写入 `build/<preset>/validation/<id>/results.json`。参见[运行说明](../../../docs/kernel-validation-usage.md)
+和[用例变更清单](../../../src/test/AGENTS.md)。
 
 ## Step 3 — Debug
 
@@ -140,6 +150,6 @@ docker compose -f docker/docker-compose.yaml run moss-qemu shell             # i
 | Validation suite fails or times out | Kernel hang, panic or regression | Rerun only that suite with `--workload <id>`. Inspect `results.json` and the QMP/GDB captures in `<workload>/diagnostics/`, or boot with `qemu.py --debug` |
 | Runner rejects a `--workload` selection | Suite needs more vCPUs (`users.timers` needs 3) or another architecture | Raise `--cpus` or use a supported preset |
 | `QEMU executable not found` | QEMU not installed or not on PATH | Install QEMU or pass `--qemu <executable>` |
-| ARM64 Debug configure fails to find GDB | `moss-console-*` tests require `gdb-multiarch` or `gdb` | Install either debugger |
+| 需要 GDB 回溯或显式调试探针 | 配置和常规 CTest 不要求 GDB | 使用支持目标架构的 `gdb-multiarch` 或 `gdb`；无 GDB 时仍可采集 QMP 诊断 |
 | Host runs out of memory in `build.py` | Concurrent allocator tests touch all guest RAM | Limit concurrency: `uv run build.py -j 2` |
 | Wrong architecture binary | Used wrong preset | Check preset name matches target arch |
