@@ -19,6 +19,20 @@ struct MemoryRegion {
   u64 size;
 };
 
+struct MmioRegion {
+  PhysAddr base_addr;
+  u64 size;
+
+  [[nodiscard]] bool overlaps(MmioRegion other) const noexcept {
+    return size && other.size &&
+           (base_addr >= other.base_addr ? base_addr - other.base_addr < other.size
+                                         : other.base_addr - base_addr < size);
+  }
+};
+
+// QEMU virt exposes 32 transports on ARM64 and eight on RV64.
+constexpr u32 MAX_VIRTIO_MMIO = 32;
+
 /// UART 设备信息（来自 compatible = "arm,pl011" / "ns16550a" 节点）
 enum class UartKind : u8 { None, Pl011, Ns16550 };
 
@@ -32,6 +46,46 @@ struct UartInfo {
   u32 clock_freq;
   u32 irq;
   bool valid;
+};
+
+enum class SdHostKind : u8 { None, Bcm2835 };
+
+struct SdHostInfo {
+  // None means no eligible slot. A detected kind with valid=false has unusable or ambiguous resources.
+  SdHostKind kind;
+  bool valid;
+  u32 bus_width;
+  PhysAddr base_addr;
+  u64 size;
+  u32 irq;
+  u32 clock_phandle;
+  u32 clock_id; // Provider-relative clock specifier, in the same DTB as clock_phandle.
+  // Optional firmware descriptions. A driver must still verify the live mux and stable parent rate.
+  MmioRegion pinctrl_gpio{};     // Default state selects GPIO 48..53, ALT0.
+  MmioRegion firmware_mailbox{}; // CPRMAN VPU clock -> firmware -> property mailbox.
+};
+
+enum class UsbHostKind : u8 { None, Bcm2708 };
+
+struct UsbHostInfo {
+  // As for SDHOST, only the kind survives an invalid or ambiguous description.
+  UsbHostKind kind;
+  bool valid;
+  u32 irq;
+  PhysAddr base_addr;
+  u64 size;
+  PhysAddr mphi_base;
+  u64 mphi_size;
+  u32 soft_irq;
+  u32 clock_phandle;
+  u32 clock_freq;
+  u32 phy_phandle;
+  u32 power_phandle;
+  u32 power_domain;
+  // Bus translation only. A zero size means no DMA window was described.
+  u64 dma_bus_base;
+  PhysAddr dma_cpu_base;
+  u64 dma_size;
 };
 
 /// 中断控制器信息（GIC / BCM2836 / PLIC）
@@ -93,6 +147,11 @@ struct PlatformInfo {
   // 设备信息
   UartInfo uart;
   InterruptControllerInfo intc;
+  SdHostInfo sdhost;
+  UsbHostInfo usb_host;
+  // First non-overlapping transports in firmware order. The driver must check the device ID.
+  u32 virtio_mmio_count;
+  MmioRegion virtio_mmio[MAX_VIRTIO_MMIO];
 
   // 启动参数（来自 /chosen 节点，指针指向 DTB blob 内部）
   const char *bootargs;
@@ -101,21 +160,46 @@ struct PlatformInfo {
   // initramfs 地址（来自 /chosen 节点）
   PhysAddr initrd_start; // linux,initrd-start
   PhysAddr initrd_end;   // linux,initrd-end
+
+  // Any page touching RAM is mapped as normal memory. Disjoint device registers may share a page.
+  [[nodiscard]] bool mmio_available(MmioRegion region) const noexcept {
+    const auto first_page = region.base_addr / PAGE_SIZE;
+    const auto last_page = (region.base_addr + region.size - 1) / PAGE_SIZE;
+    for (u32 i = 0; i < memory_region_count; ++i) {
+      const auto &ram = memory_regions[i];
+      if (ram.base / PAGE_SIZE <= last_page && first_page <= (ram.base + ram.size - 1) / PAGE_SIZE) {
+        return false;
+      }
+    }
+    for (u32 i = 0; i < virtio_mmio_count; ++i) {
+      if (region.overlaps(virtio_mmio[i])) {
+        return false;
+      }
+    }
+    return !region.overlaps({.base_addr = uart.base_addr, .size = uart.size}) &&
+           !region.overlaps({.base_addr = intc.dist_base, .size = intc.dist_size}) &&
+           !region.overlaps({.base_addr = intc.cpu_base, .size = intc.cpu_size}) &&
+           !region.overlaps({.base_addr = intc.redist_base, .size = intc.redist_size}) &&
+           !region.overlaps({.base_addr = usb_host.base_addr, .size = usb_host.size}) &&
+           !region.overlaps({.base_addr = usb_host.mphi_base, .size = usb_host.mphi_size}) &&
+           !region.overlaps({.base_addr = sdhost.base_addr, .size = sdhost.size}) &&
+           !region.overlaps(sdhost.pinctrl_gpio) && !region.overlaps(sdhost.firmware_mailbox);
+  }
 };
 
 inline PlatformInfo hardware{};
 // Logical CPU zero is always the boot CPU; firmware IDs need not be dense.
-[[nodiscard]] inline bool order_cpus(u64 boot_id) noexcept {
-  if (!hardware.cpu_count || hardware.cpu_count > 16) {
+[[nodiscard]] inline bool order_cpus(u64 boot_id, PlatformInfo &info = hardware) noexcept {
+  if (!info.cpu_count || info.cpu_count > 16) {
     return false;
   }
   u32 boot = 16;
-  for (u32 i = 0; i < hardware.cpu_count; ++i) {
-    if (hardware.cpus[i].hardware_id == boot_id) {
+  for (u32 i = 0; i < info.cpu_count; ++i) {
+    if (info.cpus[i].hardware_id == boot_id) {
       boot = i;
     }
     for (u32 j = 0; j < i; ++j) {
-      if (hardware.cpus[i].hardware_id == hardware.cpus[j].hardware_id) {
+      if (info.cpus[i].hardware_id == info.cpus[j].hardware_id) {
         return false;
       }
     }
@@ -123,20 +207,20 @@ inline PlatformInfo hardware{};
   if (boot == 16) {
     return false;
   }
-  auto first = hardware.cpus[0];
-  hardware.cpus[0] = hardware.cpus[boot];
-  hardware.cpus[boot] = first;
-  auto context = hardware.plic_contexts[0];
-  hardware.plic_contexts[0] = hardware.plic_contexts[boot];
-  hardware.plic_contexts[boot] = context;
+  auto first = info.cpus[0];
+  info.cpus[0] = info.cpus[boot];
+  info.cpus[boot] = first;
+  auto context = info.plic_contexts[0];
+  info.plic_contexts[0] = info.plic_contexts[boot];
+  info.plic_contexts[boot] = context;
   return true;
 }
-[[nodiscard]] inline u32 logical_cpu(u64 hardware_id) noexcept {
-  if (!hardware.cpu_count) {
+[[nodiscard]] inline u32 logical_cpu(u64 hardware_id, const PlatformInfo &info = hardware) noexcept {
+  if (!info.cpu_count) {
     return 0; // Before firmware discovery only the boot CPU can enter C++.
   }
-  for (u32 i = 0; i < hardware.cpu_count; ++i) {
-    if (hardware.cpus[i].hardware_id == hardware_id) {
+  for (u32 i = 0; i < info.cpu_count; ++i) {
+    if (info.cpus[i].hardware_id == hardware_id) {
       return i;
     }
   }

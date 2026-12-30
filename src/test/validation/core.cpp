@@ -25,6 +25,7 @@ import moss.drivers.console;
 #include "hardware_regression.hpp"
 #include "queue_regression.hpp"
 #include "scheduler_regression.hpp"
+#include "validation/benchmark.hpp"
 #include "validation/core_cases.hpp"
 #include "validation/memory_internal.hpp"
 
@@ -38,6 +39,110 @@ void empty_case() {}
 void timer_contracts() {
   ut::expect(timer::Clocksource{}.deadline_counter(0) == 0);
   const auto &clock = timer::TimerSubsystem::instance().clocksource();
+#if defined(MOSS_ARCH_X64)
+  using hal::timer::pit_error_message;
+  using hal::timer::pit_frequencies;
+  using hal::timer::PitError;
+  using hal::timer::TimerFrequencies;
+
+  const auto rejected = [](const auto &sample, PitError expected) { return !sample && sample.error() == expected; };
+
+  // Both ends of the PIT window, including a fractional Hz remainder on each counter.
+  const auto short_sample = pit_frequencies(21'000, 1000, 40'000'000, 100'000);
+  const auto long_sample = pit_frequencies(61'000, 1000, 120'000'001, 300'001);
+  ut::expect(short_sample && short_sample->tsc_hz == 2'386'364'000 && short_sample->lapic_hz == 5'965'910);
+  ut::expect(long_sample && long_sample->tsc_hz == 2'386'364'019 && long_sample->lapic_hz == 5'965'929);
+  ut::expect(rejected(pit_frequencies(1000, 1000, 40'000'000, 100'000), PitError::InvalidInterval));
+  ut::expect(rejected(pit_frequencies(1000, 21'000, 40'000'000, 100'000), PitError::CountIncreased));
+  ut::expect(rejected(pit_frequencies(20'999, 1000, 40'000'000, 100'000), PitError::InvalidInterval));
+  ut::expect(rejected(pit_frequencies(61'001, 1000, 40'000'000, 100'000), PitError::InvalidInterval));
+  ut::expect(rejected(pit_frequencies(21'000, 1000, 0, 100'000), PitError::TscOutOfRange));
+  ut::expect(rejected(pit_frequencies(21'000, 1000, 40'000'000, 0), PitError::LapicOutOfRange));
+  // Without an overflow check the scaled TSC wraps back into the accepted range.
+  const auto overflow = pit_frequencies(21'000, 1000, ~u64{0} / 1'193'182 + 40'000'000, 100'000);
+  ut::expect(rejected(overflow, PitError::TscOverflow));
+
+  // The PIT wraps below its initial count. Polling on to 45'000 would hide 65'536 elapsed ticks.
+  constexpr u16 counts[] = {54'000, 64'000};
+  unsigned reads = 0;
+  const auto wrapped = hal::timer::poll_pit(65'000, [&] {
+    const auto index = reads++;
+    return index < 2 ? counts[index] : u16{45'000};
+  });
+  ut::expect(reads == 2);
+  ut::expect(rejected(wrapped, PitError::CountIncreased));
+
+  reads = 0;
+  const auto stalled = hal::timer::poll_pit(65'000, [&] {
+    ++reads;
+    return u16{65'000};
+  });
+  ut::expect(reads == 1'000'000 && rejected(stalled, PitError::PollLimit));
+  reads = 0;
+  const auto completed = hal::timer::poll_pit(65'000, [&] { return ++reads == 1'000'000 ? u16{45'000} : u16{45'001}; });
+  ut::expect(completed && *completed == 45'000 && reads == 1'000'000);
+
+  ut::expect(ut::same_id(pit_error_message(PitError::CountIncreased), "PIT count increased (possible wrap)"));
+  ut::expect(ut::same_id(pit_error_message(PitError::PollLimit), "PIT poll limit reached"));
+  ut::expect(ut::same_id(pit_error_message(PitError::InvalidInterval), "PIT interval out of range"));
+  ut::expect(ut::same_id(pit_error_message(PitError::TscOverflow), "TSC scaling overflow"));
+  ut::expect(ut::same_id(pit_error_message(PitError::TscOutOfRange), "TSC frequency out of range"));
+  ut::expect(ut::same_id(pit_error_message(PitError::LapicOutOfRange), "divided LAPIC frequency out of range"));
+
+  // Exactly 5% spread is valid. One more TSC tick crosses the benchmark limit.
+  bench::Clock samples{.calibration_ticks = {41'000'000, 40'000'000, 42'000'000},
+                       .reference_ticks = {20'000, 20'000, 20'000}};
+  ut::expect(calibrate_benchmark_pit(samples) == nullptr);
+  ut::expect(samples.frequency == 2'446'023'100 && samples.uncertainty_ppm == 51'000);
+  ++samples.calibration_ticks[2];
+  ut::expect(ut::same_id(calibrate_benchmark_pit(samples), "pit_spread"));
+  ut::expect(samples.frequency == 0 && samples.uncertainty_ppm == 0);
+  ut::expect(samples.calibration_ticks[2] == 42'000'001 && samples.reference_ticks[2] == 20'000);
+
+  // Unchecked scaling wraps to 2,446,023,052 Hz, within 5% of both other samples.
+  samples.calibration_ticks[2] = ~u64{0} / 1'193'182 + 41'000'000;
+  ut::expect(ut::same_id(calibrate_benchmark_pit(samples), "tsc_overflow"));
+
+  samples = {.calibration_ticks = {32'768'000, 40'000'000, 120'000'000}, .reference_ticks = {16'384, 20'000, 60'000}};
+  ut::expect(calibrate_benchmark_pit(samples) == nullptr && samples.frequency == 2'386'364'000);
+  --samples.reference_ticks[0];
+  ut::expect(ut::same_id(calibrate_benchmark_pit(samples), "pit_interval"));
+  ++samples.reference_ticks[0];
+  ++samples.reference_ticks[2];
+  ut::expect(ut::same_id(calibrate_benchmark_pit(samples), "pit_interval"));
+
+  // The scaled samples fit individually but the spread times one million does not.
+  samples = {.calibration_ticks = {14'000'000'000'000, 14'000'000'000'000, 14'400'000'000'000},
+             .reference_ticks = {16'384, 16'384, 16'384}};
+  ut::expect(ut::same_id(calibrate_benchmark_pit(samples), "pit_ppm_overflow"));
+
+  constexpr TimerFrequencies minimum{.tsc_hz = 1000, .lapic_hz = 1000};
+  constexpr TimerFrequencies maximum{.tsc_hz = 100'000'000'000, .lapic_hz = 100'000'000};
+  ut::expect(minimum.validate() && maximum.validate());
+  ut::expect(rejected(TimerFrequencies{.tsc_hz = 999, .lapic_hz = 1000}.validate(), PitError::TscOutOfRange));
+  ut::expect(rejected(TimerFrequencies{.tsc_hz = 1000, .lapic_hz = 999}.validate(), PitError::LapicOutOfRange));
+  const TimerFrequencies fast_tsc{.tsc_hz = maximum.tsc_hz + 1, .lapic_hz = maximum.lapic_hz};
+  const TimerFrequencies fast_lapic{.tsc_hz = maximum.tsc_hz, .lapic_hz = maximum.lapic_hz + 1};
+  ut::expect(rejected(fast_tsc.validate(), PitError::TscOutOfRange));
+  ut::expect(rejected(fast_lapic.validate(), PitError::LapicOutOfRange));
+
+  // At these rates one LAPIC tick takes 1000 TSC cycles.
+  constexpr u64 limit = 0xFFFFFFFFULL * 1000;
+  ut::expect(maximum.lapic_ticks(1) == 1);
+  ut::expect(maximum.lapic_ticks(limit - 1) == 0xFFFFFFFEU);
+  ut::expect(maximum.lapic_ticks(limit + 1000) == 0xFFFFFFFFU);
+  ut::expect(maximum.lapic_ticks(~u64{0}) == 0xFFFFFFFFU);
+
+  const TimerFrequencies boot{.tsc_hz = hal::timer::frequency(), .lapic_hz = hal::timer::lapic_frequency};
+  ut::expect(clock.frequency_hz() == boot.tsc_hz);
+  if (ut::expect(boot.validate().has_value())) {
+    // At 10 ms, 1 s and 1.5 s the direct product fits in u64 even at both frequency ceilings.
+    const u64 intervals[] = {boot.tsc_hz / 100, boot.tsc_hz, boot.tsc_hz + boot.tsc_hz / 2};
+    for (const u64 cycles : intervals) {
+      ut::expect(boot.lapic_ticks(cycles) == cycles * boot.lapic_hz / boot.tsc_hz);
+    }
+  }
+#endif
   for (unsigned i = 0; i < 16; ++i) {
     const auto before = bench::read_counter();
     const auto at_deadline = clock.deadline_counter(clock.now_ns());

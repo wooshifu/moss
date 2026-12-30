@@ -337,8 +337,6 @@ public:
 
   void handle_interrupt() noexcept {
     namespace intc_hal = ::moss::kernel::hal::intc;
-    u32 cpu = get_current_cpu_id();
-
     u32 ack_val = intc_hal::ack_irq(cpu_interface_base_);
     InterruptId irq = intc_hal::irq_from_ack(ack_val);
 
@@ -347,23 +345,24 @@ public:
       return;
     }
 
-    (void)total_interrupts_.fetch_add(1, containers::MemoryOrder::Relaxed);
-    interrupt_counts_.get_cpu(cpu)++;
-
-    // The descriptor protects its borrowed context against concurrent unbind.
-    auto desc_ptr = interrupt_table_.find(irq);
-    if (static_cast<bool>(desc_ptr)) {
-      auto desc = *desc_ptr;
-      if (desc->begin_callback()) {
-        if (desc->handler != nullptr) {
-          desc->handler(irq, desc->context);
-          (void)desc->count.fetch_add(1, containers::MemoryOrder::Relaxed);
-        }
-        desc->end_callback();
-      }
-    }
-
+    dispatch_acknowledged(irq);
     intc_hal::eoi(cpu_interface_base_, ack_val);
+  }
+
+  // The caller owns ACK and EOI. ARM64 completes early, PLIC after dispatch.
+  void dispatch_acknowledged(InterruptId irq) noexcept {
+    (void)total_interrupts_.fetch_add(1, containers::MemoryOrder::Relaxed);
+    interrupt_counts_.get_cpu(get_current_cpu_id())++;
+
+    auto desc = get_interrupt_info(irq);
+    if (!desc || !desc->begin_callback()) {
+      return;
+    }
+    if (desc->handler != nullptr) {
+      desc->handler(irq, desc->context);
+      (void)desc->count.fetch_add(1, containers::MemoryOrder::Relaxed);
+    }
+    desc->end_callback();
   }
 
   [[nodiscard]] GicStats get_statistics() const noexcept {

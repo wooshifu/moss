@@ -40,4 +40,5 @@ void address_space_control_rollback();
 void vma_heap_rollback();
 void asid_leases();
 void unmap_reclaims_tables();
+void pte_ppn_roundtrip();
 } // namespace moss::test::validation

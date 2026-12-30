@@ -33,6 +33,17 @@ void *fd_table() {
   auto proc = process::g_process_manager->find_process(thread->owner_pid);
   return proc->fd_table();
 }
+
+void expect_pipe_no_memory(vfs::FdTable &table, long first_fd) {
+  const auto before = vfs::pool_usage();
+  long ends[2] = {-37, -73};
+  ut::expect(vfs::syscall::do_pipe(&table, ends) == -static_cast<long>(vfs::VfsError::NoMemory));
+  ut::expect(ends[0] == -37 && ends[1] == -73);
+  ut::expect(vfs::pool_usage() == before);
+  // An unpublished but leaked reservation is invisible to get_file().
+  vfs::FdTable::Reservation first(table), second(table);
+  ut::expect(first.fd() == first_fd && second.fd() == first_fd + 1);
+}
 } // namespace
 
 void file_read() {
@@ -71,9 +82,17 @@ void file_errors() {
 namespace {
 bool console_copy_irqs = false;
 usize console_copy_remaining = 0;
+vfs::FdTable *console_competitor = nullptr;
+long competing_fd = -1;
+long competing_result = 0;
 
 usize console_irq_copy(void *target, u64 source, usize count) noexcept {
   console_copy_irqs = console_copy_irqs && arch::interrupts_enabled();
+  if (console_competitor) {
+    auto *table = console_competitor;
+    console_competitor = nullptr;
+    competing_result = vfs::syscall::do_write(table, competing_fd, vfs::InputBuffer::kernel("\n", 1));
+  }
   const usize copied = count < console_copy_remaining ? count : console_copy_remaining;
   console_copy_remaining -= copied;
   __builtin_memcpy(target, reinterpret_cast<const void *>(source), copied);
@@ -90,12 +109,16 @@ void console_write_irqs() {
   // Two bytes exercise no progress, partial output and full success. Newlines
   // keep actual UART output separate from the validation protocol records.
   constexpr char bytes[] = {'\n', '\n'};
+  competing_fd = vfs::syscall::do_open(&table, "/dev/console", vfs::O_WRONLY | vfs::O_NONBLOCK, 0);
+  ut::expect(competing_fd >= 0);
   constexpr bool entry_states[] = {false, true};
   const bool original_irqs = arch::interrupts_enabled();
   for (const bool enabled : entry_states) {
     for (usize limit = 0; limit <= sizeof(bytes); ++limit) {
       console_copy_irqs = true;
       console_copy_remaining = limit;
+      console_competitor = &table;
+      competing_result = 0;
       if (enabled) {
         arch::enable_interrupts();
       } else {
@@ -110,11 +133,15 @@ void console_write_irqs() {
         arch::disable_interrupts();
       }
       ut::expect(console_copy_irqs);
+      console_competitor = nullptr;
+      ut::expect(competing_result == -static_cast<long>(vfs::VfsError::WouldBlock));
+      ut::expect(vfs::syscall::do_write(&table, competing_fd, vfs::InputBuffer::kernel("\n", 1)) == 1);
       ut::expect(restored);
       ut::expect(result == (limit ? static_cast<long>(limit) : -static_cast<long>(vfs::VfsError::BadAddress)));
     }
   }
   ut::expect(vfs::syscall::do_close(&table, fd) == 0);
+  ut::expect(vfs::syscall::do_close(&table, competing_fd) == 0);
 }
 
 void fd_boundaries() {
@@ -131,6 +158,7 @@ void fd_boundaries() {
     ut::expect(vfs::syscall::do_dup2(&table, fd, bad_fd + fd) == -static_cast<long>(vfs::VfsError::BadFd));
     ut::expect(table.get_file(fd) == file && file->ref_count == 1);
   }
+  constexpr long last = vfs::MAX_FDS - 1;
   {
     vfs::FdTable::Reservation pending(table);
     ut::expect(pending.fd() == 1 && table.get_file(1) == nullptr);
@@ -146,12 +174,16 @@ void fd_boundaries() {
       ut::expect(table.close_fd(ends[0]) == 0);
       ut::expect(table.close_fd(ends[1]) == 0);
     }
+    const long high = table.duplicate(fd, last, true);
     auto *copy = table.clone();
-    ut::expect(copy->get_file(1) == nullptr && vfs::syscall::do_dup(copy, fd) == 1);
+    ut::expect(high == last && copy->get_file(last) == file && copy->get_file(1) == nullptr &&
+               vfs::syscall::do_dup(copy, fd) == 1);
     copy->close_all();
     delete copy;
+    table.close_on_exec();
   }
-  ut::expect(file->ref_count == 1 && vfs::syscall::do_dup(&table, fd) == 1);
+  ut::expect(table.get_file(last) == nullptr && table.get_file(fd) == file && file->ref_count == 1 &&
+             vfs::syscall::do_dup(&table, fd) == 1);
   ut::expect(table.close_fd(1) == 0);
   {
     vfs::FdTable::Reservation pending(table);
@@ -164,43 +196,43 @@ void fd_boundaries() {
     ut::expect(vfs::syscall::do_open(&table, "/missing-open-reservation", 0, 0) ==
                -static_cast<long>(vfs::VfsError::NoEntry));
   }
-  const u32 occupied = vfs::file_pool_usage();
+  const auto occupied = vfs::pool_usage();
   auto **held = new vfs::File *[vfs::MAX_FILES] {};
   u32 count = 0;
   while (count < vfs::MAX_FILES && (held[count] = vfs::alloc_file()) != nullptr) {
     ++count;
   }
-  ut::expect(count == vfs::MAX_FILES - occupied);
-  long pipe_ends[2] = {-37, -73};
-  ut::expect(vfs::syscall::do_pipe(&table, pipe_ends) == -static_cast<long>(vfs::VfsError::NoMemory));
-  ut::expect(pipe_ends[0] == -37 && pipe_ends[1] == -73);
-  // One available File cannot build both endpoints; return that temporary
-  // File as well as both reserved descriptors on the second allocation error.
-  if (count) {
-    vfs::release_file(held[--count]);
-    ut::expect(vfs::syscall::do_pipe(&table, pipe_ends) == -static_cast<long>(vfs::VfsError::NoMemory));
-    ut::expect(pipe_ends[0] == -37 && pipe_ends[1] == -73);
-    ut::expect(vfs::file_pool_usage() == vfs::MAX_FILES - 1);
-    held[count] = vfs::alloc_file();
-    if (ut::expect(held[count] != nullptr)) {
-      ++count;
-    }
-  }
+  ut::expect(count == vfs::MAX_FILES - occupied.files);
+  ut::expect(vfs::file_pool_usage() == vfs::MAX_FILES);
+  expect_pipe_no_memory(table, 1);
   ut::expect(vfs::syscall::do_open(&table, "/uncreated-open-reservation", vfs::O_RDWR | vfs::O_CREAT, 0600) ==
              -static_cast<long>(vfs::VfsError::NoMemory));
   vfs::Stat missing{};
   ut::expect(vfs::syscall::do_stat("/uncreated-open-reservation", &missing) ==
              -static_cast<long>(vfs::VfsError::NoEntry));
+  if (ut::expect(count >= 2)) {
+    // Only the read end fits. The retry needs its slot back for the pair.
+    vfs::release_file(held[--count]);
+    ut::expect(vfs::file_pool_usage() == vfs::MAX_FILES - 1);
+    expect_pipe_no_memory(table, 1);
+    vfs::release_file(held[--count]);
+    const auto before = vfs::pool_usage();
+    ut::expect(before.files == vfs::MAX_FILES - 2);
+    long pipe_ends[2] = {-37, -73};
+    if (ut::expect(vfs::syscall::do_pipe(&table, pipe_ends) == 0)) {
+      ut::expect(pipe_ends[0] == 1 && pipe_ends[1] == 2);
+      ut::expect(vfs::file_pool_usage() == vfs::MAX_FILES);
+      ut::expect(table.close_fd(pipe_ends[0]) == 0);
+      ut::expect(table.close_fd(pipe_ends[1]) == 0);
+    }
+    ut::expect(vfs::pool_usage() == before);
+  }
   for (u32 i = 0; i < count; ++i) {
     vfs::release_file(held[i]);
   }
   delete[] held;
-  ut::expect(vfs::file_pool_usage() == occupied);
-  if (ut::expect(vfs::syscall::do_pipe(&table, pipe_ends) == 0)) {
-    ut::expect(pipe_ends[0] == 1 && pipe_ends[1] == 2);
-    ut::expect(table.close_fd(pipe_ends[0]) == 0);
-    ut::expect(table.close_fd(pipe_ends[1]) == 0);
-  }
+  ut::expect(vfs::pool_usage() == occupied);
+  ut::expect(table.get_file(fd) == file && file->ref_count == 1);
   ut::expect(vfs::syscall::do_dup(&table, fd) == 1);
   table.close_all();
 
@@ -246,6 +278,7 @@ void fd_boundaries() {
 }
 
 void pipe_reuse() {
+  const auto baseline = vfs::pool_usage();
   vfs::FdTable table;
   const u8 sent[] = {0, 1, 2, 255};
   u8 received[sizeof(sent)]{};
@@ -254,8 +287,10 @@ void pipe_reuse() {
     if (!ut::expect(vfs::syscall::do_pipe(&table, ends) == 0)) {
       break;
     }
-    bool valid = ut::expect(vfs::syscall::do_write(&table, ends[1], vfs::InputBuffer::kernel(sent, sizeof(sent))) ==
-                            sizeof(sent));
+    bool valid = ut::expect(ends[0] == 0 && ends[1] == 1);
+    valid = ut::expect(vfs::syscall::do_write(&table, ends[1], vfs::InputBuffer::kernel(sent, sizeof(sent))) ==
+                       sizeof(sent)) &&
+            valid;
     valid = ut::expect(vfs::syscall::do_close(&table, ends[1]) == 0) && valid;
     valid = ut::expect(vfs::syscall::do_read(&table, ends[0], vfs::OutputBuffer::kernel(received, sizeof(received))) ==
                        sizeof(received)) &&
@@ -263,27 +298,27 @@ void pipe_reuse() {
     valid = ut::expect(__builtin_memcmp(sent, received, sizeof(sent)) == 0) && valid;
     valid = ut::expect(vfs::syscall::do_read(&table, ends[0], vfs::OutputBuffer::kernel(received, 1)) == 0) && valid;
     table.close_all();
-    if (!valid) {
+    if (!ut::expect(vfs::pool_usage() == baseline) || !valid) {
       break;
     }
   }
   table.close_all();
 
   vfs::VfsError path_error = vfs::VfsError::NoEntry;
-  ut::expect(vfs::resolve_path_locked(nullptr, &path_error, nullptr, 0, 0) == nullptr);
-  ut::expect(vfs::resolve_path_locked("", &path_error, nullptr, 0, 0) == nullptr);
+  ut::expect(vfs::resolve_path_locked(nullptr, &path_error, nullptr) == nullptr);
+  ut::expect(vfs::resolve_path_locked("", &path_error, nullptr) == nullptr);
   auto *root = vfs::resolve_path("/");
   auto *file_dentry = vfs::resolve_path("/fixture.bin");
   if (ut::expect(root != nullptr && file_dentry != nullptr)) {
-    ut::expect(vfs::resolve_path_locked(".", &path_error, root, 0, 0) == root);
-    ut::expect(vfs::resolve_path_locked("..", &path_error, root, 0, 0) != nullptr);
-    ut::expect(vfs::resolve_path_locked("fixture.bin/", &path_error, nullptr, 0, 0) == nullptr);
+    ut::expect(vfs::resolve_path_locked(".", &path_error, root) == root);
+    ut::expect(vfs::resolve_path_locked("..", &path_error, root) != nullptr);
+    ut::expect(vfs::resolve_path_locked("fixture.bin/", &path_error, nullptr) == nullptr);
     ut::expect(path_error == vfs::VfsError::NotDirectory);
-    ut::expect(vfs::resolve_path_locked("child", &path_error, file_dentry, 0, 0) == nullptr);
+    ut::expect(vfs::resolve_path_locked("child", &path_error, file_dentry) == nullptr);
     ut::expect(path_error == vfs::VfsError::NotDirectory);
     vfs::Dentry no_inode_dentry{};
     path_error = vfs::VfsError::NoEntry;
-    ut::expect(vfs::resolve_path_locked("child", &path_error, &no_inode_dentry, 0, 0) == nullptr);
+    ut::expect(vfs::resolve_path_locked("child", &path_error, &no_inode_dentry) == nullptr);
     ut::expect(path_error == vfs::VfsError::NotDirectory);
     vfs::Inode denied_inode{};
     denied_inode.type = vfs::FileType::Directory;
@@ -295,19 +330,21 @@ void pipe_reuse() {
     denied.inode = &denied_inode;
     denied.ref_count = 1;
     path_error = vfs::VfsError::NoEntry;
-    ut::expect(vfs::resolve_path_locked("child", &path_error, &denied, 1001, 1001) == nullptr);
+    ut::expect(vfs::resolve_path_locked("child", &path_error, &denied, {1001, 1001}) == nullptr);
     ut::expect(path_error == vfs::VfsError::PermDenied);
     char long_component[vfs::MAX_NAME_LEN + 2]{};
     for (usize i = 0; i < vfs::MAX_NAME_LEN + 1; ++i) {
       long_component[i] = 'x';
     }
     path_error = vfs::VfsError::NoEntry;
-    ut::expect(vfs::resolve_path_locked(long_component, &path_error, root, 0, 0) == nullptr);
+    ut::expect(vfs::resolve_path_locked(long_component, &path_error, root) == nullptr);
     ut::expect(path_error == vfs::VfsError::NameTooLong);
   }
 }
 
 void pipe_fd_rollback() {
+  const auto baseline = vfs::pool_usage();
+  const long full = -static_cast<long>(vfs::VfsError::TooManyFiles);
   for (unsigned free_slots = 0; free_slots < 2; ++free_slots) {
     vfs::FdTable table;
     long file = vfs::syscall::do_open(&table, "/fixture.bin", 0, 0);
@@ -318,17 +355,26 @@ void pipe_fd_rollback() {
     for (u32 fd = 1; fd < vfs::MAX_FDS - free_slots; ++fd) {
       ut::expect(vfs::syscall::do_dup(&table, file) == static_cast<long>(fd));
     }
+    const auto before = vfs::pool_usage();
+    const long next_fd = free_slots ? vfs::MAX_FDS - 1 : full;
     bool valid = true;
-    // Exceed the pipe-state capacity while every failed attempt must roll back.
     for (unsigned attempt = 0; valid && attempt < 1000; ++attempt) {
       long ends[2] = {-1, -1};
-      valid = ut::expect(vfs::syscall::do_pipe(&table, ends) == -static_cast<long>(vfs::VfsError::TooManyFiles));
+      valid = ut::expect(vfs::syscall::do_pipe(&table, ends) == full);
       valid = ut::expect(ends[0] == -1 && ends[1] == -1) && valid;
+      valid = ut::expect(vfs::pool_usage() == before) && valid;
+      vfs::FdTable::Reservation next(table);
+      valid = ut::expect(next.fd() == next_fd) && valid;
     }
-    table.close_all();
+    // Make room for exactly one pair without clearing any leaked descriptors.
+    for (u32 fd = vfs::MAX_FDS - 2; fd < vfs::MAX_FDS - free_slots; ++fd) {
+      ut::expect(table.close_fd(fd) == 0);
+    }
     long ends[2] = {-1, -1};
     ut::expect(vfs::syscall::do_pipe(&table, ends) == 0);
+    ut::expect(ends[0] == vfs::MAX_FDS - 2 && ends[1] == vfs::MAX_FDS - 1);
     table.close_all();
+    ut::expect(vfs::pool_usage() == baseline);
     if (!valid) {
       return;
     }
@@ -337,10 +383,70 @@ void pipe_fd_rollback() {
 
 void pipe_edges() {
   vfs::FdTable table;
+  const auto baseline = vfs::pool_usage();
   long ends[2] = {-1, -1};
+  // The first number can escape to user memory without either fd being installed.
+  auto copy_first = [](u64 address, const void *source, usize count) noexcept {
+    if (count != 2 * sizeof(long) && count != 2 * sizeof(int)) {
+      return count;
+    }
+    __builtin_memcpy(reinterpret_cast<void *>(address), source, count / 2);
+    return count / 2;
+  };
+  auto partial = vfs::OutputBuffer::user(reinterpret_cast<u64>(ends), sizeof(ends), copy_first);
+  ut::expect(vfs::syscall::do_pipe(&table, partial) == -static_cast<long>(vfs::VfsError::BadAddress));
+  ut::expect(ends[0] == 0 && ends[1] == -1 && vfs::pool_usage() == baseline);
+  ends[0] = -1;
+  ut::expect(vfs::syscall::do_pipe(&table, partial, 1L << 32) == -static_cast<long>(vfs::VfsError::InvalidArg));
+  ut::expect(ends[0] == -1 && vfs::pool_usage() == baseline);
+  ut::expect(vfs::syscall::do_pipe(&table, partial, vfs::O_CLOEXEC | vfs::O_NONBLOCK) ==
+             -static_cast<long>(vfs::VfsError::BadAddress));
+  ut::expect(ends[0] == 0 && ends[1] == -1 && vfs::pool_usage() == baseline);
+
+  int fds[2] = {-1, -1};
+  constexpr long flags = vfs::O_CLOEXEC | vfs::O_NONBLOCK;
+  constexpr long invalid = -static_cast<long>(vfs::VfsError::InvalidArg);
+  constexpr long fault = -static_cast<long>(vfs::VfsError::BadAddress);
+  const auto missing = vfs::OutputBuffer::kernel(nullptr, sizeof(fds));
+  ut::expect(vfs::syscall::do_pipe2(&table, missing, vfs::O_APPEND) == invalid);
+  ut::expect(vfs::syscall::do_pipe2(&table, missing, flags) == fault);
+  const auto short_copy = vfs::OutputBuffer::user(reinterpret_cast<u64>(fds), sizeof(fds), copy_first);
+  ut::expect(vfs::syscall::do_pipe2(&table, short_copy, 1L << 32) == invalid);
+  ut::expect(fds[0] == -1 && fds[1] == -1);
+  ut::expect(vfs::syscall::do_pipe2(&table, short_copy, flags) == fault);
+  ut::expect(fds[0] == 0 && fds[1] == -1 && vfs::pool_usage() == baseline);
+  if (ut::expect(vfs::syscall::do_pipe2(&table, vfs::OutputBuffer::kernel(fds, sizeof(fds)), flags) == 0)) {
+    ut::expect(fds[0] == 0 && fds[1] == 1);
+    ut::expect(table.descriptor_flags(fds[0]) == 1 && table.descriptor_flags(fds[1]) == 1);
+    ut::expect(vfs::syscall::do_fcntl(&table, fds[0], 3) == (vfs::O_RDONLY | vfs::O_NONBLOCK));
+    ut::expect(vfs::syscall::do_fcntl(&table, fds[1], 3) == (vfs::O_WRONLY | vfs::O_NONBLOCK));
+
+    const long alias = vfs::syscall::do_dup(&table, fds[1]);
+    ut::expect(alias == 2);
+    auto *child = table.clone();
+    if (ut::expect(child != nullptr)) {
+      constexpr long ignored = vfs::O_RDWR | vfs::O_CREAT | vfs::O_EXCL | vfs::O_TRUNC | vfs::O_CLOEXEC;
+      ut::expect(vfs::syscall::do_fcntl(child, alias, 4, ignored | vfs::O_APPEND) == 0);
+      ut::expect(child->descriptor_flags(alias) == 0 && child->descriptor_flags(fds[1]) == 1);
+      ut::expect(vfs::syscall::do_fcntl(&table, fds[1], 3) == (vfs::O_WRONLY | vfs::O_APPEND));
+      ut::expect(vfs::syscall::do_fcntl(&table, fds[1], 4, 1L << 30) == invalid);
+      ut::expect(vfs::syscall::do_fcntl(&table, fds[1], 4, (1L << 32) | vfs::O_NONBLOCK) == invalid);
+      ut::expect(vfs::syscall::do_fcntl(child, alias, 3) == (vfs::O_WRONLY | vfs::O_APPEND));
+      ut::expect(vfs::syscall::do_fcntl(&table, fds[1], 4, vfs::O_NONBLOCK) == 0);
+      ut::expect(vfs::syscall::do_fcntl(child, alias, 3) == (vfs::O_WRONLY | vfs::O_NONBLOCK));
+      ut::expect(table.descriptor_flags(fds[1]) == 1);
+      child->close_all();
+      delete child;
+    }
+  }
+  table.close_all();
+  ut::expect(vfs::pool_usage() == baseline);
+
   if (!ut::expect(vfs::syscall::do_pipe(&table, ends) == 0)) {
+    table.close_all();
     return;
   }
+  ut::expect(ends[0] == 0 && ends[1] == 1);
   auto *reader = table.get_file(ends[0]);
   auto *writer = table.get_file(ends[1]);
   if (!ut::expect(reader != nullptr && writer != nullptr)) {
@@ -358,8 +464,9 @@ void pipe_edges() {
              -static_cast<long>(vfs::VfsError::BadFd));
   ut::expect(vfs::syscall::do_read(&table, ends[1], vfs::OutputBuffer::kernel(writer, 1)) ==
              -static_cast<long>(vfs::VfsError::BadFd));
-  reader->flags |= vfs::O_NONBLOCK;
-  writer->flags |= vfs::O_NONBLOCK;
+  ut::expect(table.descriptor_flags(ends[0]) == 0 && table.descriptor_flags(ends[1]) == 0);
+  ut::expect(vfs::syscall::do_fcntl(&table, ends[0], 4, vfs::O_NONBLOCK) == 0);
+  ut::expect(vfs::syscall::do_fcntl(&table, ends[1], 4, vfs::O_NONBLOCK) == 0);
   ut::expect(vfs::syscall::do_write(&table, ends[1], vfs::InputBuffer::kernel(payload, sizeof(payload))) ==
              static_cast<long>(sizeof(payload)));
   ut::expect(vfs::syscall::do_write(&table, ends[1], vfs::InputBuffer::kernel(payload, 1)) ==
@@ -367,6 +474,8 @@ void pipe_edges() {
   u8 received[32]{};
   ut::expect(vfs::syscall::do_read(&table, ends[0], vfs::OutputBuffer::kernel(received, sizeof(received))) ==
              static_cast<long>(sizeof(received)));
+  ut::expect(vfs::syscall::do_write(&table, ends[1], vfs::InputBuffer::kernel(payload, sizeof(payload))) ==
+             -static_cast<long>(vfs::VfsError::WouldBlock));
   ut::expect(vfs::syscall::do_read(&table, ends[0], vfs::OutputBuffer::kernel(payload, sizeof(payload))) ==
              static_cast<long>(sizeof(payload) - sizeof(received)));
   ut::expect(vfs::syscall::do_write(&table, ends[1], vfs::InputBuffer::kernel(payload, sizeof(payload))) ==
@@ -380,6 +489,55 @@ void pipe_edges() {
   ut::expect(vfs::syscall::do_pipe(&table, vfs::OutputBuffer::kernel(nullptr, 0)) ==
              -static_cast<long>(vfs::VfsError::InvalidArg));
   table.close_all();
+}
+
+static void expect_mount_entry(vfs::FdTable &table, const char *path, const char *mount) {
+  const long fd = vfs::syscall::do_open(&table, path, vfs::O_RDONLY, 0);
+  if (!ut::expect(fd >= 0)) {
+    return;
+  }
+  const long duplicate = vfs::syscall::do_dup(&table, fd);
+  if (ut::expect(duplicate >= 0 && duplicate != fd)) {
+    struct Copyout {
+      const char *mount;
+      vfs::DirEntry entry;
+    } probe{.mount = mount, .entry = {}};
+    const auto fail_at_mount = [](void *context, u64, const void *source, usize count) noexcept -> usize {
+      auto &out = *static_cast<Copyout *>(context);
+      __builtin_memcpy(&out.entry, source, count);
+      return __builtin_strcmp(out.entry.name, out.mount) == 0 ? count : 0;
+    };
+    const auto output = vfs::OutputBuffer::user(0x1000, sizeof(probe.entry), &probe, fail_at_mount);
+    vfs::DirEntry retry{};
+    const auto buffer = vfs::OutputBuffer::kernel(&retry, sizeof(retry));
+    u32 matches = 0;
+    for (u32 index = 0;; ++index) {
+      const long result = vfs::syscall::do_getdents(&table, fd, output);
+      if (result == 0) {
+        break;
+      }
+      if (!ut::expect(index < 2 + vfs::Inode::MAX_CHILDREN + vfs::MAX_MOUNTS)) {
+        break;
+      }
+      if (index < 2) {
+        ut::expect(__builtin_strcmp(probe.entry.name, index == 0 ? "." : "..") == 0);
+      }
+      if (__builtin_strcmp(probe.entry.name, mount) == 0) {
+        ut::expect(result == -static_cast<long>(vfs::VfsError::BadAddress));
+        ut::expect(vfs::syscall::do_getdents(&table, duplicate, buffer) == sizeof(retry));
+        ut::expect(__builtin_memcmp(&retry, &probe.entry, sizeof(retry)) == 0);
+        ut::expect(retry.type == 4); // DT_DIR
+        ++matches;
+      } else if (!ut::expect(result == sizeof(probe.entry))) {
+        break;
+      }
+    }
+    ut::expect(matches == 1);
+    ut::expect(vfs::syscall::do_getdents(&table, duplicate, buffer) == 0);
+    ut::expect(vfs::syscall::do_getdents(&table, fd, buffer) == 0);
+    ut::expect(vfs::syscall::do_close(&table, duplicate) == 0);
+  }
+  ut::expect(vfs::syscall::do_close(&table, fd) == 0);
 }
 
 void devfs_edges() {
@@ -416,29 +574,58 @@ void devfs_edges() {
   ut::expect(vfs::syscall::do_ioctl(&table, console_ro, vfs::MOSS_IOCTL_ISATTY, 0) == 0);
   ut::expect(vfs::syscall::do_ioctl(&table, console_ro, vfs::MOSS_IOCTL_ISATTY, 1) ==
              -static_cast<long>(vfs::VfsError::InvalidArg));
-  ut::expect(vfs::syscall::do_ioctl(&table, console_ro, 0x1234, 0) ==
-             -static_cast<long>(vfs::VfsError::NotTerminal));
+  ut::expect(vfs::syscall::do_ioctl(&table, console_ro, 0x1234, 0) == -static_cast<long>(vfs::VfsError::NotTerminal));
   ut::expect(vfs::syscall::do_lseek(&table, console_ro, 0, 0) == -static_cast<long>(vfs::VfsError::IsPipe));
   vfs::Stat status{};
   ut::expect(vfs::syscall::do_fstat(&table, null_fd, &status) == 0 && (status.st_mode & vfs::S_IFMT) == vfs::S_IFCHR);
   ut::expect(vfs::syscall::do_fstat(&table, zero_fd, &status) == 0 && (status.st_mode & vfs::S_IFMT) == vfs::S_IFCHR);
 
-  const long dev = vfs::syscall::do_open(&table, "/dev", vfs::O_RDONLY, 0);
-  if (ut::expect(dev >= 0)) {
-    vfs::DirEntry entry{};
-    u32 visited = 0;
-    for (;;) {
-      const long result = vfs::syscall::do_getdents(&table, dev, vfs::OutputBuffer::kernel(&entry, sizeof(entry)));
-      if (result <= 0) {
-        break;
-      }
-      ut::expect(result == static_cast<long>(sizeof(entry)));
-      ++visited;
-    }
-    ut::expect(visited >= 3);
-    ut::expect(vfs::syscall::do_close(&table, dev) == 0);
-  }
+  expect_mount_entry(table, "/", "dev");
+  expect_mount_entry(table, "/dev", "shm");
   table.close_all();
+}
+
+static void sticky_directory(vfs::FdTable &table) {
+  constexpr vfs::AccessIdentity owner{.uid = 42, .gid = 43};
+  constexpr vfs::AccessIdentity peer{.uid = 99, .gid = 43};
+  constexpr long denied = -static_cast<long>(vfs::VfsError::PermDenied);
+  constexpr u32 create = vfs::O_RDWR | vfs::O_CREAT | vfs::O_EXCL;
+  constexpr const char *file = "/dev/shm/owned";
+  constexpr const char *dir = "/dev/shm/shared";
+  constexpr const char *other = "/dev/shm/shared/peer";
+  vfs::Stat status{};
+  ut::expect(vfs::syscall::do_stat("/dev/shm", &status) == 0 && status.st_dev == 3 &&
+             status.st_mode == (vfs::S_IFDIR | 01777));
+  if (!ut::expect(vfs::syscall::do_mkdir(dir, 0777, owner) == 0)) {
+    return;
+  }
+  ut::expect(vfs::syscall::do_rmdir(dir, &table, peer) == denied);
+  ut::expect(vfs::syscall::do_open(&table, file, create, 0666, owner) >= 0);
+  ut::expect(vfs::syscall::do_open(&table, other, create, 0666, peer) >= 0);
+  table.close_all();
+
+  ut::expect(vfs::syscall::do_unlink(file, &table, peer) == denied);
+  ut::expect(vfs::syscall::do_rename(file, "/dev/shm/shared/moved", &table, peer) == denied);
+  ut::expect(vfs::syscall::do_rename(other, file, &table, peer) == denied);
+  ut::expect(vfs::syscall::do_rename(file, "/shm-outside") == -static_cast<long>(vfs::VfsError::CrossDevice));
+  ut::expect(vfs::syscall::do_stat(file, &status) == 0 && status.st_dev == 3 && status.st_uid == owner.uid &&
+             status.st_mode == (vfs::S_IFREG | 0666));
+  ut::expect(vfs::syscall::do_stat(other, &status) == 0 && status.st_uid == peer.uid);
+
+  // mkdir retains only rwx bits. Set sticky on this fixture to distinguish the directory owner from root.
+  {
+    containers::LockGuard<containers::IrqSpinLock> guard(vfs::namespace_lock);
+    auto *entry = vfs::resolve_path_locked(dir);
+    if (ut::expect(entry && entry->inode)) {
+      entry->inode->mode |= vfs::S_ISVTX;
+    }
+  }
+  ut::expect(vfs::syscall::do_unlink(other, &table, {.uid = 77, .gid = 43}) == denied);
+  ut::expect(vfs::syscall::do_rename(file, other, &table, owner) == 0);
+  ut::expect(vfs::syscall::do_stat(file, &status) == -static_cast<long>(vfs::VfsError::NoEntry));
+  ut::expect(vfs::syscall::do_stat(other, &status) == 0 && status.st_uid == owner.uid);
+  ut::expect(vfs::syscall::do_unlink(other) == 0);
+  ut::expect(vfs::syscall::do_rmdir(dir, &table, owner) == 0);
 }
 
 void writable_lifecycle() {
@@ -448,7 +635,7 @@ void writable_lifecycle() {
   constexpr u32 create = vfs::O_RDWR | vfs::O_CREAT | vfs::O_EXCL;
   constexpr const char *path = "/writable";
   constexpr u8 payload[] = {0, 1, 2, 0xff};
-  long fd = vfs::syscall::do_open(&table, path, create, 0600, 0, 43);
+  long fd = vfs::syscall::do_open(&table, path, create, 0600, {.uid = 0, .gid = 43});
   if (!ut::expect(fd == 0)) {
     return;
   }
@@ -476,6 +663,14 @@ void writable_lifecycle() {
              status.st_size == 4100);
   ut::expect(mm::RuntimeHeapAllocator::get_heap_stats().allocated_bytes == populated_heap &&
              vfs::pool_usage() == populated_pool);
+  ut::expect(vfs::syscall::do_ftruncate(&table, duplicate, 1LL << 40) == -static_cast<long>(vfs::VfsError::NoMemory));
+  ut::expect(vfs::syscall::do_lseek(&table, fd, 0, 1) == 16384 && vfs::syscall::do_fstat(&table, fd, &status) == 0 &&
+             status.st_size == 4100);
+  ut::expect(mm::RuntimeHeapAllocator::get_heap_stats().allocated_bytes == populated_heap &&
+             vfs::pool_usage() == populated_pool);
+  ut::expect(vfs::syscall::do_lseek(&table, fd, 4096, 0) == 4096 &&
+             vfs::syscall::do_read(&table, fd, vfs::OutputBuffer::kernel(bytes, 4)) == 4 &&
+             __builtin_memcmp(bytes, payload, 4) == 0);
   ut::expect(vfs::syscall::do_lseek(&table, fd, 1LL << 40, 0) == (1LL << 40));
   ut::expect(vfs::syscall::do_write(&table, fd, vfs::InputBuffer::kernel(payload, 1)) ==
              -static_cast<long>(vfs::VfsError::NoMemory));
@@ -510,12 +705,34 @@ void writable_lifecycle() {
   ut::expect(vfs::syscall::do_lseek(&table, append, 0, 0) == 0 &&
              vfs::syscall::do_write(&table, append, vfs::InputBuffer::kernel(payload, 4)) == 4 &&
              vfs::syscall::do_lseek(&table, append, 0, 1) == 4104);
+  constexpr long invalid = -static_cast<long>(vfs::VfsError::InvalidArg);
+  constexpr long denied = -static_cast<long>(vfs::VfsError::PermDenied);
+  ut::expect(vfs::syscall::do_ftruncate(&table, fd, 0) == invalid);
+  ut::expect(vfs::syscall::do_ftruncate(&table, -1, 0) == -static_cast<long>(vfs::VfsError::BadFd));
+  ut::expect(vfs::syscall::do_ftruncate(&table, append, -1) == invalid);
+  ut::expect(vfs::syscall::do_truncate(&table, path, -1) == invalid);
+  ut::expect(vfs::syscall::do_truncate(&table, "/", 0) == -static_cast<long>(vfs::VfsError::IsDirectory));
+  ut::expect(vfs::syscall::do_truncate(&table, "/dev/null", 0) == invalid);
+  ut::expect(vfs::syscall::do_truncate(&table, "/fixture.bin", 0) == denied);
   ut::expect(vfs::syscall::do_unlink(path) == 0);
   ut::expect(vfs::syscall::do_stat(path, &status) == -static_cast<long>(vfs::VfsError::NoEntry));
   ut::expect(vfs::syscall::do_fstat(&table, fd, &status) == 0 && status.st_ino == original.st_ino &&
              status.st_nlink == 0 && status.st_size == 4104);
   ut::expect(vfs::syscall::do_read(&table, fd, vfs::OutputBuffer::kernel(bytes, 4)) == 4 &&
              __builtin_memcmp(bytes, payload, 4) == 0);
+
+  // Both descriptions outlive the name. Regrowth must not expose the discarded payload.
+  ut::expect(vfs::syscall::do_ftruncate(&table, append, 2) == 0);
+  ut::expect(vfs::syscall::do_fstat(&table, fd, &status) == 0 && status.st_size == 2);
+  ut::expect(vfs::syscall::do_lseek(&table, fd, 0, 1) == 4 && vfs::syscall::do_lseek(&table, append, 0, 1) == 4104);
+  ut::expect(vfs::syscall::do_read(&table, fd, vfs::OutputBuffer::kernel(bytes, 1)) == 0);
+  ut::expect(vfs::syscall::do_ftruncate(&table, append, 5) == 0);
+  ut::expect(vfs::syscall::do_fstat(&table, fd, &status) == 0 && status.st_size == 5);
+  ut::expect(vfs::syscall::do_lseek(&table, fd, 0, 1) == 4 && vfs::syscall::do_lseek(&table, append, 0, 1) == 4104);
+  ut::expect(vfs::syscall::do_lseek(&table, fd, 0, 0) == 0 &&
+             vfs::syscall::do_read(&table, fd, vfs::OutputBuffer::kernel(bytes, 5)) == 5 &&
+             __builtin_memcmp(bytes, payload, 2) == 0 && !bytes[2] && !bytes[3] && !bytes[4]);
+
   long replacement = vfs::syscall::do_open(&table, path, create, 0644);
   ut::expect(replacement >= 0 && vfs::syscall::do_fstat(&table, replacement, &status) == 0 &&
              status.st_ino != original.st_ino && status.st_size == 0);
@@ -526,6 +743,8 @@ void writable_lifecycle() {
       });
   ut::expect(vfs::syscall::do_write(&table, replacement, partial) == 2 &&
              vfs::syscall::do_fstat(&table, replacement, &status) == 0 && status.st_size == 2);
+  constexpr vfs::AccessIdentity member{.uid = 42, .gid = 43};
+  ut::expect(vfs::syscall::do_truncate(&table, path, 0, member) == denied);
   ut::expect(vfs::syscall::do_lseek(&table, replacement, 0, 0) == 0 &&
              vfs::syscall::do_read(&table, replacement, vfs::OutputBuffer::kernel(bytes, 4)) == 2 &&
              __builtin_memcmp(bytes, payload, 2) == 0);
@@ -535,6 +754,30 @@ void writable_lifecycle() {
   ut::expect(vfs::syscall::do_unlink(path) == 0);
   table.close_all();
   ut::expect(vfs::pool_usage() == baseline && mm::RuntimeHeapAllocator::get_heap_stats().allocated_bytes == heap);
+
+  // The file is writable by both callers, but only group 43 can search its parent.
+  ut::expect(vfs::syscall::do_mkdir("/resize", 0710, {.uid = 0, .gid = 43}) == 0);
+  ut::expect(vfs::syscall::do_chdir(&table, "/resize") == 0);
+  fd = vfs::syscall::do_open(&table, "target", create, 0622);
+  ut::expect(fd >= 0 && vfs::syscall::do_write(&table, fd, vfs::InputBuffer::kernel(payload, 4)) == 4);
+  ut::expect(vfs::syscall::do_truncate(&table, "target", 0, {.uid = 42, .gid = 44}) == denied);
+  ut::expect(vfs::syscall::do_fstat(&table, fd, &status) == 0 && status.st_size == 4);
+  ut::expect(vfs::syscall::do_truncate(&table, "target", 1, member) == 0);
+  ut::expect(vfs::syscall::do_fstat(&table, fd, &status) == 0 && status.st_size == 1 &&
+             vfs::syscall::do_lseek(&table, fd, 0, 1) == 4);
+  ut::expect(vfs::syscall::do_ftruncate(&table, fd, 0) == 0);
+  ut::expect(vfs::syscall::do_fstat(&table, fd, &status) == 0 && status.st_size == 0 &&
+             vfs::syscall::do_lseek(&table, fd, 0, 1) == 4 &&
+             mm::RuntimeHeapAllocator::get_heap_stats().allocated_bytes == heap);
+  ut::expect(vfs::syscall::do_unlink("target", &table) == 0);
+  table.close_all();
+  ut::expect(vfs::syscall::do_chdir(&table, "/") == 0);
+  ut::expect(vfs::syscall::do_rmdir("/resize") == 0);
+  ut::expect(vfs::pool_usage() == baseline && mm::RuntimeHeapAllocator::get_heap_stats().allocated_bytes == heap);
+
+  sticky_directory(table);
+  ut::expect(vfs::pool_usage() == baseline);
+
   for (unsigned cycle = 0; cycle < 1000; ++cycle) {
     fd = vfs::syscall::do_open(&table, path, create, 0600);
     ut::expect(fd == 0 && vfs::syscall::do_write(&table, fd, vfs::InputBuffer::kernel(payload, 4)) == 4);
@@ -552,59 +795,59 @@ void writable_lifecycle() {
 void syscall_edges() {
   vfs::FdTable table;
   constexpr auto err = [](vfs::VfsError value) { return -static_cast<long>(value); };
-  ut::expect(vfs::syscall::do_chdir(nullptr, "/", 0, 0) == err(vfs::VfsError::InvalidArg));
-  ut::expect(vfs::syscall::do_chdir(&table, "/fixture.bin", 0, 0) == err(vfs::VfsError::NotDirectory));
-  ut::expect(vfs::syscall::do_access(&table, "/fixture.bin", 2, 0, 0) == err(vfs::VfsError::PermDenied));
-  ut::expect(vfs::syscall::do_access(&table, "/fixture.bin", 8, 0, 0) == err(vfs::VfsError::InvalidArg));
-  ut::expect(vfs::syscall::do_access(&table, "/missing", 1, 0, 0) == err(vfs::VfsError::NoEntry));
+  ut::expect(vfs::syscall::do_chdir(nullptr, "/") == err(vfs::VfsError::InvalidArg));
+  ut::expect(vfs::syscall::do_chdir(&table, "/fixture.bin") == err(vfs::VfsError::NotDirectory));
+  ut::expect(vfs::syscall::do_access(&table, "/fixture.bin", 2, {}) == err(vfs::VfsError::PermDenied));
+  ut::expect(vfs::syscall::do_access(&table, "/fixture.bin", 8, {}) == err(vfs::VfsError::InvalidArg));
+  ut::expect(vfs::syscall::do_access(&table, "/missing", 1, {}) == err(vfs::VfsError::NoEntry));
 
-  ut::expect(vfs::syscall::do_open(nullptr, "/fixture.bin", 0, 0, 0, 0) == err(vfs::VfsError::InvalidArg));
-  ut::expect(vfs::syscall::do_open(&table, nullptr, 0, 0, 0, 0) == err(vfs::VfsError::InvalidArg));
-  ut::expect(vfs::syscall::do_open(&table, "/fixture.bin", vfs::O_ACCMODE, 0, 0, 0) ==
+  ut::expect(vfs::syscall::do_open(nullptr, "/fixture.bin", 0, 0) == err(vfs::VfsError::InvalidArg));
+  ut::expect(vfs::syscall::do_open(&table, nullptr, 0, 0) == err(vfs::VfsError::InvalidArg));
+  ut::expect(vfs::syscall::do_open(&table, "/fixture.bin", vfs::O_ACCMODE, 0) == err(vfs::VfsError::InvalidArg));
+  ut::expect(vfs::syscall::do_open(&table, "/fixture.bin", 0x100, 0) == err(vfs::VfsError::NotSupported));
+  ut::expect(vfs::syscall::do_open(&table, "/fixture.bin", vfs::O_TRUNC | vfs::O_RDONLY, 0) ==
              err(vfs::VfsError::InvalidArg));
-  ut::expect(vfs::syscall::do_open(&table, "/fixture.bin", 0x100, 0, 0, 0) == err(vfs::VfsError::NotSupported));
-  ut::expect(vfs::syscall::do_open(&table, "/fixture.bin", vfs::O_TRUNC | vfs::O_RDONLY, 0, 0, 0) ==
-             err(vfs::VfsError::InvalidArg));
-  ut::expect(vfs::syscall::do_open(&table, "/fixture.bin", vfs::O_CREAT | vfs::O_EXCL, 0600, 0, 0) ==
+  ut::expect(vfs::syscall::do_open(&table, "/fixture.bin", vfs::O_CREAT | vfs::O_EXCL, 0600) ==
              err(vfs::VfsError::FileExists));
-  ut::expect(vfs::syscall::do_open(&table, "/newfile/", vfs::O_CREAT | vfs::O_RDWR, 0600, 0, 0) ==
+  ut::expect(vfs::syscall::do_open(&table, "/newfile/", vfs::O_CREAT | vfs::O_RDWR, 0600) ==
              err(vfs::VfsError::IsDirectory));
 
   vfs::Stat status{};
-  ut::expect(vfs::syscall::do_stat(nullptr, nullptr, &table, 0, 0) == err(vfs::VfsError::InvalidArg));
-  ut::expect(vfs::syscall::do_stat("/missing", &status, &table, 0, 0) == err(vfs::VfsError::NoEntry));
-  ut::expect(vfs::syscall::do_stat("/fixture.bin", &status, &table, 0, 0) == 0 && status.st_dev != 0);
+  ut::expect(vfs::syscall::do_stat(nullptr, nullptr, &table) == err(vfs::VfsError::InvalidArg));
+  ut::expect(vfs::syscall::do_stat("/missing", &status, &table) == err(vfs::VfsError::NoEntry));
+  ut::expect(vfs::syscall::do_stat("/fixture.bin", &status, &table) == 0 && status.st_dev != 0);
   ut::expect(vfs::syscall::do_fstat(nullptr, 0, &status) == err(vfs::VfsError::InvalidArg));
   ut::expect(vfs::syscall::do_fstat(&table, 8, &status) == err(vfs::VfsError::BadFd));
 
   ut::expect(vfs::syscall::do_getcwd(nullptr, vfs::OutputBuffer::kernel(&status, sizeof(status))) ==
              err(vfs::VfsError::InvalidArg));
   ut::expect(vfs::syscall::do_getcwd(&table, vfs::OutputBuffer::kernel(&status, 0)) == err(vfs::VfsError::InvalidArg));
-  if (ut::expect(vfs::syscall::do_chdir(&table, "/dev", 0, 0) == 0)) {
+  if (ut::expect(vfs::syscall::do_chdir(&table, "/dev") == 0)) {
     ut::expect(vfs::syscall::do_getcwd(&table, vfs::OutputBuffer::kernel(&status, 4)) == err(vfs::VfsError::Range));
     auto fail_copy = [](u64, const void *, usize count) noexcept -> usize { return count; };
     ut::expect(vfs::syscall::do_getcwd(&table, vfs::OutputBuffer::user(0x1000, 8, fail_copy)) ==
                err(vfs::VfsError::BadAddress));
-    ut::expect(vfs::syscall::do_chdir(&table, "/", 0, 0) == 0);
+    ut::expect(vfs::syscall::do_chdir(&table, "/") == 0);
   }
 
-  const long file_fd = vfs::syscall::do_open(&table, "/fixture.bin", vfs::O_RDONLY, 0, 0, 0);
-  const long dev_fd = vfs::syscall::do_open(&table, "/dev", vfs::O_RDONLY, 0, 0, 0);
+  const long file_fd = vfs::syscall::do_open(&table, "/fixture.bin", vfs::O_RDONLY, 0);
+  const long dev_fd = vfs::syscall::do_open(&table, "/dev", vfs::O_RDONLY, 0);
   if (!ut::expect(file_fd >= 0 && dev_fd >= 0)) {
     table.close_all();
     return;
   }
   alignas(8) u8 directory_entry[sizeof(vfs::DirEntry)]{};
-  ut::expect(vfs::syscall::do_getdents(&table, file_fd,
-                                       vfs::OutputBuffer::kernel(directory_entry, sizeof(directory_entry))) ==
-             err(vfs::VfsError::NotDirectory));
+  ut::expect(
+      vfs::syscall::do_getdents(&table, file_fd, vfs::OutputBuffer::kernel(directory_entry, sizeof(directory_entry))) ==
+      err(vfs::VfsError::NotDirectory));
   ut::expect(vfs::syscall::do_getdents(&table, dev_fd, vfs::OutputBuffer::kernel(nullptr, 1)) ==
              err(vfs::VfsError::BadAddress));
   ut::expect(vfs::syscall::do_getdents(&table, dev_fd, vfs::OutputBuffer::kernel(&status, sizeof(status) - 1)) ==
              err(vfs::VfsError::InvalidArg));
   auto fail_copy = [](u64, const void *, usize count) noexcept -> usize { return count; };
-  ut::expect(vfs::syscall::do_getdents(&table, dev_fd, vfs::OutputBuffer::user(0x1000, sizeof(vfs::DirEntry), fail_copy)) ==
-             err(vfs::VfsError::BadAddress));
+  ut::expect(
+      vfs::syscall::do_getdents(&table, dev_fd, vfs::OutputBuffer::user(0x1000, sizeof(vfs::DirEntry), fail_copy)) ==
+      err(vfs::VfsError::BadAddress));
   table.get_file(dev_fd)->pos = -1;
   ut::expect(vfs::syscall::do_getdents(&table, dev_fd, vfs::OutputBuffer::kernel(&status, sizeof(vfs::DirEntry))) ==
              err(vfs::VfsError::InvalidArg));
@@ -615,20 +858,20 @@ void syscall_edges() {
   ut::expect(vfs::syscall::do_pipe(&table, vfs::OutputBuffer::kernel(nullptr, sizeof(pipe_fds))) ==
              err(vfs::VfsError::BadAddress));
 
-  ut::expect(vfs::syscall::do_mkdir("/", 0755, 0, 0, &table) == err(vfs::VfsError::FileExists));
-  ut::expect(vfs::syscall::do_mkdir(".", 0755, 0, 0, &table) == err(vfs::VfsError::FileExists));
+  ut::expect(vfs::syscall::do_mkdir("/", 0755, {}, &table) == err(vfs::VfsError::FileExists));
+  ut::expect(vfs::syscall::do_mkdir(".", 0755, {}, &table) == err(vfs::VfsError::FileExists));
   char long_name[vfs::MAX_NAME_LEN + 3]{};
   long_name[0] = '/';
   for (u32 i = 1; i <= vfs::MAX_NAME_LEN + 1; ++i) {
     long_name[i] = 'a';
   }
-  ut::expect(vfs::syscall::do_mkdir(long_name, 0755, 0, 0, &table) == err(vfs::VfsError::NameTooLong));
-  ut::expect(vfs::syscall::do_rmdir("/fixture.bin", &table, 0, 0) == err(vfs::VfsError::NotDirectory));
-  ut::expect(vfs::syscall::do_unlink("/", &table, 0, 0) == err(vfs::VfsError::IsDirectory));
-  ut::expect(vfs::syscall::do_rmdir("/", &table, 0, 0) == err(vfs::VfsError::Busy));
-  ut::expect(vfs::syscall::do_unlink("/missing", &table, 0, 0) == err(vfs::VfsError::NoEntry));
-  ut::expect(vfs::syscall::do_rename("/missing", "/other", &table, 0, 0) == err(vfs::VfsError::NoEntry));
-  ut::expect(vfs::syscall::do_rename("/fixture.bin", "/missing/x", &table, 0, 0) == err(vfs::VfsError::NoEntry));
+  ut::expect(vfs::syscall::do_mkdir(long_name, 0755, {}, &table) == err(vfs::VfsError::NameTooLong));
+  ut::expect(vfs::syscall::do_rmdir("/fixture.bin", &table) == err(vfs::VfsError::NotDirectory));
+  ut::expect(vfs::syscall::do_unlink("/", &table) == err(vfs::VfsError::IsDirectory));
+  ut::expect(vfs::syscall::do_rmdir("/", &table) == err(vfs::VfsError::Busy));
+  ut::expect(vfs::syscall::do_unlink("/missing", &table) == err(vfs::VfsError::NoEntry));
+  ut::expect(vfs::syscall::do_rename("/missing", "/other", &table) == err(vfs::VfsError::NoEntry));
+  ut::expect(vfs::syscall::do_rename("/fixture.bin", "/missing/x", &table) == err(vfs::VfsError::NoEntry));
 
   vfs::MountLookupResult mount{.mount = nullptr, .residual = nullptr, .residual_len = 0};
   ut::expect(vfs::g_mount_table.lookup("/dev/null", mount) && mount.residual_len > 0);
@@ -645,7 +888,7 @@ void syscall_edges() {
 
   // A bounded directory rejects children past its inline capacity; reclaim
   // them so later suites see the same namespace.
-  ut::expect(vfs::syscall::do_mkdir("/pool", 0755, 0, 0, &table) == 0);
+  ut::expect(vfs::syscall::do_mkdir("/pool", 0755, {}, &table) == 0);
   u32 made = 0;
   char path[32]{};
   for (u32 i = 0; i < vfs::Inode::MAX_CHILDREN + 2; ++i) {
@@ -668,7 +911,7 @@ void syscall_edges() {
     for (u32 d = 0; d < digits; ++d) {
       path[6 + d] = reversed[digits - 1 - d];
     }
-    if (vfs::syscall::do_mkdir(path, 0755, 0, 0, &table) != 0) {
+    if (vfs::syscall::do_mkdir(path, 0755, {}, &table) != 0) {
       break;
     }
     ++made;
@@ -694,12 +937,53 @@ void syscall_edges() {
     for (u32 d = 0; d < digits; ++d) {
       path[6 + d] = reversed[digits - 1 - d];
     }
-    ut::expect(vfs::syscall::do_rmdir(path, &table, 0, 0) == 0);
+    ut::expect(vfs::syscall::do_rmdir(path, &table) == 0);
   }
-  ut::expect(vfs::syscall::do_rmdir("/pool", &table, 0, 0) == 0);
+  ut::expect(vfs::syscall::do_rmdir("/pool", &table) == 0);
 }
 
+namespace {
+void user_buffer_contexts() {
+  struct Context {
+    u8 byte;
+    u8 calls;
+  };
+  Context source{.byte = 42, .calls = 0}, destination{};
+  const auto copy_in = [](void *context, void *target, u64 address, usize count) noexcept {
+    auto &state = *static_cast<Context *>(context);
+    ++state.calls;
+    ut::expect(address == 0x1001 && count == 3);
+    *static_cast<u8 *>(target) = state.byte;
+    return count - 1;
+  };
+  const auto copy_out = [](void *context, u64 address, const void *data, usize count) noexcept {
+    auto &state = *static_cast<Context *>(context);
+    ++state.calls;
+    ut::expect(address == 0x2002 && count == 3);
+    state.byte = *static_cast<const u8 *>(data);
+    return count - 1;
+  };
+  const auto input = vfs::InputBuffer::user(0x1000, 4, &source, copy_in);
+  const auto output = vfs::OutputBuffer::user(0x2000, 5, &destination, copy_out);
+  u8 bytes[3]{};
+  ut::expect(input.copy_to(1, bytes, 3) == 1 && bytes[0] == 42 && bytes[1] == 0);
+  ut::expect(output.copy_from(2, bytes, 3) == 1 && destination.byte == 42);
+  ut::expect(input.copy_to(2, bytes, 3) == 0);
+  ut::expect(output.copy_from(3, bytes, 3) == 0);
+  ut::expect(!vfs::InputBuffer::user(0, 1, &source, copy_in).valid());
+  ut::expect(!vfs::OutputBuffer::user(0, 1, &destination, copy_out).valid());
+  ut::expect(!vfs::InputBuffer::user(~u64{0}, 1, &source, copy_in).valid());
+  ut::expect(!vfs::OutputBuffer::user(~u64{0}, 1, &destination, copy_out).valid());
+  ut::expect(!vfs::InputBuffer::user(1, 1, nullptr, copy_in).valid());
+  ut::expect(!vfs::OutputBuffer::user(1, 1, nullptr, copy_out).valid());
+  ut::expect(!vfs::InputBuffer::user(1, 1, &source, nullptr).valid());
+  ut::expect(!vfs::OutputBuffer::user(1, 1, &destination, nullptr).valid());
+  ut::expect(source.calls == 1 && destination.calls == 1);
+}
+} // namespace
+
 void syscall_error_paths() {
+  user_buffer_contexts();
   auto *table = new vfs::FdTable();
   if (!ut::expect(table != nullptr)) {
     return;
@@ -756,18 +1040,17 @@ void syscall_error_paths() {
   ut::expect(vfs::syscall::do_dup2(nullptr, 0, 1) == invalid);
   ut::expect(vfs::syscall::do_getdents(nullptr, 0, vfs::OutputBuffer::kernel(&entry, sizeof(entry))) == bad_fd);
   ut::expect(vfs::syscall::do_getdents(table, 999, vfs::OutputBuffer::kernel(&entry, sizeof(entry))) == bad_fd);
-  ut::expect(vfs::syscall::do_stat(nullptr, &status, table, 0, 0) == invalid);
-  ut::expect(vfs::syscall::do_stat("/missing-coverage", &status, table, 0, 0) ==
+  ut::expect(vfs::syscall::do_stat(nullptr, &status, table) == invalid);
+  ut::expect(vfs::syscall::do_stat("/missing-coverage", &status, table) == -static_cast<long>(vfs::VfsError::NoEntry));
+  ut::expect(vfs::syscall::do_rename(nullptr, "/other", table) < 0);
+  ut::expect(vfs::syscall::do_rename("/fixture.bin", nullptr, table) < 0);
+  ut::expect(vfs::syscall::do_rename("/fixture.bin", "/missing/x", table) ==
              -static_cast<long>(vfs::VfsError::NoEntry));
-  ut::expect(vfs::syscall::do_rename(nullptr, "/other", table, 0, 0) < 0);
-  ut::expect(vfs::syscall::do_rename("/fixture.bin", nullptr, table, 0, 0) < 0);
-  ut::expect(vfs::syscall::do_rename("/fixture.bin", "/missing/x", table, 0, 0) ==
-             -static_cast<long>(vfs::VfsError::NoEntry));
-  ut::expect(vfs::syscall::do_mkdir(nullptr, 0755, 0, 0, table) < 0);
-  ut::expect(vfs::syscall::do_rmdir(".", table, 0, 0) == invalid);
-  ut::expect(vfs::syscall::do_rmdir("..", table, 0, 0) == invalid);
-  ut::expect(vfs::syscall::do_unlink("/", table, 0, 0) == -static_cast<long>(vfs::VfsError::IsDirectory));
-  ut::expect(vfs::syscall::do_rmdir("/", table, 0, 0) == -static_cast<long>(vfs::VfsError::Busy));
+  ut::expect(vfs::syscall::do_mkdir(nullptr, 0755, {}, table) < 0);
+  ut::expect(vfs::syscall::do_rmdir(".", table) == invalid);
+  ut::expect(vfs::syscall::do_rmdir("..", table) == invalid);
+  ut::expect(vfs::syscall::do_unlink("/", table) == -static_cast<long>(vfs::VfsError::IsDirectory));
+  ut::expect(vfs::syscall::do_rmdir("/", table) == -static_cast<long>(vfs::VfsError::Busy));
   ut::expect(vfs::syscall::do_open(nullptr, "/fixture.bin", 0, 0) == invalid);
   ut::expect(vfs::syscall::do_open(table, nullptr, 0, 0) == invalid);
 
@@ -795,14 +1078,13 @@ void syscall_error_paths() {
       if (ut::expect(reader != nullptr && writer != nullptr)) {
         ut::expect(reader->f_ops->write(reader, input) == -static_cast<long>(vfs::VfsError::BadFd));
         ut::expect(writer->f_ops->read(writer, output) == -static_cast<long>(vfs::VfsError::BadFd));
-        reader->flags |= vfs::O_NONBLOCK;
+        ut::expect(vfs::syscall::do_fcntl(table, empty_pipe[0], 4, vfs::O_NONBLOCK) == 0);
         ut::expect(reader->f_ops->read(reader, output) == -static_cast<long>(vfs::VfsError::WouldBlock));
         auto *saved_scheduler = process::g_scheduler;
         process::g_scheduler = nullptr;
-        reader->flags &= ~vfs::O_NONBLOCK;
+        ut::expect(vfs::syscall::do_fcntl(table, empty_pipe[0], 4, 0) == 0);
         ut::expect(reader->f_ops->read(reader, output) == -static_cast<long>(vfs::VfsError::NotSupported));
         process::g_scheduler = saved_scheduler;
-        reader->flags &= ~vfs::O_NONBLOCK;
       }
       (void)vfs::syscall::do_close(table, empty_pipe[0]);
       (void)vfs::syscall::do_close(table, empty_pipe[1]);
@@ -847,7 +1129,7 @@ void syscall_error_paths() {
       mutable_file->inode->size = saved_size;
     }
     ut::expect(vfs::syscall::do_close(table, mutable_fd) == 0);
-    ut::expect(vfs::syscall::do_unlink("/mutable-probe", table, 0, 0) == 0);
+    ut::expect(vfs::syscall::do_unlink("/mutable-probe", table) == 0);
   }
   (void)vfs::devfs::console_file_ops();
   vfs::free_file(nullptr);
@@ -880,7 +1162,7 @@ void syscall_error_paths() {
   long_name[vfs::MAX_NAME_LEN] = 0;
   ut::expect(vfs::syscall::do_chdir(table, "/") == 0);
   for (unsigned depth = 0; depth < 6; ++depth) {
-    ut::expect(vfs::syscall::do_mkdir(long_name, 0700, 0, 0, table) == 0);
+    ut::expect(vfs::syscall::do_mkdir(long_name, 0700, {}, table) == 0);
     ut::expect(vfs::syscall::do_chdir(table, long_name) == 0);
   }
   u8 cwd_buffer[vfs::MAX_PATH_LEN]{};
@@ -893,19 +1175,17 @@ void syscall_error_paths() {
     oversized_path[i] = 'y';
   }
   oversized_path[sizeof(oversized_path) - 1] = 0;
-  ut::expect(vfs::syscall::do_mkdir(oversized_path, 0700, 0, 0, table) ==
-             -static_cast<long>(vfs::VfsError::NameTooLong));
-  ut::expect(vfs::syscall::do_mkdir("/fixture.bin/child", 0700, 0, 0, table) ==
+  ut::expect(vfs::syscall::do_mkdir(oversized_path, 0700, {}, table) == -static_cast<long>(vfs::VfsError::NameTooLong));
+  ut::expect(vfs::syscall::do_mkdir("/fixture.bin/child", 0700, {}, table) ==
              -static_cast<long>(vfs::VfsError::NotDirectory));
-  ut::expect(vfs::syscall::do_mkdir("/dev/child", 0700, 0, 0, table) ==
+  ut::expect(vfs::syscall::do_mkdir("/dev/child", 0700, {}, table) == -static_cast<long>(vfs::VfsError::NotSupported));
+  ut::expect(vfs::syscall::do_rename("/dev/null", "/dev/null2", table) ==
              -static_cast<long>(vfs::VfsError::NotSupported));
-  ut::expect(vfs::syscall::do_rename("/dev/null", "/dev/null2", table, 0, 0) ==
-             -static_cast<long>(vfs::VfsError::NotSupported));
-  ut::expect(vfs::syscall::do_unlink("/dev/null", table, 0, 0) ==
-             -static_cast<long>(vfs::VfsError::NotSupported));
+  ut::expect(vfs::syscall::do_unlink("/dev/null", table) == -static_cast<long>(vfs::VfsError::NotSupported));
 
-  // Synthetic children exercise the wire type table and inode overflow guard.
-  auto *root_dentry = vfs::resolve_path("/");
+  // Use a root with no child mounts so only the synthetic entry follows "." and "..".
+  constexpr const char *synthetic_dir = "/dev/shm";
+  auto *root_dentry = vfs::resolve_path(synthetic_dir);
   if (ut::expect(root_dentry != nullptr && root_dentry->inode != nullptr)) {
     auto *root_inode = root_dentry->inode;
     const u32 saved_count = root_inode->child_count;
@@ -927,13 +1207,13 @@ void syscall_error_paths() {
     root_inode->children[0] = &fake;
     root_inode->child_count = 1;
 
-    constexpr vfs::FileType types[] = {vfs::FileType::Regular, vfs::FileType::Directory, vfs::FileType::CharDev,
-                                       vfs::FileType::BlockDev, vfs::FileType::Fifo, vfs::FileType::Socket,
+    constexpr vfs::FileType types[] = {vfs::FileType::Regular,  vfs::FileType::Directory, vfs::FileType::CharDev,
+                                       vfs::FileType::BlockDev, vfs::FileType::Fifo,      vfs::FileType::Socket,
                                        vfs::FileType::Symlink};
     constexpr u8 wire_types[] = {8, 4, 2, 6, 1, 12, 10};
     for (usize index = 0; index < sizeof(types) / sizeof(types[0]); ++index) {
       fake_inode.type = types[index];
-      const long dir_fd = vfs::syscall::do_open(table, "/", vfs::O_RDONLY, 0);
+      const long dir_fd = vfs::syscall::do_open(table, synthetic_dir, vfs::O_RDONLY, 0);
       if (!ut::expect(dir_fd >= 0)) {
         break;
       }
@@ -948,7 +1228,7 @@ void syscall_error_paths() {
     }
     fake_inode.type = static_cast<vfs::FileType>(7);
     {
-      const long dir_fd = vfs::syscall::do_open(table, "/", vfs::O_RDONLY, 0);
+      const long dir_fd = vfs::syscall::do_open(table, synthetic_dir, vfs::O_RDONLY, 0);
       if (ut::expect(dir_fd >= 0)) {
         ut::expect(vfs::syscall::do_getdents(table, dir_fd, vfs::OutputBuffer::kernel(&entry, sizeof(entry))) ==
                    sizeof(entry));
@@ -962,7 +1242,7 @@ void syscall_error_paths() {
     fake_inode.type = vfs::FileType::Regular;
     fake_inode.ino = 0x7ffffffffffffffdULL;
     {
-      const long dir_fd = vfs::syscall::do_open(table, "/", vfs::O_RDONLY, 0);
+      const long dir_fd = vfs::syscall::do_open(table, synthetic_dir, vfs::O_RDONLY, 0);
       if (ut::expect(dir_fd >= 0)) {
         ut::expect(vfs::syscall::do_getdents(table, dir_fd, vfs::OutputBuffer::kernel(&entry, sizeof(entry))) ==
                    sizeof(entry));
@@ -974,40 +1254,27 @@ void syscall_error_paths() {
       }
     }
 
-    static const vfs::FileOps failing_ops = {
-        .open = +[](vfs::File *, vfs::Inode *, u32) noexcept -> long { return -static_cast<long>(vfs::VfsError::IoError); },
-        .release = nullptr,
-        .read = nullptr,
-        .write = nullptr,
-        .lseek = nullptr,
-        .ioctl = nullptr};
+    static const vfs::FileOps failing_ops = {.open = +[](vfs::File *, vfs::Inode *, u32) noexcept -> long {
+                                               return -static_cast<long>(vfs::VfsError::IoError);
+                                             },
+                                             .release = nullptr,
+                                             .read = nullptr,
+                                             .write = nullptr,
+                                             .lseek = nullptr,
+                                             .ioctl = nullptr};
     fake.ref_count = 1;
     fake_inode.ref_count = 1;
     fake_inode.ino = 9;
     fake_inode.file_ops = &failing_ops;
-    ut::expect(vfs::syscall::do_open(table, "/z", vfs::O_RDONLY, 0) ==
+    ut::expect(vfs::syscall::do_open(table, "/dev/shm/z", vfs::O_RDONLY, 0) ==
                -static_cast<long>(vfs::VfsError::IoError));
 
     root_inode->children[0] = saved_first;
     root_inode->child_count = saved_count;
   }
-  // Exhaust the fixed pipe-state pool, which is smaller than the fd table->
-  {
-    long pipe_ends[2] = {-1, -1};
-    u32 created = 0;
-    for (; created < 128; ++created) {
-      if (vfs::syscall::do_pipe(table, pipe_ends) != 0) {
-        break;
-      }
-    }
-    ut::expect(created == 64);
-    ut::expect(vfs::syscall::do_pipe(table, pipe_ends) == -static_cast<long>(vfs::VfsError::NoMemory));
-    table->close_all();
-    ut::expect(vfs::syscall::do_pipe(table, pipe_ends) == 0);
-    (void)vfs::syscall::do_close(table, pipe_ends[0]);
-    (void)vfs::syscall::do_close(table, pipe_ends[1]);
-  }
   table->close_all();
+  delete local;
+  delete table;
 }
 
 void rename_lifecycle();
@@ -1018,10 +1285,50 @@ void directory_capacity();
 
 void ramfs_errors() {
   vfs::FdTable table;
+  const auto files = vfs::file_pool_usage();
+  constexpr usize page = moss::kernel::PAGE_SIZE;
+  constexpr usize archive_size = 65536;
+  constexpr long invalid = -static_cast<long>(vfs::VfsError::InvalidArg);
+  vfs::ramfs::PrivateView view{};
+  const long archive = vfs::syscall::do_open(&table, "/fixture.bin", vfs::O_RDONLY, 0);
+  if (ut::expect(archive >= 0)) {
+    ut::expect(vfs::syscall::do_lseek(&table, archive, 17, 0) == 17);
+    auto *entry = table.get_file(archive);
+    if (ut::expect(entry && entry->inode)) {
+      // Keep the immutable regular inode and change only this description's operations.
+      const auto *ops = entry->f_ops;
+      entry->f_ops = &vfs::devfs::console_file_ops();
+      ut::expect(vfs::ramfs::map_private(&table, archive, 0, page, view) ==
+                 -static_cast<long>(vfs::VfsError::NoDevice));
+      entry->f_ops = ops;
+      ut::expect(vfs::ramfs::map_private(&table, archive, 1, page, view) == invalid);
+      ut::expect(vfs::ramfs::map_private(&table, archive, 0, 0, view) == invalid);
+      ut::expect(vfs::ramfs::map_private(&table, archive, 0, page + 1, view) == invalid);
+      ut::expect(vfs::ramfs::map_private(&table, archive, page, archive_size, view) == 0);
+      ut::expect(!view.owner && view.data == entry->inode->data + page && view.size == archive_size - page);
+      ut::expect(vfs::ramfs::map_private(&table, archive, archive_size, page, view) == 0);
+      ut::expect(!view.owner && view.data == nullptr && view.size == 0);
+      ut::expect(vfs::ramfs::map_private(&table, archive, 0, archive_size, view) == 0);
+      ut::expect(!view.owner && view.data == entry->inode->data && view.size == archive_size);
+      ut::expect(entry->pos == 17 && entry->ref_count == 1);
+    }
+    ut::expect(table.close_fd(archive) == 0);
+    ut::expect(view.data && view.size == archive_size && view.data[view.size - 1] == 255);
+    ut::expect(vfs::ramfs::map_private(&table, archive, 0, page, view) == -static_cast<long>(vfs::VfsError::BadFd));
+  }
+  const long writer = vfs::syscall::do_open(&table, "/fixture.bin", vfs::O_WRONLY, 0);
+  if (ut::expect(writer >= 0)) {
+    ut::expect(vfs::ramfs::map_private(&table, writer, 0, page, view) == -static_cast<long>(vfs::VfsError::PermDenied));
+    ut::expect(vfs::ramfs::map_private(&table, writer, archive_size, page, view) ==
+               -static_cast<long>(vfs::VfsError::PermDenied));
+    ut::expect(table.close_fd(writer) == 0);
+  }
   ut::expect(vfs::syscall::do_open(&table, "/fixture.bin", vfs::O_WRONLY | vfs::O_TRUNC, 0) ==
              -static_cast<long>(vfs::VfsError::PermDenied));
   const long file = vfs::syscall::do_open(&table, "/mutable", vfs::O_CREAT | vfs::O_RDWR, 0644);
   if (ut::expect(file >= 0)) {
+    ut::expect(vfs::ramfs::map_private(&table, file, 0, page, view) == 0);
+    ut::expect(!view.owner && view.data == nullptr && view.size == 0);
     auto *entry = table.get_file(file);
     if (ut::expect(entry != nullptr)) {
       entry->pos = 0x7fffffffffffffffLL;
@@ -1031,53 +1338,98 @@ void ramfs_errors() {
       ut::expect(vfs::syscall::do_lseek(&table, file, 1, 2) == -static_cast<long>(vfs::VfsError::Overflow));
       entry->inode->size = 0;
     }
+    // Straddle a page boundary so the two snapshots each include only one of the written bytes.
+    constexpr long position = 2 * page - 1;
+    ut::expect(vfs::syscall::do_lseek(&table, file, position, 0) == position);
+    ut::expect(vfs::syscall::do_write(&table, file, vfs::InputBuffer::kernel("xy", 2)) == 2);
+    ut::expect(vfs::ramfs::map_private(&table, file, 2 * page, 2 * page, view) == 0);
+    ut::expect(view.owner && view.owner->size == 1 && view.owner->data == view.data);
+    ut::expect(view.size == 1 && view.data && view.data[0] == 'y');
+    ut::expect(vfs::ramfs::map_private(&table, file, 3 * page, page, view) == 0);
+    ut::expect(!view.owner && view.data == nullptr && view.size == 0);
+    ut::expect(vfs::ramfs::map_private(&table, file, page, page, view) == 0);
+    ut::expect(vfs::syscall::do_ftruncate(&table, file, 0) == 0);
+    ut::expect(view.owner && view.owner->size == page && view.owner->data == view.data && view.size == page &&
+               view.data && view.data[page - 1] == 'x');
     ut::expect(vfs::syscall::do_close(&table, file) == 0);
   }
   ut::expect(vfs::syscall::do_open(&table, "/dev/missing", vfs::O_RDONLY, 0) ==
              -static_cast<long>(vfs::VfsError::NoEntry));
   vfs::Stat status{};
-  ut::expect(vfs::syscall::do_stat("/dev/missing", &status, nullptr, 0, 0) ==
-             -static_cast<long>(vfs::VfsError::NoEntry));
-  ut::expect(vfs::syscall::do_access(&table, "/dev/zero", 8, 0, 0) ==
-             -static_cast<long>(vfs::VfsError::InvalidArg));
+  ut::expect(vfs::syscall::do_stat("/dev/missing", &status, nullptr) == -static_cast<long>(vfs::VfsError::NoEntry));
+  ut::expect(vfs::syscall::do_access(&table, "/dev/zero", 8, {}) == -static_cast<long>(vfs::VfsError::InvalidArg));
   table.close_all();
+  ut::expect(vfs::file_pool_usage() == files);
 }
 
 void pool_exhaustion() {
-  auto *owner = vfs::alloc_inode();
-  if (!ut::expect(owner != nullptr)) {
-    return;
+  const auto baseline = vfs::pool_usage();
+  vfs::FdTable table;
+  // PoolUsage omits PipeState. Keep all but the last slot busy across inode exhaustion.
+  constexpr long pipe_capacity = 64;
+  constexpr long last_pair = 2 * (pipe_capacity - 1);
+  for (long fd = 0; fd <= last_pair; fd += 2) {
+    long ends[2] = {-1, -1};
+    if (!ut::expect(vfs::syscall::do_pipe(&table, ends) == 0 && ends[0] == fd && ends[1] == fd + 1)) {
+      table.close_all();
+      return;
+    }
   }
+  const auto full = vfs::pool_usage();
+  ut::expect(full.inodes == baseline.inodes + pipe_capacity && full.files == baseline.files + 2 * pipe_capacity);
+  expect_pipe_no_memory(table, last_pair + 2);
+  ut::expect(table.close_fd(last_pair + 1) == 0);
+  expect_pipe_no_memory(table, last_pair + 1);
+  ut::expect(table.close_fd(last_pair) == 0);
+
   char long_name[vfs::MAX_NAME_LEN + 2]{};
   for (usize i = 0; i < vfs::MAX_NAME_LEN + 1; ++i) {
     long_name[i] = 'x';
   }
-  ut::expect(vfs::alloc_dentry(long_name, vfs::MAX_NAME_LEN + 1, owner, nullptr) == nullptr);
-
-  char name[2] = {'d', '\0'};
+  auto **held = new vfs::Dentry *[vfs::DentryCache::CACHE_SIZE] {};
   u32 dentries = 0;
-  for (u32 i = 0; i < 4096; ++i) {
-    if (vfs::alloc_dentry(name, 1, owner, nullptr) == nullptr) {
-      break;
+  {
+    containers::LockGuard<containers::IrqSpinLock> guard(vfs::namespace_lock);
+    ut::expect(vfs::alloc_dentry(long_name, vfs::MAX_NAME_LEN + 1, nullptr, nullptr) == nullptr);
+    while (dentries < vfs::DentryCache::CACHE_SIZE &&
+           (held[dentries] = vfs::alloc_dentry("d", 1, nullptr, nullptr)) != nullptr) {
+      ++dentries;
     }
-    ++dentries;
   }
   ut::expect(dentries > 0);
-  vfs::FdTable table;
-  ut::expect(vfs::syscall::do_mkdir("/pool-full", 0755, 0, 0, &table) == -static_cast<long>(vfs::VfsError::NoMemory));
+  const auto before = vfs::pool_usage();
+  ut::expect(vfs::syscall::do_mkdir("/pool-full", 0755, {}, &table) == -static_cast<long>(vfs::VfsError::NoMemory));
+  ut::expect(vfs::pool_usage() == before);
 
+  // Give each allocated inode a dentry owner so final release returns both slots.
   u32 inodes = 0;
-  for (u32 i = 0; i < 4096; ++i) {
-    if (vfs::alloc_inode() == nullptr) {
-      break;
+  {
+    containers::LockGuard<containers::IrqSpinLock> guard(vfs::namespace_lock);
+    while (inodes < dentries && (held[inodes]->inode = vfs::alloc_inode()) != nullptr) {
+      ++inodes;
     }
-    ++inodes;
   }
-  ut::expect(inodes > 0);
-  vfs::File *read_file = nullptr;
-  vfs::File *write_file = nullptr;
-  ut::expect(vfs::pipefs::create_pipe(read_file, write_file) == -static_cast<long>(vfs::VfsError::NoMemory));
+  auto release_to = [&](u32 keep) {
+    containers::LockGuard<containers::IrqSpinLock> guard(vfs::namespace_lock);
+    while (dentries > keep) {
+      auto *entry = held[--dentries];
+      vfs::g_dcache.remove(entry);
+      vfs::release_dentry(entry);
+    }
+  };
+  if (ut::expect(inodes > 0 && inodes < dentries)) {
+    release_to(inodes); // Only the inode pool is full.
+    expect_pipe_no_memory(table, last_pair);
+    release_to(inodes - 1);
+    long ends[2] = {-1, -1};
+    ut::expect(vfs::syscall::do_pipe(&table, ends) == 0);
+    ut::expect(ends[0] == last_pair && ends[1] == last_pair + 1);
+  }
+  release_to(0);
+  delete[] held;
+  ut::expect(vfs::pool_usage() == full);
   table.close_all();
+  ut::expect(vfs::pool_usage() == baseline);
 }
 
 void register_vfs_cases() {

@@ -37,7 +37,9 @@ namespace moss::test::validation {
 // The target is deliberately not scheduled: software readers must retain its
 // tables independently of both Process lifetime and any active hardware root.
 struct AddressSpaceReaders {
+  static constexpr u8 payload = 0x5a;
   unique_ptr<process::Process> target;
+  shared_ptr<process::AddressSpace> returned;
   PhysAddr old_root = 0, new_root = 0, data = 0;
   u16 old_asid = 0, new_asid = 0;
   u64 contents = 0;
@@ -87,6 +89,8 @@ struct AddressSpaceReaders {
       if (latest_alive && latest) {
         peer_ok = peer_ok && latest->pgd_phys == new_root;
       }
+      // Hand the last old reader back to CPU0 while CPU1 retires the replacement.
+      returned = moss::move(held);
     }
     __atomic_store_n(&arrived, 4U, __ATOMIC_RELEASE);
     // Do not exit/reap the real worker while the owner checks fixture cleanup.
@@ -115,7 +119,7 @@ struct AddressSpaceReaders {
     // storage, independently of the table and allocator-reference assertions.
     auto *bytes = reinterpret_cast<u8 *>(phys_to_virt(data));
     for (usize index = 0; index < page_size; ++index) {
-      bytes[index] = 0x5a;
+      bytes[index] = payload;
     }
     contents = memory_hash(phys_to_virt(data), page_size);
     require(Tables::map_user_page(old_root, process::user_layout::CODE_BASE, data, mm::page_perms::USER_RW));
@@ -144,7 +148,12 @@ struct AddressSpaceReaders {
     __atomic_store_n(&phase, 3U, __ATOMIC_RELEASE);
     wait_for_phase(arrived, 4);
     ut::expect(peer_ok && affinity_valid());
-    ut::expect(Pfa::page_ref_get(old_root) == 0 && Pfa::page_ref_get(new_root) == 0 && Pfa::page_ref_get(data) == 0);
+    ut::expect(Pfa::page_ref_get(new_root) == 0);
+    u8 byte = 0;
+    ut::expect(old_alive() && returned &&
+               returned->copy_from_user(&byte, process::user_layout::CODE_BASE, sizeof(byte)) == 0 && byte == payload);
+    returned.reset();
+    ut::expect(Pfa::page_ref_get(old_root) == 0 && Pfa::page_ref_get(data) == 0);
     ut::expect(Pfa::get_memory_stats().free_pages == pages);
     ut::expect(mm::RuntimeHeapAllocator::get_heap_stats().allocated_bytes == heap);
     __atomic_store_n(&phase, 4U, __ATOMIC_RELEASE);
@@ -157,6 +166,9 @@ struct HardwareRootLifetime {
   using Pfa = mm::PageFrameAllocator;
   using Tables = mm::PageTableManager;
   static constexpr VirtAddr address = process::user_layout::CODE_BASE;
+  static constexpr VirtAddr mapping = process::user_layout::MMAP_BASE;
+  static constexpr VirtAddr sibling = mapping + page_size;
+  static constexpr u8 first_byte = 0x35, second_byte = 0xca;
   // Cover both user->user replacement and detached user->kernel retirement.
   static constexpr u32 scenario_count = 2;
   static constexpr const char *names[scenario_count] = {"hardware_root", "kernel_root"};
@@ -164,10 +176,10 @@ struct HardwareRootLifetime {
   // demand-zero neighbour and any replacement image's contents.
   static constexpr u8 payload = 0x69;
   unique_ptr<process::Process> target;
-  PhysAddr root = 0, data = 0;
+  PhysAddr root = 0, data = 0, retained = 0;
   u16 asid = 0;
   // CPU0 owns publication, CPU1 owns the temporary hardware root. Milestones
-  // are 1=install prepared tree, 2=publication detached, 3=hardware retired.
+  // are 1=install prepared tree, 2=PROT_NONE, 3=unmapped and detached, 4=hardware retired.
   // Release/acquire handshakes make the final allocator checks quiescent.
   u32 phase = 0, arrived = 0, early = 0, retirements = 0;
   bool peer_ok = false;
@@ -184,13 +196,13 @@ struct HardwareRootLifetime {
         end_case();
         finish("active_root_retired_early");
       }
-    } else if (__atomic_load_n(&arrived, __ATOMIC_ACQUIRE) < 3) {
+    } else if (__atomic_load_n(&arrived, __ATOMIC_ACQUIRE) < 4) {
       // Make a missing CPU lease fail safely: the destructor has started but
       // has not freed anything. Ask the peer to switch away before continuing,
       // rather than probing a freed table through the MMU in the negative run.
       __atomic_store_n(&early, 1U, __ATOMIC_RELEASE);
-      __atomic_store_n(&phase, 2U, __ATOMIC_RELEASE);
-      wait_for_phase(arrived, 3);
+      __atomic_store_n(&phase, 3U, __ATOMIC_RELEASE);
+      wait_for_phase(arrived, 4);
     }
   }
 
@@ -211,14 +223,26 @@ struct HardwareRootLifetime {
     // Process publication and the CPU's installed-root lease may retain it.
     u8 byte = 0;
     peer_ok = tlb_active(root, asid) && tlb_read(byte, address) && byte == payload;
+    peer_ok =
+        peer_ok && tlb_read(byte, mapping) && byte == first_byte && tlb_read(byte, sibling) && byte == second_byte;
     __atomic_store_n(&arrived, 2U, __ATOMIC_RELEASE);
     wait_for_phase(phase, 2);
+    const auto denied = [&byte](VirtAddr va) {
+      using moss::abi::uaccess::moss_raw_copy_to_user;
+      return !tlb_read(byte, va) &&
+             moss_raw_copy_to_user(reinterpret_cast<void *>(va), &payload, sizeof(payload)) == sizeof(payload);
+    };
+    peer_ok = tlb_active(root, asid) && denied(mapping) && denied(sibling) && peer_ok;
+    __atomic_store_n(&arrived, 3U, __ATOMIC_RELEASE);
+    wait_for_phase(phase, 3);
     if (__atomic_load_n(&early, __ATOMIC_ACQUIRE) == 0) {
       peer_ok = tlb_active(root, asid) && tlb_read(byte, address) && byte == payload && peer_ok;
+      peer_ok = peer_ok && !tlb_read(byte, mapping) && denied(sibling);
       // This page belongs only to the detached old image and is not resident.
       // A real raw-copy fault must resolve against the CPU's owned root, not
       // the replacement Process version or this worker's ordinary image.
       peer_ok = tlb_read(byte, address + page_size) && byte == 0 && peer_ok;
+      peer_ok = hidden(sibling, retained, second_byte) && peer_ok;
     } else {
       peer_ok = false;
     }
@@ -227,12 +251,40 @@ struct HardwareRootLifetime {
       peer_ok = !Scheduler::active_address_space() && peer_ok;
     }
     Scheduler::use_address_space(saved);
-    __atomic_store_n(&arrived, 3U, __ATOMIC_RELEASE);
-    wait_for_phase(phase, 3);
+    __atomic_store_n(&arrived, 4U, __ATOMIC_RELEASE);
+    wait_for_phase(phase, 4);
     if (interrupts) {
       arch::enable_interrupts();
     }
     return peer_ok;
+  }
+
+  bool hidden(VirtAddr va, PhysAddr frame, u8 expected) const {
+    const auto *pte = Tables::get_user_pte(root, va);
+    return pte && !pte->is_valid() && (pte->raw & mm::page_attr::USER) != 0 && pte->get_phys_addr() == frame &&
+           Pfa::page_ref_get(frame) == 1 && *reinterpret_cast<const u8 *>(phys_to_virt(frame)) == expected;
+  }
+
+  void protect_and_unmap() {
+    auto space = target->address_space();
+    const auto *first = Tables::get_user_pte(root, mapping);
+    const auto *second = Tables::get_user_pte(root, sibling);
+    smp_require(first && first->is_valid() && second && second->is_valid());
+    const auto removed = first->get_phys_addr();
+    retained = second->get_phys_addr();
+    smp_require(removed != retained);
+    const auto pages = Pfa::get_memory_stats().free_pages;
+    smp_require(space->protect_range(mapping, sibling + page_size, 0).has_value());
+    __atomic_store_n(&phase, 2U, __ATOMIC_RELEASE);
+    wait_for_phase(arrived, 3);
+    smp_require(hidden(mapping, removed, first_byte) && hidden(sibling, retained, second_byte));
+    ut::expect(Pfa::get_memory_stats().free_pages == pages);
+
+    // Check the released frame before replacement or the peer's demand fault can reuse it.
+    smp_require(space->unmap_range(mapping, sibling).has_value());
+    const auto *cleared = Tables::get_user_pte(root, mapping);
+    ut::expect(!space->find_vma(mapping) && cleared && cleared->raw == 0 && Pfa::page_ref_get(removed) == 0);
+    ut::expect(space->find_vma(sibling) && hidden(sibling, retained, second_byte));
   }
 
   void owner(bool detach) {
@@ -249,12 +301,16 @@ struct HardwareRootLifetime {
     constexpr u32 flags = process::vma_flags::READ | process::vma_flags::WRITE | process::vma_flags::DEMAND_ZERO;
     smp_require((*original)->add_vma(address, address + 2 * page_size, flags));
     smp_require((*original)->copy_to_user(address, &payload, sizeof(payload)) == 0);
+    smp_require((*original)->add_vma(mapping, sibling + page_size, flags, process::VmaType::MMAP));
+    smp_require((*original)->copy_to_user(mapping, &first_byte, sizeof(first_byte)) == 0);
+    smp_require((*original)->copy_to_user(sibling, &second_byte, sizeof(second_byte)) == 0);
     auto *leaf = Tables::get_user_pte(root, address);
     smp_require(leaf);
     data = leaf->get_phys_addr();
     smp_require(target->set_address_space(moss::move(*original)));
     __atomic_store_n(&phase, 1U, __ATOMIC_RELEASE);
     wait_for_phase(arrived, 2);
+    protect_and_unmap();
     if (detach) {
       target->clear_address_space();
       target.reset(); // Process destruction must not remove a remote CPU's pin.
@@ -271,18 +327,19 @@ struct HardwareRootLifetime {
       smp_require(other);
       ut::expect((*other)->asid != asid);
     }
-    __atomic_store_n(&phase, 2U, __ATOMIC_RELEASE);
-    wait_for_phase(arrived, 3);
+    __atomic_store_n(&phase, 3U, __ATOMIC_RELEASE);
+    wait_for_phase(arrived, 4);
     ut::expect(peer_ok && affinity_valid());
     ut::expect(__atomic_load_n(&retirements, __ATOMIC_ACQUIRE) == 1);
     ut::expect(Pfa::page_ref_get(root) == 0 && Pfa::page_ref_get(data) == 0);
+    ut::expect(Pfa::page_ref_get(retained) == 0);
     // Stop observing this physical number before allocator reuse could make
     // a later, unrelated address space look like another retirement of it.
     root = 0;
     target.reset();
     ut::expect(Pfa::get_memory_stats().free_pages == pages);
     ut::expect(mm::RuntimeHeapAllocator::get_heap_stats().allocated_bytes == heap);
-    __atomic_store_n(&phase, 3U, __ATOMIC_RELEASE);
+    __atomic_store_n(&phase, 4U, __ATOMIC_RELEASE);
   }
 };
 HardwareRootLifetime *hardware_root_lifetime = nullptr;

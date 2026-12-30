@@ -54,6 +54,7 @@ struct ContainerInterleaving {
   bool peer_removed = false;
   bool peer_unlinked = false;
   VirtAddr peer_value = 0;
+  containers::Optional<shared_ptr<ConcurrentValue>> peer_extracted;
 
   static void wait_for(const u32 &value, u32 expected) {
     // These milestones only increase without wrapping. A later phase also
@@ -107,6 +108,15 @@ struct ContainerInterleaving {
     peer_unlinked = list.remove(u32{42});
     winner.reset();
     __atomic_store_n(&phase, 6U, __ATOMIC_RELEASE);
+
+    wait_for(phase, 7);
+    auto observed = map.find(u32{2});
+    peer_value = observed ? reinterpret_cast<VirtAddr>(observed->get()) : 0;
+    __atomic_store_n(&phase, 8U, __ATOMIC_RELEASE);
+    peer_extracted = map.extract(u32{2});
+    observed.reset();
+    __atomic_store_n(&phase, 9U, __ATOMIC_RELEASE);
+    wait_for(phase, 10); // Keep process teardown outside the heap measurement.
     return peer_ok;
   }
 
@@ -118,6 +128,7 @@ struct ContainerInterleaving {
     __atomic_store_n(&phase, 3U, __ATOMIC_RELEASE);
     wait_for(phase, 4);
     ut::expect(__atomic_load_n(&destroyed, __ATOMIC_ACQUIRE) == 1);
+    const auto heap = mm::RuntimeHeapAllocator::get_heap_stats().allocated_bytes;
     __atomic_store_n(&phase, 5U, __ATOMIC_RELEASE);
     bool list_inserted = false;
     auto winner = race_insert(list_inserted, 1);
@@ -130,6 +141,30 @@ struct ContainerInterleaving {
     ut::expect(list_inserted != peer_inserted && removed != peer_removed && unlinked != peer_unlinked);
     ut::expect(map.empty() && list.empty());
     ut::expect(__atomic_load_n(&destroyed, __ATOMIC_ACQUIRE) == 3);
+
+    // Both CPUs must see the same entry before either can take it.
+    auto original = make_shared<ConcurrentValue>(&destroyed);
+    map.insert_or_update(u32{2}, original);
+    __atomic_store_n(&phase, 7U, __ATOMIC_RELEASE);
+    wait_for(phase, 8);
+    auto extracted = map.extract(u32{2});
+    wait_for(phase, 9);
+    ut::expect(reinterpret_cast<VirtAddr>(original.get()) == peer_value);
+    ut::expect(extracted.has_value() != peer_extracted.has_value());
+    ut::expect(map.empty() && !map.find(u32{2}));
+    auto &taken = extracted ? extracted : peer_extracted;
+    ut::expect(taken && taken->get() == original.get() && original.use_count() == 2);
+    original.reset();
+
+    // Reusing the key must leave the extracted owner and its replacement independent.
+    map.insert_or_update(u32{2}, make_shared<ConcurrentValue>(&destroyed));
+    ut::expect(__atomic_load_n(&destroyed, __ATOMIC_ACQUIRE) == 3);
+    taken.reset();
+    ut::expect(__atomic_load_n(&destroyed, __ATOMIC_ACQUIRE) == 4);
+    ut::expect(map.remove(u32{2}) && map.empty());
+    ut::expect(__atomic_load_n(&destroyed, __ATOMIC_ACQUIRE) == 5);
+    ut::expect(mm::RuntimeHeapAllocator::get_heap_stats().allocated_bytes == heap);
+    __atomic_store_n(&phase, 10U, __ATOMIC_RELEASE);
     logging::klog::info("Container interleaving: owner CPU0, reader CPU{}, {} values destroyed", peer_cpu,
                         __atomic_load_n(&destroyed, __ATOMIC_ACQUIRE));
   }

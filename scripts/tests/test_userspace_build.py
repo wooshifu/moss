@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import struct
@@ -14,6 +15,125 @@ import pytest
 
 from scripts import gen_validation_initramfs
 from scripts.gen_initramfs import make_cpio_entry
+
+
+def test_moss_syscall_numbers_match_dispatch_slots():
+    src = Path(__file__).resolve().parents[2] / "src"
+    numbers = (src / "abi/include/moss/syscall_numbers.def").read_text(encoding="utf-8")
+    kernel = (src / "kernel/src/syscall_table.cpp").read_text(encoding="utf-8")
+    table = kernel.split("const SyscallDescriptor SYSCALL_TABLE[", 1)[1].split("};", 1)[0]
+    names = re.findall(r'\{\s*"([a-z0-9_]+)"\s*,', table)
+    slots = re.findall(r"\bSYS_(\w+)\s*=\s*(\d+)", numbers)
+    assert [(name.lower(), int(slot)) for name, slot in slots] == [(name, i) for i, name in enumerate(names)]
+    assert f"MAX_SYSCALL = {len(names)}" in numbers
+
+
+def test_mlibc_managed_fork_retries_parent_attach_on_eagain(tmp_path):
+    compiler = shutil.which("clang++")
+    if not compiler or struct.calcsize("l") != 8:
+        pytest.skip("Moss syscall probe requires clang++ and an LP64 host")
+    root = Path(__file__).resolve().parents[2]
+    source = (root / "third_party/mlibc/sysdeps/moss/sysdeps.cpp").read_text(encoding="utf-8")
+    header = (root / "src/userspace/syscall.h").read_text(encoding="utf-8")
+    # Keep the ABI declarations but leave all native syscall instructions out of the host probe.
+    abi = header[header.index("\n#include") : header.index("#ifdef __riscv")]
+    # Run the production fork and IPC helpers, including errno translation, against a deterministic syscall sequence.
+    helpers = source[source.index("int error(long result)") : source.index("unsigned long moss_signal_mask(")]
+    fork = source[source.index("int Sysdeps<Fork>::operator()") : source.index("int Sysdeps<Waitpid>::operator()")]
+    host = r"""
+#include <cassert>
+#include <cerrno>
+#include <climits>
+#include <cstdlib>
+#include <unistd.h>
+#include "moss_process_protocol.h"
+
+namespace mlibc {
+struct Fork;
+struct Exit;
+template<class> struct Sysdeps;
+template<> struct Sysdeps<Fork> { int operator()(pid_t *); };
+template<class> void sysdep(int) { std::abort(); }
+
+constexpr long parent_session = 11, child_session = 12, domain = 13, reserved_pid = 42;
+int prepares, forks, attempts, sleeps, domain_closes, session_closes;
+bool inheritable;
+unsigned long getauxval(unsigned long key) {
+  assert(key == MOSS_AT_STARTUP_CAP);
+  return parent_session;
+}
+long syscall0(long) { std::abort(); }
+long syscall3(long, long, long, long) { std::abort(); }
+long syscall1(long number, long arg) {
+  if (number == SYS_FORK_DOMAIN_INHERIT) {
+    assert(inheritable && prepares == 1);
+    ++forks;
+    *reinterpret_cast<unsigned long *>(arg) = domain;
+    return 99;  // Native ID differs from the reserved Process Service PID.
+  }
+  if (number == SYS_NANOSLEEP) {
+    assert(attempts == 1 && *reinterpret_cast<unsigned long *>(arg) > 0);
+    ++sleeps;
+    return 0;
+  }
+  assert(number != SYS_DOMAIN_TERMINATE && "transient EAGAIN must not kill the child");
+  assert(number == SYS_CAP_CLOSE && attempts == 2);
+  assert(arg == domain || arg == child_session);
+  if (arg == domain) ++domain_closes;
+  else ++session_closes;
+  return 0;
+}
+long syscall2(long number, long arg, long value) {
+  if (number == SYS_CLOCK_GETTIME) {
+    *reinterpret_cast<unsigned long *>(value) = 1;
+    return 0;
+  }
+  assert(number == SYS_CAP_SET_INHERIT && arg == child_session);
+  inheritable = value;
+  return 0;
+}
+long syscall6(long number, long session, long in, long out, long, long, long) {
+  assert(number == SYS_IPC_CALL && session == parent_session);
+  const auto &request = *reinterpret_cast<const moss_ipc_message *>(in);
+  auto &reply = *reinterpret_cast<moss_ipc_message *>(out);
+  if (request.payload[0] == MOSS_PROCESS_PREPARE_CHILD) {
+    ++prepares;
+    reply.capability = child_session;
+    reply.rights = MOSS_CAP_SEND | MOSS_CAP_DUPLICATE;
+    reply.payload[0] = MOSS_PROCESS_OK;
+    moss_process_put_u64(reply.payload + 1, reserved_pid);
+    return MOSS_PROCESS_REPLY_VALUE_BYTES;
+  }
+  assert(request.payload[0] == MOSS_PROCESS_ATTACH_CHILD && request.size == MOSS_PROCESS_REPLY_VALUE_BYTES);
+  assert(moss_process_get_u64(request.payload + 1) == reserved_pid && request.capability == domain);
+  assert(request.rights == (MOSS_CAP_DOMAIN_OBSERVE | MOSS_CAP_DOMAIN_INSPECT | MOSS_CAP_DOMAIN_SIGNAL));
+  assert(forks == 1 && !inheritable);
+  if (++attempts == 1) return -EAGAIN;
+  reply.payload[0] = MOSS_PROCESS_OK;
+  return 1;
+}
+"""
+    driver = r"""
+} // namespace mlibc
+int main() {
+  using namespace mlibc;
+  pid_t child = -1;
+  int result = Sysdeps<Fork>{}(&child);
+  assert(result == 0 && child == reserved_pid);
+  assert(prepares == 1 && forks == 1 && attempts == 2 && sleeps == 1);
+  assert(domain_closes == 1 && session_closes == 1);
+}
+"""
+    probe = tmp_path / "managed-fork"
+    subprocess.run(
+        [compiler, "-std=c++23", "-Isrc/userspace", "-Isrc/abi/include", "-x", "c++", "-", "-o", probe],
+        cwd=root,
+        input=abi + host + helpers + fork + driver,
+        text=True,
+        check=True,
+        timeout=90,
+    )
+    subprocess.run([probe], cwd=tmp_path, check=True, timeout=5)
 
 
 def test_repository_formatter_preserves_vendored_sources():

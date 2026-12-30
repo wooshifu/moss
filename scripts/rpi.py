@@ -62,7 +62,25 @@ PROBE_COMMAND = b"echo MOSS_RPI_INPUT_OK\n"
 PROBE_RESULT = b"\nMOSS_RPI_INPUT_OK\n"
 # These suites need no host input injection, lifecycle release or benchmark
 # calibration. Add other suites only with their corresponding host contracts.
-VALIDATION_WORKLOADS = ("mm", "scheduler", "vfs", "users.frame", "users.vm", "users.uaccess", "users.ipc")
+VALIDATION_WORKLOADS = (
+    "mm",
+    "mm.concurrent",
+    "mm.permissions",
+    "mm.transactions",
+    "scheduler",
+    "storage",
+    "vfs",
+    "users",
+    "users.busybox",
+    "users.exec",
+    "users.frame",
+    "users.ipc",
+    "users.libc",
+    "users.sysinfo",
+    "users.timers",
+    "users.uaccess",
+    "users.vm",
+)
 
 
 def transfer_progress(label: str, completed: int, total: int, started: float) -> None:

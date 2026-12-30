@@ -10,6 +10,8 @@ add_executable(
     validation/core_page_table.cpp
     validation/core_syscall.cpp
     validation/core_scheduler.cpp
+    validation/core_sdhost.cpp
+    validation/core_virtio_blk.cpp
     validation/drivers.cpp
     validation/memory.cpp
     validation/memory_transactions.cpp

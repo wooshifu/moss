@@ -50,6 +50,35 @@ unsigned long uaccess_read_fault(void) {
   errors |= (unsigned long)(syscall3(SYS_LSEEK, fd, 7, 0) != 7) << 4;
   errors |= (unsigned long)(read((int)fd, (void *)area, 1) != 1) << 5;
   errors |= (unsigned long)(*(volatile unsigned char *)area != 7) << 6;
+
+  // A read-only second VMA must reject the whole read. Retry at the same boundary without seeking.
+  const long boundary = area + 4096;
+  volatile unsigned char *data = (volatile unsigned char *)(boundary - 4);
+  for (int writable = 0; writable <= 1; ++writable) {
+    long next = syscall6(SYS_MMAP, boundary, 4096, writable ? 3 : 1, 0x22, -1, 0);
+    if (next != boundary) {
+      errors |= 1UL << 10;
+    } else if (!writable) {
+      for (unsigned i = 0; i < 4; ++i) {
+        data[i] = 0xa5;
+      }
+      errors |= (unsigned long)(data[4] != 0) << 11; // Fault in the read-only page before the copy.
+      errors |= (unsigned long)(read((int)fd, (void *)data, 8) != -14) << 12;
+      errors |= (unsigned long)(syscall3(SYS_LSEEK, fd, 0, 1) != 8) << 13;
+      for (unsigned i = 0; i < 4; ++i) {
+        errors |= (unsigned long)(data[i] != 0xa5 || data[4 + i] != 0) << 14;
+      }
+    } else {
+      errors |= (unsigned long)(read((int)fd, (void *)data, 8) != 8) << 15;
+      errors |= (unsigned long)(syscall3(SYS_LSEEK, fd, 0, 1) != 16) << 16;
+      for (unsigned i = 0; i < 8; ++i) {
+        errors |= (unsigned long)(data[i] != 8 + i) << 17;
+      }
+    }
+    if (next > 0) {
+      errors |= (unsigned long)(syscall2(SYS_MUNMAP, next, 4096) != 0) << 18;
+    }
+  }
   errors |= (unsigned long)(close((int)fd) != 0) << 7;
   errors |= (unsigned long)(syscall2(SYS_MUNMAP, area, 4096) != 0) << 8;
   return errors;
@@ -123,6 +152,37 @@ unsigned long uaccess_partial_read(void) {
   return errors;
 }
 
+static int prepare_overwrite(void) {
+  enum { O_RDWR = 2, O_CREAT = 0x40, O_EXCL = 0x80 };
+  const char *path = "/partial-write";
+  const int fd = (int)syscall3(SYS_OPEN, (long)path, O_RDWR | O_CREAT | O_EXCL, 0600);
+  if (fd < 0) {
+    return -1;
+  }
+  if (syscall1(SYS_UNLINK, (long)path) || write(fd, "abcdefgh", 8) != 8 || syscall3(SYS_LSEEK, fd, 0, 0)) {
+    close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+static unsigned long verify_overwrite(int fd, long mapping) {
+  if (fd < 0) {
+    return 1;
+  }
+  unsigned char bytes[8] = {0};
+  unsigned long errors = syscall3(SYS_LSEEK, fd, 0, 1) != 4 || syscall3(SYS_LSEEK, fd, 0, 0) || read(fd, bytes, 8) != 8;
+  for (unsigned i = 0; i < 8; ++i) {
+    const unsigned char expected = i < 4 ? (unsigned char)i : (unsigned char)"abcdefgh"[i];
+    errors |=
+        (unsigned long)(bytes[i] != expected || (mapping > 0 && ((volatile unsigned char *)mapping)[i] != expected))
+        << 4;
+  }
+  errors |= (unsigned long)(mapping > 0 && syscall2(SYS_MUNMAP, mapping, 4096) != 0) << 6;
+  errors |= (unsigned long)(close(fd) != 0) << 7;
+  return errors;
+}
+
 unsigned long uaccess_partial_write(void) {
   long area = syscall6(SYS_MMAP, 0, 8192, 3, 0x22, -1, 0);
   if (area <= 0) {
@@ -137,22 +197,74 @@ unsigned long uaccess_partial_write(void) {
     syscall2(SYS_MUNMAP, area, 8192);
     return 2;
   }
+  // Exhaust RAM once. The same missing source page must fault for the pipe and both storage forms.
+  const int files[2] = {prepare_overwrite(), prepare_overwrite()};
+  const long mapping = syscall6(SYS_MMAP, 0, 4096, 3, 1 /* MAP_SHARED */, files[1], 0);
+  const int growth_fd = prepare_overwrite();
+  const long growth_map = syscall6(SYS_MMAP, 0, 4096, 3, 1 /* MAP_SHARED */, growth_fd, 0);
+  volatile unsigned char *page = (volatile unsigned char *)growth_map;
   unsigned char bytes[8] = {0xff};
-  unsigned long errors = 0;
+  unsigned long errors = (unsigned long)(mapping <= 0) << 9;
+  unsigned char expected[20] = "abcdefgh";
+  if (growth_map > 0) {
+    // Dirty the hole and the entire write range before exhausting RAM.
+    for (unsigned i = 8; i < sizeof(expected); ++i) {
+      expected[i] = 0xa5;
+      page[i] = expected[i];
+    }
+  } else {
+    errors |= 1UL << 24;
+  }
   if (control(12, area + 4096, 0)) {
     long result = write(fds[1], (const void *)data, 8);
+    for (unsigned i = 0; i < 2; ++i) {
+      const long prefix = write(files[i], (const void *)data, 8);
+      const long fault = write(files[i], (const void *)(area + 4096), 4);
+      errors |= (unsigned long)(prefix != 4 || fault != -14) << (10 + 8 * i);
+    }
+    if (growth_map > 0) {
+      errors |= (unsigned long)(syscall3(SYS_LSEEK, growth_fd, 12, 0) != 12) << 25;
+      errors |= (unsigned long)(write(growth_fd, (const void *)(area + 4096), 8) != -14) << 26;
+      errors |= (unsigned long)(syscall3(SYS_LSEEK, growth_fd, 0, 1) != 12) << 27;
+      errors |= (unsigned long)(syscall3(SYS_LSEEK, growth_fd, 0, 2) != 8) << 28;
+      for (unsigned i = 0; i < sizeof(expected); ++i) {
+        errors |= (unsigned long)(page[i] != expected[i]) << 29;
+      }
+      // A nonzero first byte exposes gap clearing that runs into the copied prefix.
+      for (unsigned i = 0; i < 4; ++i) {
+        expected[8 + i] = 0;
+        expected[12 + i] = (unsigned char)('A' + i);
+        data[i] = expected[12 + i];
+      }
+      errors |= (unsigned long)(syscall3(SYS_LSEEK, growth_fd, 12, 0) != 12) << 25;
+      errors |= (unsigned long)(write(growth_fd, (const void *)data, 8) != 4) << 30;
+    }
     control(13, area + 4096, 0);
     errors |= (unsigned long)(result != 4) << 2;
   } else {
     errors |= 8;
   }
+  errors |= (unsigned long)(close(fds[1]) != 0) << 7;
   errors |= (unsigned long)(read(fds[0], bytes, 8) != 4) << 4;
   for (unsigned i = 0; i < 4; ++i) {
     errors |= (unsigned long)(bytes[i] != i) << 5;
   }
-  errors |= (unsigned long)(close(fds[1]) != 0) << 7;
   errors |= (unsigned long)(read(fds[0], bytes, 1) != 0) << 6;
   errors |= (unsigned long)(close(fds[0]) != 0) << 7;
+  errors |= verify_overwrite(files[0], 0) << 8;
+  errors |= verify_overwrite(files[1], mapping) << 16;
+  if (growth_map > 0) {
+    unsigned char grown[sizeof(expected)] = {0};
+    errors |= (unsigned long)(syscall3(SYS_LSEEK, growth_fd, 0, 1) != 16) << 31;
+    errors |= (unsigned long)(syscall3(SYS_LSEEK, growth_fd, 0, 2) != 16) << 32;
+    errors |= (unsigned long)(syscall3(SYS_LSEEK, growth_fd, 0, 0) != 0) << 33;
+    errors |= (unsigned long)(read(growth_fd, grown, sizeof(grown)) != 16) << 34;
+    for (unsigned i = 0; i < sizeof(expected); ++i) {
+      errors |= (unsigned long)(page[i] != expected[i] || (i < 16 && grown[i] != expected[i])) << 35;
+    }
+    errors |= (unsigned long)(syscall2(SYS_MUNMAP, growth_map, 4096) != 0) << 36;
+  }
+  errors |= (unsigned long)(growth_fd >= 0 && close(growth_fd) != 0) << 37;
   errors |= (unsigned long)(syscall2(SYS_MUNMAP, area, 8192) != 0) << 7;
   return errors;
 }

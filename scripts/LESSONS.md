@@ -11,3 +11,22 @@
 ```sh
 uv run python -m pytest scripts/tests/test_rpi.py::test_boot_check_requires_command_output
 ```
+
+2026-12-30. The same issue recurred in [the performance collector](rpi_perf.py). A service log after the prompt
+kept the collector waiting. Searching for any zero exit status also let a second status hide a failure.
+The original tests always ended at the prompt with one status. Replay split reads and require one
+`RPI_PERF_DONE`, one `RPI_COMMAND_STATUS=0` and a subsequent prompt in that order.
+
+```sh
+uv run python -m pytest scripts/tests/test_rpi_perf.py::test_measure_replays_completion_in_order
+```
+
+## Use the same expected outcome for validation and reporting
+
+2026-12-30, `arm64-debug` report `1798578285109573570`. The runner accepted the deliberate
+`self.fault` page fault, but a separate report mapping recorded `expected="pass"` and JUnit emitted an error.
+Protocol checks alone missed the disagreement. Check both JSON and JUnit with and without the fault diagnostic.
+
+```sh
+uv run python -m pytest scripts/tests/test_kernel_validation.py::test_arm64_fault_selftest_reports_require_evidence
+```

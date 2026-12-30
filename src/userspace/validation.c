@@ -8,7 +8,7 @@
 //
 // Raw ABI conventions used below: mmap prot 3=R|W, flags 0x22=PRIVATE|ANONYMOUS,
 // fd -1 and offset 0; 4096-byte pages and 8192-byte pairs test page boundaries.
-// Native errors are -errno (2=ENOENT, 4=EINTR, 7=E2BIG, 8=ENOEXEC, 10=ECHILD, 11=EAGAIN, 12=ENOMEM,
+// Native errors are -errno (2=ENOENT, 4=EINTR, 7=E2BIG, 8=ENOEXEC, 9=EBADF, 10=ECHILD, 11=EAGAIN, 12=ENOMEM,
 // 14=EFAULT, 22=EINVAL, 36=ENAMETOOLONG, 38=ENOSYS). Error masks assign
 // each check a bit. Nonzero byte/canary patterns detect untouched or aliased data;
 // 37/39 are child/exec success markers, while other exit codes identify failures.
@@ -77,7 +77,7 @@ const unsigned char vm_rodata[4096] __attribute__((aligned(4096))) = {0x5a};
 
 int wait_exit(long child, int code) {
   int status = 0;
-  return child > 1 && syscall3(SYS_WAITPID, child, (long)&status, 0) == child && ((status >> 8) & 255) == code;
+  return child > 1 && waitpid(child, &status, 0) == child && status == (code << 8);
 }
 
 int wait_signal(long child, int signo) {
@@ -85,8 +85,24 @@ int wait_signal(long child, int signo) {
   return child > 1 && waitpid(child, &status, 0) == child && status == signo;
 }
 
+enum { F_GETFD = 1, F_GETFL = 3, F_SETFL = 4, O_NONBLOCK = 0x800, O_CLOEXEC = 0x80000 };
+
+static int parent_waiting_on_pipe(long fd) {
+  const long parent = getppid();
+  long ready;
+  while ((ready = control(39, parent, fd)) == 0) {
+    sched_yield();
+  }
+  return ready == 1;
+}
+
 static unsigned long pipe_waits_for_writer(void) {
-  long ends[2] = {-1, -1};
+  int rejected[2] = {-1, -1};
+  if (pipe2(rejected, 1L << 32) != -22 || rejected[0] != -1 || rejected[1] != -1 || pipe2(0, 1L << 32) != -22 ||
+      pipe2(0, 0) != -14) {
+    return 4;
+  }
+  long ends[2];
   if (pipe(ends) != 0) {
     return 1;
   }
@@ -95,11 +111,8 @@ static unsigned long pipe_waits_for_writer(void) {
     if (close((int)ends[0]) != 0) {
       _exit(91);
     }
-    // 10,000,000 ns (10 ms) gives the reader a scheduling opportunity while
-    // the endpoint stays open; this guessed delay does not prove it is waiting.
-    unsigned long delay = 10000000;
     const unsigned char sent[] = {17, 44, 23, 99};
-    if (nanosleep_ns(&delay) != 0 || write((int)ends[1], sent, sizeof(sent)) != sizeof(sent)) {
+    if (!parent_waiting_on_pipe(ends[0]) || write((int)ends[1], sent, sizeof(sent)) != sizeof(sent)) {
       _exit(92);
     }
     _exit(close((int)ends[1]) == 0 ? 37 : 93);
@@ -192,9 +205,7 @@ static unsigned long pipe_waits_for_reader(void) {
   }
   long child = fork();
   if (child == 0) {
-    // This 10 ms scheduling delay is a fixture guess, not a readiness handshake.
-    unsigned long delay = 10000000;
-    if (close((int)ends[1]) != 0 || nanosleep_ns(&delay) != 0 ||
+    if (close((int)ends[1]) != 0 || !parent_waiting_on_pipe(ends[1]) ||
         read((int)ends[0], bytes, sizeof(bytes)) != sizeof(bytes)) {
       _exit(91);
     }
@@ -226,14 +237,48 @@ enum lifecycle_exit_order {
   LIFECYCLE_EOF_BEFORE_WAIT,
 };
 
+static long read_before_wait(int fd, void *buffer, long size) {
+  // A leaked writer keeps an empty pipe at -EAGAIN. Bound retries so we can still reap and report it.
+  for (unsigned attempt = 0; attempt < 4096; ++attempt) {
+    long count = read(fd, buffer, size);
+    if (count != -11) {
+      return count;
+    }
+    sched_yield();
+  }
+  return -11;
+}
+
 static unsigned long lifecycle_cycle(enum lifecycle_exit_order exit_order) {
   long fd = syscall3(SYS_OPEN, (long)"/fixture.bin", 0, 0);
   if (fd < 0) {
     return 1;
   }
   long area = syscall6(SYS_MMAP, 0, 4096, 3, 0x22, -1, 0);
+  const int warmup = exit_order == LIFECYCLE_EOF_BEFORE_WAIT;
   long ends[2] = {-1, -1};
-  if (area <= 0 || pipe(ends) != 0) {
+  int extra[2] = {-1, -1};
+  long copies[2] = {-1, -1};
+  int ready = area > 0 && pipe(ends) == 0;
+  if (ready && warmup) {
+    if (syscall3(SYS_FCNTL, ends[0], F_SETFL, O_NONBLOCK) == 0 && pipe2(extra, O_NONBLOCK) == 0) {
+      copies[0] = dup((int)ends[1]);
+      copies[1] = dup(extra[1]);
+    }
+    ready = copies[0] >= 0 && copies[1] >= 0;
+  }
+  if (!ready) {
+    for (unsigned i = 0; i < 2; ++i) {
+      if (copies[i] >= 0) {
+        close((int)copies[i]);
+      }
+      if (extra[i] >= 0) {
+        close(extra[i]);
+      }
+      if (ends[i] >= 0) {
+        close((int)ends[i]);
+      }
+    }
     if (area > 0) {
       syscall2(SYS_MUNMAP, area, 4096);
     }
@@ -266,33 +311,45 @@ static unsigned long lifecycle_cycle(enum lifecycle_exit_order exit_order) {
       _exit(92);
     }
     const unsigned char payload[4] = {17, 44, 23, 99};
-    if (close((int)ends[0]) != 0 || write((int)ends[1], payload, 4) != 4) {
+    if (close((int)ends[0]) != 0 || write((int)(warmup ? copies[0] : ends[1]), payload, 4) != 4) {
       _exit(93);
+    }
+    if (warmup && (close(extra[0]) != 0 || write((int)copies[1], "!", 1) != 1)) {
+      _exit(94);
     }
     unsigned char byte = 255;
     if (syscall3(SYS_READ, fd, (long)&byte, 1) != 1 || byte != 0) {
       _exit(97);
     }
-    // Keep the inherited descriptor open across exec and exit. The kernel must
-    // release its ownership even when the application never calls close.
+    // Leave both original writers and their duplicates open across exec and exit in the warmup.
     const char *args[] = {"exec", 0};
     syscall3(SYS_EXECVE, (long)"/validation_child.elf", (long)args, 0);
     _exit(99);
   }
   unsigned long errors = (unsigned long)(close((int)ends[1]) != 0) << 2;
+  if (warmup) {
+    errors |= (unsigned long)(close(extra[1]) != 0) << 2;
+    errors |= (unsigned long)(close((int)copies[0]) != 0) << 2;
+    errors |= (unsigned long)(close((int)copies[1]) != 0) << 2;
+  }
   int status = 0;
   long waited = -1;
   if (exit_order == LIFECYCLE_WAIT_BEFORE_EOF) {
     waited = child > 0 ? syscall3(SYS_WAITPID, child, (long)&status, 0) : -1;
   }
   unsigned char payload[4] = {0};
-  errors |= (unsigned long)(read((int)ends[0], payload, 4) != 4 || payload[0] != 17 || payload[1] != 44 ||
-                            payload[2] != 23 || payload[3] != 99)
+  const int reader = (int)ends[0];
+  long count = warmup ? read_before_wait(reader, payload, 4) : read(reader, payload, 4);
+  errors |= (unsigned long)(count != 4 || payload[0] != 17 || payload[1] != 44 || payload[2] != 23 || payload[3] != 99)
             << 4;
-  errors |= (unsigned long)(read((int)ends[0], payload, 1) != 0) << 5;
-  if (exit_order == LIFECYCLE_EOF_BEFORE_WAIT) {
-    // Observe final EOF before waitpid can reap the child. The exit path must
-    // release its inherited writer before publishing the process as a Zombie.
+  count = warmup ? read_before_wait(reader, payload, 1) : read(reader, payload, 1);
+  errors |= (unsigned long)(count != 0) << 5;
+  if (warmup) {
+    // Each pipe must reach EOF before waitpid can release a Zombie's remaining resources.
+    unsigned char marker = 0;
+    errors |= (unsigned long)(read_before_wait(extra[0], &marker, 1) != 1 || marker != '!') << 11;
+    errors |= (unsigned long)(read_before_wait(extra[0], &marker, 1) != 0) << 12;
+    errors |= (unsigned long)(close(extra[0]) != 0) << 6;
     waited = child > 0 ? syscall3(SYS_WAITPID, child, (long)&status, 0) : -1;
   }
   if (child <= 0 || waited != child || status != (37 << 8)) {
@@ -380,12 +437,132 @@ static int fp_fault_isolated(int simd) {
 }
 #endif
 
+static unsigned long user_ranges_and_numbers(void) {
+  unsigned long errors = user_ranges();
+  // Bits 32..39 distinguish number failures from the lower range-check bits.
+  errors |= numbers_regression() << 32;
+  return errors;
+}
+
+static unsigned long fork_exec_exit_reap(void) {
+  unsigned long errors = 0;
+#if defined(__x86_64__)
+  set_fp_state(0);
+  syscall0(SYS_SCHED_YIELD);
+  errors |= !parent_fp_state();
+#endif
+  long child = syscall0(SYS_FORK);
+#if defined(__x86_64__)
+  errors |= (unsigned long)!parent_fp_state() << 1; // live fork state
+#endif
+  if (child == 0) {
+    if (errors) {
+      _exit(97);
+    }
+#if defined(__x86_64__)
+    set_fp_state(1); // must not leak to the parent or survive exec
+#endif
+    const char *args[] = {"exec", 0};
+    syscall3(SYS_EXECVE, (long)"/validation_child.elf", (long)args, 0);
+    _exit(99);
+  }
+  int status = 0;
+  long waited = child > 0 ? syscall3(SYS_WAITPID, child, (long)&status, 0) : -1;
+  int child_status = status;
+  long reaped = child > 0 ? syscall3(SYS_WAITPID, child, (long)&status, 1) : 0;
+#if defined(__x86_64__)
+  errors |= (unsigned long)!fp_fault_isolated(0) << 2;
+  errors |= (unsigned long)!parent_fp_state() << 4;
+#endif
+  errors |= (unsigned long)!(child > 1 && waited == child && ((child_status >> 8) & 255) == 37 && reaped < 0) << 5;
+  return errors;
+}
+
+static unsigned long yield_reuse(long pid) {
+  unsigned long errors = 0;
+  for (unsigned i = 0; i < 64; ++i) {
+    errors |= sched_yield() != 0 || getpid() != pid;
+  }
+  return errors;
+}
+
+static unsigned long cross_cpu_roundtrip(void) { return pipe_cross_cpu_roundtrip(256); }
+
+static unsigned long cross_cpu_exit_reap(void) {
+  // Each peer exits on CPU1 just after its reply wakes CPU0. Repeated short
+  // exchanges exercise exit racing waitpid with a fresh child each time.
+  unsigned long errors = 0;
+  for (unsigned i = 0; i < 128 && !errors; ++i) {
+    errors = pipe_cross_cpu_roundtrip(1);
+  }
+  return errors;
+}
+
+// Control pairs arm and release failures in fd cloning, process allocation and the four metadata stages.
+static unsigned long fork_fd_allocation_rollback(void) { return fork_allocation_rollback(40, 41, 16); }
+
+static unsigned long fork_process_allocation_rollback(void) { return fork_allocation_rollback(44, 45, 4); }
+
+static unsigned long fork_metadata_allocation_rollback(void) { return fork_allocation_rollback(46, 47, 4); }
+
+static long run_user_case(long index, unsigned long (*test)(void)) {
+  control(1, index, 0);
+  const unsigned long errors = test();
+  return control(2, errors == 0, (long)errors);
+}
+
+static void run_users(void) {
+  const long pid = getpid();
+  control(1, 0, 0);
+  // Slot 510 is an invalid production syscall next to reserved validation
+  // slot 511; rejection must not prevent this PID1 worker from continuing.
+  if (!control(2, pid == 1 && syscall0(SYS_GETPPID) == 0 && syscall0(510) < 0, 0)) {
+    return;
+  }
+  if (!run_user_case(1, user_ranges_and_numbers) || !run_user_case(2, fork_exec_exit_reap) ||
+      !run_user_case(3, pipe_output_rollback)) {
+    return;
+  }
+
+  control(1, 4, 0);
+  const unsigned long errors = yield_reuse(pid);
+  if (!control(2, errors == 0, (long)errors)) {
+    return;
+  }
+
+  unsigned long (*const tests[])(void) = {wait_status_rollback,
+                                          pipe_waits_for_writer,
+                                          cross_cpu_roundtrip,
+                                          pipe_waits_for_reader,
+                                          cross_cpu_exit_reap,
+                                          fork_fd_allocation_rollback,
+                                          mmap_heap_rollback,
+                                          fork_process_allocation_rollback,
+                                          fork_metadata_allocation_rollback,
+                                          pipe_atomic_write,
+                                          pipe_multi_reader};
+  enum { FIRST_INDEX = 5, TEST_COUNT = sizeof(tests) / sizeof(tests[0]) };
+  _Static_assert(FIRST_INDEX + TEST_COUNT == 16, "Dispatch all 16 users cases");
+  for (long i = 0; i < TEST_COUNT; ++i) {
+    if (!run_user_case(FIRST_INDEX + i, tests[i])) {
+      break;
+    }
+  }
+}
+
 void _start(long argc, const char **argv) {
   // Native ELF entry passes argc/argv in registers on every supported ISA.
   // Dispatch before workload control: these children report through waitpid.
   // The selector invocation is exactly: validation signals <case>.
   if (argc == 3 && argv && streq(argv[1], "signals")) {
     _exit(signal_case(argv[2]));
+  }
+  if (argc == 2 && argv && streq(argv[1], "pipe-after-exec")) {
+    const int closed = syscall3(SYS_FCNTL, 3, F_GETFD, 0) == -9 && syscall3(SYS_FCNTL, 4, F_GETFD, 0) == -9;
+    const int kept = syscall3(SYS_FCNTL, 5, F_GETFD, 0) == 0 && syscall3(SYS_FCNTL, 5, F_GETFL, 0) == O_NONBLOCK;
+    // The surviving read duplicate must see EOF once exec closes the only writer.
+    char byte;
+    _exit(closed && kept && read(5, &byte, 1) == 0 && close(5) == 0 ? 37 : 99);
   }
 
   // Native affinity syscall 20 uses a u32 mask; bit 0 pins validation to CPU0.
@@ -454,7 +631,7 @@ void _start(long argc, const char **argv) {
                                             ipc_reply_handoff_drop,  ipc_priority_latency,  ipc_reply_handoff_latency,
                                             ipc_domain_control,      ipc_domain_selection,  ipc_domain_wait_any,
                                             ipc_domain_spawn,        ipc_code_revocation,   ipc_code_service_survival,
-                                            ipc_sched_profile};
+                                            ipc_sched_profile,       ipc_queued_reply_exit};
     for (long test = 0; test < (long)(sizeof(tests) / sizeof(tests[0])); ++test) {
       control(1, test, 0);
       unsigned long errors = tests[test]();
@@ -470,6 +647,7 @@ void _start(long argc, const char **argv) {
         "exec /busybox.elf ash -c '[ \"$HOSTNAME\" = moss ] && [ \"$MOSS_APP\" = \"value with spaces\" ] && "
         "exit 37; exit 98'",
         "set -o pipefail || exit 91; (exit 7) | /busybox.elf cat; [ \"$?\" -eq 7 ] || exit 92; "
+        "/busybox.elf ash -c '/busybox.elf grep -qx moss <&7' 7<<'END' || exit 93\nmoss\nEND\n"
         "count=$(printf 'moss\\nother\\nmoss again\\n' | /busybox.elf cat | "
         "/busybox.elf grep moss | /busybox.elf wc -l); [ \"$?\" -eq 0 ] && [ \"$count\" -eq 2 ] && "
         "printf 'pipeline ok\\n' && exit 37; exit 98",
@@ -715,7 +893,8 @@ void _start(long argc, const char **argv) {
                            "console_interrupted",
                            "console_partial_interrupt",
                            "console_restarted",
-                           "console_multi_reader"};
+                           "console_multi_reader",
+                           "group_signal_wait"};
     const unsigned count = mode == 24 ? 1 : sizeof(cases) / sizeof(cases[0]);
     for (unsigned test = 0; test < count; ++test) {
       control(1, test, 0);
@@ -732,8 +911,9 @@ void _start(long argc, const char **argv) {
     control(3, 0, 0);
   } else if (mode == 5) {
     // Preserve the users.vm driver's numbered case order.
-    unsigned long (*const tests[])(void) = {vm_private_cow, vm_readonly_cow, vm_access_permissions, vm_brk_lifecycle,
-                                            vm_instruction_publication};
+    unsigned long (*const tests[])(void) = {
+        vm_private_cow,      vm_readonly_cow,  vm_access_permissions, vm_brk_lifecycle, vm_instruction_publication,
+        vm_fork_inheritance, vm_partial_unmap, vm_shared_anonymous};
     for (long test = 0; test < (long)(sizeof(tests) / sizeof(tests[0])); ++test) {
       control(1, test, 0);
       unsigned long errors = tests[test]();
@@ -752,107 +932,7 @@ void _start(long argc, const char **argv) {
     }
     control(3, 0, 0);
   } else if (mode == 1) {
-    long pid = getpid();
-    control(1, 0, 0);
-    // Slot 510 is an invalid production syscall next to reserved validation
-    // slot 511; rejection must not prevent this PID1 worker from continuing.
-    if (control(2, pid == 1 && syscall0(SYS_GETPPID) == 0 && syscall0(510) < 0, 0)) {
-      control(1, 1, 0);
-      unsigned long errors = user_ranges();
-      // Reuse this existing users case: bits 32..39 distinguish number failures
-      // from the lower range-check bits without adding a control-protocol mode.
-      errors |= numbers_regression() << 32;
-      if (!control(2, errors == 0, (long)errors)) {
-        control(3, 0, 0);
-      }
-      control(1, 2, 0);
-      unsigned long context_errors = 0;
-#if defined(__x86_64__)
-      set_fp_state(0);
-      syscall0(SYS_SCHED_YIELD);
-      context_errors |= !parent_fp_state();
-#endif
-      long child = syscall0(SYS_FORK);
-#if defined(__x86_64__)
-      context_errors |= (unsigned long)!parent_fp_state() << 1; // live fork state
-#endif
-      if (child == 0) {
-        if (context_errors) {
-          _exit(97);
-        }
-#if defined(__x86_64__)
-        set_fp_state(1); // must not leak to the parent or survive exec
-#endif
-        const char *args[] = {"exec", 0};
-        syscall3(SYS_EXECVE, (long)"/validation_child.elf", (long)args, 0);
-        _exit(99);
-      }
-      int status = 0;
-      long waited = child > 0 ? syscall3(SYS_WAITPID, child, (long)&status, 0) : -1;
-      int child_status = status;
-      long reaped = child > 0 ? syscall3(SYS_WAITPID, child, (long)&status, 1) : 0;
-#if defined(__x86_64__)
-      context_errors |= (unsigned long)!fp_fault_isolated(0) << 2;
-      context_errors |= (unsigned long)!parent_fp_state() << 4;
-#endif
-      context_errors |=
-          (unsigned long)!(child > 1 && waited == child && ((child_status >> 8) & 255) == 37 && reaped < 0) << 5;
-      if (control(2, context_errors == 0, (long)context_errors)) {
-        control(1, 3, 0);
-        unsigned long errors = pipe_output_rollback();
-        if (control(2, errors == 0, (long)errors)) {
-          control(1, 4, 0);
-          errors = 0;
-          for (unsigned i = 0; i < 64; ++i) {
-            errors |= sched_yield() != 0 || getpid() != pid;
-          }
-          if (control(2, errors == 0, (long)errors)) {
-            control(1, 5, 0);
-            errors = wait_status_rollback();
-            if (control(2, errors == 0, (long)errors)) {
-              control(1, 6, 0);
-              errors = pipe_waits_for_writer();
-              if (control(2, errors == 0, (long)errors)) {
-                control(1, 7, 0);
-                errors = pipe_cross_cpu_roundtrip(256);
-                if (control(2, errors == 0, (long)errors)) {
-                  control(1, 8, 0);
-                  errors = pipe_waits_for_reader();
-                  if (control(2, errors == 0, (long)errors)) {
-                    control(1, 9, 0);
-                    // Each peer exits on CPU1 just after its reply wakes CPU0.
-                    // Repeated short exchanges exercise exit racing waitpid,
-                    // not just the data transfer of one long-lived child.
-                    for (unsigned i = 0; i < 128 && !errors; ++i) {
-                      errors = pipe_cross_cpu_roundtrip(1);
-                    }
-                    if (control(2, errors == 0, (long)errors)) {
-                      control(1, 10, 0);
-                      // 40/41 targets fd-table cloning, 44/45 process allocation,
-                      // and 46/47 four metadata stages; counts 16/4 bound repetition.
-                      errors = fork_allocation_rollback(40, 41, 16);
-                      if (control(2, errors == 0, (long)errors)) {
-                        control(1, 11, 0);
-                        errors = mmap_heap_rollback();
-                        if (control(2, errors == 0, (long)errors)) {
-                          control(1, 12, 0);
-                          errors = fork_allocation_rollback(44, 45, 4);
-                          if (control(2, errors == 0, (long)errors)) {
-                            control(1, 13, 0);
-                            errors = fork_allocation_rollback(46, 47, 4);
-                            control(2, errors == 0, (long)errors);
-                          }
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-    }
+    run_users();
     control(3, 0, 0);
   }
 #if defined(__x86_64__)
@@ -880,6 +960,16 @@ void _start(long argc, const char **argv) {
       long peer = control(7, affinity, 0);
       if (peer == 2) {
         peer = control(7, 1, syscall1(SYS_PIPE, (long)vm_rodata));
+        // The rollback and console checks leave only stdio open in this peer.
+        int ends[4] = {-1, -1, -1, -1}; // Guard against the legacy two-long copyout.
+        const long created = control(7, 2, pipe2(ends, O_CLOEXEC | O_NONBLOCK));
+        if (peer != 1 || created != 1 || ends[0] != 3 || ends[1] != 4 || ends[2] != -1 || ends[3] != -1 ||
+            dup(ends[0]) != 5) {
+          _exit(98);
+        }
+        char *args[] = {"validation", "pipe-after-exec", 0};
+        execve("/validation.elf", args, 0);
+        _exit(99);
       }
       _exit(peer == 1 ? 37 : 99);
     }

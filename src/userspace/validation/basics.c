@@ -92,6 +92,133 @@ unsigned long numbers_regression(void) {
   return errors | ((unsigned long)(failed != 0) << 7);
 }
 
+static int wait_for_pipe_sleep(long child, long fd) {
+  // Op 39 checks the sleeping syscall frame and fd for this case.
+  long ready;
+  while ((ready = control(39, child, fd)) == 0) {
+    sched_yield();
+  }
+  return ready == 1;
+}
+
+unsigned long pipe_atomic_write(void) {
+  long ends[2];
+  if (pipe(ends) != 0) {
+    return 1;
+  }
+  // One marker leaves both PIPE_BUF-sized writes one byte short of fitting.
+  // After draining it, each complete record must wrap around the ring.
+  unsigned char record[4096];
+  long writers[2] = {-1, -1};
+  unsigned long errors = write((int)ends[1], "!", 1) != 1 ? 2 : 0;
+  for (unsigned w = 0; w < 2 && !errors; ++w) {
+    writers[w] = fork();
+    if (writers[w] == 0) {
+      if (close((int)ends[0]) != 0) {
+        _exit(91);
+      }
+      for (unsigned i = 0; i < sizeof(record); ++i) {
+        record[i] = (unsigned char)(i + w);
+      }
+      _exit(write((int)ends[1], record, sizeof(record)) == sizeof(record) ? 37 : 92);
+    }
+    if (writers[w] < 0) {
+      errors = 4;
+      break;
+    }
+    if (!wait_for_pipe_sleep(writers[w], ends[1])) {
+      errors = 8;
+    }
+  }
+  errors |= (unsigned long)(close((int)ends[1]) != 0) << 4;
+  if (!errors) {
+    errors |= (unsigned long)(read((int)ends[0], record, sizeof(record)) != 1 || record[0] != '!') << 5;
+    // Either writer may win. Drain even malformed records before reaping.
+    unsigned seen = 0;
+    long count;
+    while ((count = read((int)ends[0], record, sizeof(record))) > 0) {
+      if (count != sizeof(record) || record[0] > 1 || (seen & (1U << record[0]))) {
+        errors |= 64;
+        continue;
+      }
+      seen |= 1U << record[0];
+      for (unsigned i = 1; i < sizeof(record); ++i) {
+        errors |= (unsigned long)(record[i] != (unsigned char)(i + record[0])) << 7;
+      }
+    }
+    errors |= (unsigned long)(count != 0 || seen != 3) << 8;
+  }
+  errors |= (unsigned long)(close((int)ends[0]) != 0) << 9;
+  for (unsigned w = 0; w < 2; ++w) {
+    if (writers[w] > 0) {
+      errors |= (unsigned long)!wait_exit(writers[w], 37) << 10;
+    }
+  }
+  return errors;
+}
+
+unsigned long pipe_multi_reader(void) {
+  long ends[2], reports[2];
+  if (pipe(ends) != 0) {
+    return 1;
+  }
+  if (pipe(reports) != 0) {
+    close((int)ends[0]);
+    close((int)ends[1]);
+    return 2;
+  }
+
+  long readers[2] = {-1, -1};
+  unsigned long errors = 0;
+  for (unsigned i = 0; i < 2; ++i) {
+    readers[i] = fork();
+    if (readers[i] == 0) {
+      if (close((int)ends[1]) != 0 || close((int)reports[0]) != 0) {
+        _exit(91);
+      }
+      char bytes[2] = {0};
+      long count = read((int)ends[0], bytes, sizeof(bytes));
+      // Each reader reports only its first read. Either can get the short payload.
+      const char report = count == 0 ? 'E' : 'D';
+      if (write((int)reports[1], &report, 1) != 1) {
+        _exit(92);
+      }
+      if (count != 0) {
+        if (count != 1 || bytes[0] != '!' || bytes[1] != 0) {
+          _exit(93);
+        }
+        count = read((int)ends[0], bytes, sizeof(bytes));
+      }
+      _exit(count == 0 ? 37 : 94);
+    }
+    if (readers[i] < 0 || !wait_for_pipe_sleep(readers[i], ends[0])) {
+      errors = 4;
+      break;
+    }
+  }
+  errors |= (unsigned long)(close((int)reports[1]) != 0) << 3;
+  char report;
+  // Wait for consumption before checking that both readers are asleep again.
+  if (!errors && (write((int)ends[1], "!", 1) != 1 || read((int)reports[0], &report, 1) != 1 || report != 'D')) {
+    errors = 16;
+  }
+  for (unsigned i = 0; i < 2 && !errors; ++i) {
+    errors |= (unsigned long)!wait_for_pipe_sleep(readers[i], ends[0]) << 5;
+  }
+  errors |= (unsigned long)(close((int)ends[1]) != 0) << 6;
+  errors |= (unsigned long)(close((int)ends[0]) != 0) << 7;
+  for (unsigned i = 0; i < 2; ++i) {
+    if (readers[i] > 0) {
+      errors |= (unsigned long)!wait_exit(readers[i], 37) << 8;
+    }
+  }
+  if (!errors) {
+    errors |= (unsigned long)(read((int)reports[0], &report, 1) != 1 || report != 'E') << 9;
+  }
+  errors |= (unsigned long)(close((int)reports[0]) != 0) << 10;
+  return errors;
+}
+
 unsigned long user_ranges(void) {
   unsigned check = 0;
   unsigned long failures = 0;

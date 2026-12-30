@@ -286,7 +286,7 @@ int main(int argc, char **argv) {
     struct FileObject *file = find_badge(files, request.badge);
     if (request.capability && request.badge == MOSS_FILE_ROOT_BADGE && request.size == MOSS_FILE_LIST_BYTES &&
         request.payload[0] == MOSS_FILE_LIST && request.rights == MOSS_CAP_MAP_WRITE) {
-      long mapped = syscall2(SYS_MEM_MAP, (long)request.capability, MOSS_CAP_MAP_WRITE);
+      long mapped = syscall3(SYS_MEM_MAP_EXACT, (long)request.capability, MOSS_CAP_MAP_WRITE, MOSS_MEM_OBJECT_BYTES);
       if (mapped > 0) {
         list_root(files, moss_file_get_u64(request.payload + 1), (unsigned char *)mapped, &response);
         if (syscall2(SYS_MUNMAP, mapped, MOSS_MEM_OBJECT_BYTES) != 0) {
@@ -307,7 +307,8 @@ int main(int argc, char **argv) {
       int appending = file && !file->boot_data && !file->sealed && valid_count &&
                       request.payload[0] == MOSS_FILE_APPEND && request.rights == MOSS_CAP_MAP_READ && offset == 0;
       if (reading || writing || appending) {
-        long mapped = syscall2(SYS_MEM_MAP, (long)request.capability, reading ? MOSS_CAP_MAP_WRITE : MOSS_CAP_MAP_READ);
+        long mapped = syscall3(SYS_MEM_MAP_EXACT, (long)request.capability,
+                               reading ? MOSS_CAP_MAP_WRITE : MOSS_CAP_MAP_READ, MOSS_MEM_OBJECT_BYTES);
         if (mapped > 0) {
           unsigned int transferred = 0;
           unsigned long write_offset = appending ? file->length : (unsigned long)offset;

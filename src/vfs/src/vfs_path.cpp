@@ -7,12 +7,26 @@ module moss.vfs;
 
 namespace moss::kernel::vfs {
 
+static_assert([] {
+  Inode dir{};
+  dir.type = FileType::Directory;
+  dir.mode = S_IXGRP | S_IROTH;
+  dir.uid = 1;
+  dir.gid = 20;
+  constexpr u32 groups[]{10, 20};
+  const AccessIdentity member{.uid = 2, .gid = 3, .groups = groups, .group_count = 2};
+  const AccessIdentity owner{.uid = dir.uid, .gid = 3, .groups = groups, .group_count = 2};
+  const AccessIdentity outsider{.uid = 2, .gid = 3, .groups = groups, .group_count = 1};
+  return can_search(dir, member) && !can_access(dir, member, 4) && !can_search(dir, owner) &&
+         !can_search(dir, outsider) && can_access(dir, outsider, 4);
+}());
+
 Dentry *resolve_path(const char *path) noexcept {
   containers::LockGuard<containers::IrqSpinLock> guard(namespace_lock);
   return resolve_path_locked(path);
 }
 
-Dentry *resolve_path_locked(const char *path, VfsError *error, Dentry *start, u32 uid, u32 gid) noexcept {
+Dentry *resolve_path_locked(const char *path, VfsError *error, Dentry *start, AccessIdentity identity) noexcept {
   if (error) {
     *error = VfsError::NoEntry;
   }
@@ -58,7 +72,7 @@ Dentry *resolve_path_locked(const char *path, VfsError *error, Dentry *start, u3
       }
       return nullptr; // not a directory
     }
-    if (!can_search(*current->inode, uid, gid)) {
+    if (!can_search(*current->inode, identity)) {
       if (error) {
         *error = VfsError::PermDenied;
       }

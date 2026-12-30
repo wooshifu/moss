@@ -58,6 +58,27 @@ HeapPressure *user_heap_pressure = nullptr;
 LifecycleResources user_heap_baseline;
 } // namespace
 
+extern "C" void moss_validation_process_published(u32 pid) noexcept {
+  if (!ut::same_id(selection, "users.libc") || !ut::same_id(active_case, "filesystem_permissions")) {
+    return;
+  }
+  // Fork must publish group membership and credentials together.
+  const auto caller = process::current_process();
+  const auto child = process::g_process_manager->find_process(pid);
+  if (!ut::expect(caller && child)) {
+    return;
+  }
+  const auto expected = caller->credentials();
+  const auto actual = child->credentials();
+  ut::expect(child->pgid() == caller->pgid() && child->sid() == caller->sid() && child->sid() != 0);
+  ut::expect(actual.uid == expected.uid && actual.gid == expected.gid && actual.euid == expected.euid &&
+             actual.egid == expected.egid && actual.saved_uid == expected.saved_uid &&
+             actual.saved_gid == expected.saved_gid);
+  ut::expect(actual.groups.count == expected.groups.count &&
+             expected.groups.count <= process::SupplementaryGroups::capacity &&
+             moss::memcmp(actual.groups.ids, expected.groups.ids, expected.groups.count * sizeof(u32)) == 0);
+}
+
 extern "C" void moss_validation_fd_clone(bool entering) noexcept {
   if (!fork_clone_pressure || fork_clone_exhausted) {
     return;

@@ -28,7 +28,7 @@ RAW_HEADER_QWORDS = 19
 RAW_MAGIC = 0xFF6C70726F667281
 RAW_VERSION = 11
 RAW_VALUE_KIND_LAST = 2
-BASE_IGNORE_FILENAME = (r"third_party|src/test|src/fdt/libfdt")
+BASE_IGNORE_FILENAME = r"third_party|src/test|src/fdt/libfdt"
 CRITICAL_BRANCH_MODULES = {
     "kernel/src/syscall_table.cpp": 83.5,
     "process/src/process-scheduler.cppm": 83.5,
@@ -133,7 +133,6 @@ def totals(export: str) -> dict[str, Any]:
     return value
 
 
-
 def load_ignore_regex(path: Path) -> str:
     """Build the llvm-cov filename filter from the explicit ignore manifest."""
     patterns = [BASE_IGNORE_FILENAME]
@@ -189,17 +188,13 @@ def audit_coverage(
                 **row,
                 "lines": {
                     **row["lines"],
-                    "percent": (row["lines"]["count"] - row["lines"]["missed"])
-                    * 100.0
-                    / row["lines"]["count"]
+                    "percent": (row["lines"]["count"] - row["lines"]["missed"]) * 100.0 / row["lines"]["count"]
                     if row["lines"]["count"]
                     else 0.0,
                 },
                 "branches": {
                     **row["branches"],
-                    "percent": (row["branches"]["count"] - row["branches"]["missed"])
-                    * 100.0
-                    / row["branches"]["count"]
+                    "percent": (row["branches"]["count"] - row["branches"]["missed"]) * 100.0 / row["branches"]["count"]
                     if row["branches"]["count"]
                     else 0.0,
                 },

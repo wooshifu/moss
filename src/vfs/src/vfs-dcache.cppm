@@ -75,25 +75,25 @@ inline containers::IrqSpinLock namespace_lock;
 /// Internal walk; the caller holds namespace_lock while using the borrowed result.
 /// If supplied, error describes a failed walk; ignore it on success.
 [[nodiscard]] Dentry *resolve_path_locked(const char *path, VfsError *error = nullptr, Dentry *start = nullptr,
-                                          u32 uid = 0, u32 gid = 0) noexcept;
+                                          AccessIdentity identity = {}) noexcept;
 
 /// Requested R/W/X bits use the native access() mask (4/2/1).
-[[nodiscard]] inline bool can_access(const Inode &inode, u32 uid, u32 gid, u32 mask) noexcept {
-  if (uid == 0) {
+[[nodiscard]] constexpr bool can_access(const Inode &inode, AccessIdentity identity, u32 mask) noexcept {
+  if (identity.uid == 0) {
     return !(mask & 1) || inode.is_directory() || (inode.mode & (S_IXUSR | S_IXGRP | S_IXOTH)) != 0;
   }
   // POSIX mode packs three rwx triplets: owner at bit 6, group at 3, others at 0.
   u32 shift = 0;
-  if (uid == inode.uid) {
+  if (identity.uid == inode.uid) {
     shift = 6;
-  } else if (gid == inode.gid) {
+  } else if (identity.in_group(inode.gid)) {
     shift = 3;
   }
   return ((inode.mode >> shift) & mask) == mask;
 }
 
-[[nodiscard]] inline bool can_search(const Inode &inode, u32 uid, u32 gid) noexcept {
-  return can_access(inode, uid, gid, 1);
+[[nodiscard]] constexpr bool can_search(const Inode &inode, AccessIdentity identity) noexcept {
+  return can_access(inode, identity, 1);
 }
 
 /// Allocate a new Dentry from the global dentry pool.

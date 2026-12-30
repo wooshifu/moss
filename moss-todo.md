@@ -14,7 +14,7 @@ Moss 已具备三架构真实启动、SMP、用户态与进程执行路径。后
 1. **隔离缺陷尚未全部闭合。** 已修复内核映射 USER，并收紧三架构最终内核 W^X；syscall 0 原始 UART 指针旁路已删除，用户地址域/VMA 准入与跨 VMA 权限校验已补。`3461c749` 改为原生 TrapFrame、按 ISA 净化信号返回状态；3.20～3.34 补共享用户复制、受控 COW OOM、地址空间持有、软件 VM 事务和同步页租约。3.35～3.39 补三架构 TLB 失效、活动硬件 root 拥有权及首次 CPU 注册交错；3.40 已关闭原生信号帧/备用栈的恶意输入验收。共享 exec 的线程/root 协调、异步长期页 pin 和更多并发 VM 交错仍未闭合。
 2. **部分基础修复已落地，但所有权验收未完成。** `e7fe8c91` 已验证 heap/PFA 对齐与释放、保留洞和多 bank 耗尽、当前布局及页表/元数据哨兵。`c895c876` 修复指针发布误删可达节点；伪 RCU 已删除，锁保护的拥有型容器已有持有读者、重入与双 CPU 交错测试。IRQ/驱动/IPC 复合生命周期、页引用并发及完整启动保留集合仍待完成。
 3. **跨架构入口已统一，完整进程语义仍待补。** 三 ISA 用单一原生帧指针传递 syscall，fork 不再猜内核栈偏移，信号返回桩由各 ISA 汇编产生；3.24～3.26 已闭合当前单地址空间模型下的 brk、exec 事务和受支持静态 ELF LoadPlan。GP/条件码、基本信号往返、nanosleep 捕获信号中断、限定 SA_RESTART 重试、CPU-bound IRQ 返回投递、基本 STOP/CONT 交接、SA_NOCLDSTOP、SA_NOCLDWAIT/显式 SIG_IGN 自动回收、信号 action 一致快照、进程组 wait 筛选和成员变更唤醒，以及 waitpid 停止/继续与信号致死状态报告通过，不代表全部 FP/TLS 继承、完整 POSIX job control、动态加载、共享 LOAD 页或共享地址空间 VM 并发已经可靠。
-4. **旧停滞记录应保留，不能直接当作当前复现。** 退出已改为经 `context_switch` 返回活跃 bootstrap 栈，不再在 C++ 帧中直接修改 SP。默认 `users.lifecycle` 已覆盖 1,000 次 fork/exec/exit/wait 和资源检查，并随最近记录的九预设矩阵通过；旧第 28 次停滞的原版本红绿对照、1/16 CPU 长循环与更广的生命周期压力仍缺。
+4. **Keep historical stalls separate from current results.** Exit returns to the bootstrap stack via `context_switch`. ARM64 Debug passed 1,000 cycles at 1, 4 and 16 CPUs (§3.125). The original cycle-28 stall still needs attribution.
 5. **测试已从基础语言检查升级为真实内核检查，覆盖仍有边界。** 3.75 的九预设 CTest 为 44/44，IPC 和启动驱动边界收敛后的两轮均为 53/53（3.76～3.77）；后者包含 Release 的三个 benchmark、ARM64 Debug console 登记探针，以及 ARM64/x64 的真实 IRQ/等待登记交错。默认用户套件包含 COW/OOM、恶意信号帧、部分用户复制故障、双 console 读者、管道与 nanosleep 信号中断、限定 SA_RESTART 重试、基本 STOP/CONT、SA_NOCLDSTOP、SA_NOCLDWAIT/显式 SIG_IGN 自动回收、信号 action 更新的受控交错及忽略动作的待处理清理、进程组 wait 筛选和成员变更唤醒、waitpid 停止/继续与信号致死状态报告及 1,000 次生命周期；这不证明全部 uaccess 故障、确定性调度竞争或真机可靠性。
 
 2026-09-24 的代码已经有进程局部 capability、同步控制 IPC、多页共享内存对象、用户态 supervisor、进程兼容服务、处理启动归档和 `/scratch` 的平坦文件/命名空间服务，以及由启动域工厂 capability 授权的原生域构造。独立 Code Authority Service 接受 supervisor 与受委托 Loader 的私有批准请求；Loader 可从不具名文件装载带有界启动参数的静态原生域，supervisor 可将进入当前恢复 scope 的域登记为兼容服务子进程。普通 shell 文件、POSIX `execve` 的 ELF 加载和启动设备仍依赖内核路径；POSIX 进程/信号仍有内核兼容路径。这些限定服务与机制不能视为 ADR-0015、0018、0024～0027 已完成。后续按已接受的 ADR 逐步迁移，并继续验证现存路径的安全与所有权边界。
@@ -2095,42 +2095,813 @@ idle 注释原称 NO_HZ_IDLE，但周期调度 timer 实际保持全局 heap 非
 完整镜像身份、Release 成本对照、原始证据与剩余范围见
 [本批验收](docs/rpi3b-periodic-scan-validation.md)。MOSS-017 和历史超时继续开放。
 
+### 3.118 Hybrid kernel regression evidence
+
+2026-12-30, Linux host, Clang 24.0.0, QEMU 11.1.3, working tree based on `16593140`.
+Report IDs below resolve to `build/<preset>/validation/<ID>/results.json`. The source and
+validation image columns are SHA-256 prefixes from each report. The complete hashes, fixture,
+symbol identity, guest arguments, serial log and per-case results belong to that run.
+Do not combine different source snapshots into one release claim.
+
+Catalog 95, four CPUs. All selected cases passed in these focused runs.
+Debug ran `users.libc`, `mm.transactions`, `users`, `vfs`, `syscall_contracts`,
+`users.signals`, `users.vm` and `users.ipc`. Release also ran `timers`, `users.timers`,
+`scheduler`, `vfs.smp`, `page_table` and `mm.permissions`.
+
+| Preset | Report | Cases | Source | Image |
+| --- | --- | ---: | --- | --- |
+| arm64-debug | 1798562380777379293 | 157 | 4697bb43a25b | de2488bfd495 |
+| x64-debug | 1798562411146822313 | 157 | 9a1195de00b6 | a02862968f92 |
+| riscv64-debug | 1798562380779106781 | 157 | 4697bb43a25b | 39c9b15d60db |
+| arm64-release | 1798562506606442807 | 221 | 8045d5eae651 | 963640e14569 |
+| x64-release | 1798562506610638731 | 221 | 8045d5eae651 | 22f85e45f3e0 |
+| riscv64-release | 1798562506603832950 | 221 | 8045d5eae651 | b064dd78662a |
+
+- MOSS-002/008–010. Stack growth checks the entire extension and a guard page before committing.
+  Tests cover stale COW permissions, preservation of denied mappings and page counts, multiple PPNs
+  and fork allocation rollback including the kernel stack. The fork rollback cases belong to
+  `users`. Additional `riscv64-debug` Sv39 report `1798561735650697397` passed 68 cases
+  (source `c08d491d6ca1`, image `027d51c3de62`).
+- MOSS-014/020/031. Kernel real, effective and saved IDs, signal permission and mlibc setters
+  were exercised. Slots 22–24 retain the deployed scheduler queries. See [ADR-0038](docs/adr/0038-keep-posix-credentials-in-process.md).
+  Supplementary groups, set-ID executables and complete managed-session semantics remain open.
+- MOSS-017/019/029. Run-queue ownership, RB reinsertion, timer cancellation and x64 frequency
+  conversion have focused cases. `arm64-debug` 16-CPU GICv3 scheduler report `1798561931083036061`
+  passed 32 cases (source `703f6fafcb3d`, image `709c4713f02c`). These predate further dispatch changes.
+- MOSS-022/023. `arm64-debug` 1-CPU GICv2 report `1798562914493555715` and 16-CPU GICv3
+  report `1798562846711958799` each passed 1,000 lifecycle iterations and 3,036 assertions
+  (source `8045d5eae651`, image `025f902a3c19`). EOF preceded wait and all eleven counters
+  recovered at every checkpoint. The historical cycle-28 stall still lacks a causal comparison.
+- MOSS-024–026. Shared offsets, FD reuse during a retained read, paired pipe flags, blocked
+  writers losing their last reader, multi-reader/writer behavior and resource exhaustion were exercised.
+  These runs used the initial two-long libc adapter. The revised two-int copyout in
+  [ADR-0037](docs/adr/0037-publish-pipe-flags-with-descriptors.md) requires fresh validation.
+
+Retained failures include `arm64-debug` libc result 106 (`1798561353356346839`), stale COW ownership
+on ARM64/x64/RV64 Debug (`1798561475472532935`, `1798561476657996185`, `1798561476658261508`),
+and 22 of 23 IPC cases plus a scheduler catalog mismatch (`arm64-debug` `1798561607935589785`).
+Scheduler timeouts on `arm64-debug` (`1798561735652561056`, `1798561767668081211`) and
+`arm64-release` (`1798561861111944047`) preceded moving oversized fixtures off the stack.
+The missing libc group setter (`1798561989393953070`) and signal/stack assertions
+(`1798562206818472635`) preceded the passing `arm64-debug` retry `1798562357466561438`.
+
+The broader Debug run at source `7db238d99e34` failed. The concurrent COW peer reused the
+first round's phase after cleanup. ARM64 also logged unhandled secondary CPU exceptions
+during `irqchip` despite completing all six cases. x64 and RV64 attempted the unregistered
+ARM-only suite, and x64 faulted in `page_table/block_mapping_paths`.
+The focused reruns `1798568364130016376`, `1798568433361875348` and `1798568433826512818`
+reproduced the COW failures. Catalog 96 advances both peers together and exercises concurrent
+OOM followed by a one-page retry. It selects the IRQ controller suite only on ARM64.
+
+| Preset | Full catalog 95 failure | Image | Catalog 96 mm.concurrent only | Image | Cases |
+| --- | --- | --- | --- | --- | ---: |
+| arm64-debug | 1798568262648393309 | 592e931b44a6 | 1798568929170008033 | a2ae80fa8689 | 6/6 |
+| x64-debug | 1798568262658807898 | cce63dbcce48 | 1798568929176734391 | b8c832aa9ea7 | 6/6 |
+| riscv64-debug | 1798568262649056786 | 9ebf65d6e5e9 | 1798568929174938923 | 3e49dba45b4e | 6/6 |
+
+The three focused catalog 96 reports used source `63437c81e475`. The wider failures remain
+separate. None of these QEMU checks establishes physical Pi 3B+ acceptance, sustained-load
+behavior or same-board Release/Linux performance under [ADR-0036](docs/adr/0036-develop-a-general-purpose-hybrid-kernel.md).
+
+### 3.119 VM boundaries and block I/O (2026-12-30)
+
+Catalog 100, QEMU 11.1.3, four CPUs and 2048 MiB. Report IDs below refer to
+`build/<preset>/validation/<ID>/results.json`. Hashes are SHA-256 prefixes.
+Each column identifies a distinct build of the working tree based on `16593140`.
+
+| Preset | Storage and VM, source `faad62d98f75` | Image | Cases | Integrated, source `9726948b0a8e` | Image | Cases |
+| --- | --- | --- | ---: | --- | --- | ---: |
+| arm64-debug | 1798574834993647115 | e9225e548ca8 | 50/50 | 1798575411924461896 | 3079586da46f | 172/172 |
+| x64-debug | 1798574918848668852 | 0d93eeff4c94 | 49/49 | 1798575411923870430 | 7f9ae79a2153 | 172/172 |
+| riscv64-debug | 1798574834990290388 | 0713be505429 | 50/50 | 1798575411928495627 | 3d500b3295e5 | 172/172 |
+
+The first set ran `storage fdt mm.transactions mm.permissions users.vm`. ARM64 and RV64 also ran
+`storage.virtio` on disposable read-only and writable devices. The guest read all sectors, checked
+write protection and range errors, flushed, reset and reopened the device. The host compared both
+complete raw disks after QEMU exited. This assumes coherent identity DMA. The integrated set ran
+the five common workloads plus `users.libc users.exec users.ipc users.busybox users.timers vfs.smp scheduler`.
+It includes the later SDHC PIO register fixture. Physical power, clock, pins, media, write durability,
+filesystem recovery and Pi performance remain open under [ADR-0042](docs/adr/0042-keep-storage-requests-bounded-and-owned.md).
+
+[Partial unmap](docs/adr/0039-unmap-mmap-ranges-in-the-address-space.md) preserves the right
+fragment's object offset through lazy faults after both handles close. [Shared anonymous mappings](docs/adr/0041-share-anonymous-memory-through-memory-objects.md)
+preserve writes across fork on resident and previously untouched pages. The stack guard remains
+reserved after growth. ELF and native construction reject a segment touching the guard while
+accepting adjacent layouts. See [ADR-0043](docs/adr/0043-preserve-stack-guard-gaps.md).
+
+| Preset | Guard errors, source `5369c7658371` | libc exit 65, source `63b6b3328011` |
+| --- | --- | --- |
+| arm64-debug | 1798575266513324224 | 1798575342061955620 |
+| x64-debug | 1798575266512955870 | 1798575342054711998 |
+| riscv64-debug | 1798575266508993251 | 1798575342052610156 |
+
+The first failures were `boundary_load_plan` (mask `0x8`) and `domain_spawn` (mask `0x10000000`).
+The earlier checks exercised VMA admission alone and missed how the loaders reported conflicts.
+The next build passed those cases but failed anonymous mapping argument checks in `static_runtime`.
+Rebuilding the mlibc adapter to forward fd and offset gave the integrated results above.
+File backing, named shared memory, full regression coverage and current-board acceptance remain open.
+
+### 3.120 Console, managed fork and firmware isolation (2026-12-30)
+
+Catalog 100 on QEMU 11.1.3. The reports below use the paths and SHA-256 prefixes in §3.119.
+Each full run selected 39 workloads. Guest failure overrides the case count.
+
+| Preset | Source | Image | Report | Result |
+| --- | --- | --- | --- | --- |
+| arm64-debug | 960afb1ee757 | 9bafc42dc458 | 1798576130397290725 | 390 passed |
+| x64-debug | 960afb1ee757 | 69b404050f10 | 1798576130397271334 | 383 passed, one failed, one unrun |
+| riscv64-debug | 960afb1ee757 | abea23796e05 | 1798576130397864561 | 385 passed |
+| arm64-release | 2d404e512a89 | 1e0b6af5f3e0 | 1798576438123363773 | Failed during FDT despite 390 passing cases |
+| x64-release | 2d404e512a89 | 1fdeb04354eb | 1798576438120258041 | 385 passed |
+| riscv64-release | 2d404e512a89 | d05e21f4b5ac | 1798576438120256601 | 385 passed |
+| arm64-relwithdebinfo | 23ffcee3e3f0 | 7e3a88bc8a76 | 1798576646385843611 | 390 passed |
+| x64-relwithdebinfo | 23ffcee3e3f0 | b8e4a90826d5 | 1798576646380330634 | 385 passed |
+| riscv64-relwithdebinfo | 23ffcee3e3f0 | 02d995785b50 | 1798576646381695538 | 385 passed |
+
+The x64 Debug `users.sysinfo/memory` check counted a page fault in its own measurement interval.
+Reports `1798576240049510507`, `1798576274126474026`, `1798576319612066339` and
+`1798576352188097200` retained the failure. After warming the mapping path, `1798576393768066034`
+measured 2120757248 bytes during the allocation and 2120822784 after release, exactly 16 pages recovered.
+
+On ARM64 Release, secondary CPUs took external aborts at `0x800100c` while the topology fixture
+replaced live interrupt data. [Private firmware snapshots](docs/adr/0046-parse-firmware-into-caller-owned-platform-data.md)
+passed `fdt internals storage` on source `cd9349e08d2e`, 26 cases each. Reports were
+`arm64-release` `1798576592890656157`, `x64-release` `1798576592890439225` and
+`riscv64-release` `1798576592894789140`. The 16-CPU `arm64-release` run `1798576593351721303`
+passed 32 cases in `fdt internals irqchip storage.virtio`.
+
+Production IDs resolve to `build/<preset>/production-boot/run-<ID>/guest/results.json`.
+Managed fork failed during fanout on ARM64 and RV64. RV64 diagnostic run `lttnymoy` recorded
+parent attachment returning `EAGAIN`. Bounded retry on the same reservation fixed fanout.
+The next timeouts showed prompts interleaved with supervisor output. The ARM64 Debug
+`vfs/console_write_irqs` regression failed in `1798575963558471069`. After
+[VFS writer serialization](docs/adr/0045-serialize-console-writers-in-vfs.md), all three
+Debug production runs completed 184 steps. The focused reports at source `0af20ee59acd`
+passed 83 cases each in `vfs vfs.smp users.signals users.timers users.libc users`.
+
+| Preset | First production | Attachment retry | Serialized production | Kernel | Focused report |
+| --- | --- | --- | --- | --- | --- |
+| arm64-debug | 5cw5wsiw failed | 6zumb5_n timeout | 11vq5wwy | ec6d24fac0e4 | 1798576005983231058 |
+| x64-debug | j9aubnn9 passed | lrz_wamt passed | 14b25bsl | 6f1c8a7638e4 | 1798576005986954467 |
+| riscv64-debug | rh45ubh9 failed | p4x82pem timeout | r0p8s2br | c20e4ed94063 | 1798576005981809453 |
+
+### 3.121 Sparse unmap and exact object length (2026-12-30)
+
+Catalog 101. ARM64 Debug `1798576922131279716` reproduced rejection of valid holes.
+After [ADR-0047](docs/adr/0047-ignore-holes-when-unmapping-anonymous-memory.md), three fixtures
+still failed on each ISA. Two userspace checks expected the former error. The kernel fixture
+treated `0xdead0000` as a user hole despite the reserved low 4 GiB. It now distinguishes a
+valid hole from a reserved address and checks that a protected VMA beyond a gap prevents
+any partial removal. [ADR-0048](docs/adr/0048-bound-native-service-mappings-to-one-page.md)
+adds an exact-size mapping check for one-page transfers while preserving whole-archive mapping.
+
+| Preset | Three failures, source 2f50c4df7c2a | Retry, source d9d386a8a37d | Retry image | Passed |
+| --- | --- | --- | --- | ---: |
+| arm64-debug | 1798577000023658712 | 1798577216030729825 | 4439c6683194 | 168/168 |
+| x64-debug | 1798577000020906234 | 1798577216035213630 | ec89e37b22ab | 168/168 |
+| riscv64-debug | 1798577000020366889 | 1798577216029759265 | 6f5ce401ef7d | 168/168 |
+
+The retry ran `syscall_contracts users.vm users users.ipc users.libc mm.transactions mm.permissions
+mm.concurrent vfs vfs.smp fdt internals users.sysinfo`. These reports cover the syscall and
+user mappings. Production service recovery, sustained contention, physical Pi 3B+ validation
+and same-board performance require separate evidence.
+
+### 3.122 Supplementary groups and production recovery (2026-12-30)
+
+[ADR-0049](docs/adr/0049-include-supplementary-groups-in-access-checks.md) adds eight supplementary
+group slots per process. The VFS receives a borrowed snapshot per operation. The tests cover lookup
+through directories, owner precedence, saved identities, failed list replacement, fork and exec.
+A non-root BusyBox ash process checks both read and write permissions on a group-owned file.
+
+At source `0b404e6b41e4`, ARM64 Debug reports `1798577625152130193` and `1798577657853795941`
+failed `syscall_contracts/allocation_failures`. Exhausting 64-byte requests left room for smaller
+objects. Exhaustion down to a pointer-sized record now requires `ENOMEM` and a successful retry.
+Source `ed875cfa5a96` passed 167 focused cases each on `arm64-debug` `1798577697958958367`,
+`x64-debug` `1798577697959218159` and `riscv64-debug` `1798577697962141990`.
+
+Catalog 102 ran 39 functional workloads per preset on QEMU 11.1.3, four CPUs, 2048 MiB.
+All nine reports below are finalized at source `e16598689d97`. §3.119 defines the paths.
+CTest ran separately with one test at a time per architecture and all three architectures in parallel.
+
+| Preset | Report | Image | Cases passed | Initial CTest |
+| --- | --- | --- | ---: | ---: |
+| arm64-debug | 1798578083313198927 | 3c72c3ea58d4 | 390 | 34/34 |
+| arm64-release | 1798578003040507698 | 64bf1454fe48 | 390 | 34/34 |
+| arm64-relwithdebinfo | 1798578045096921121 | d66ad66b43af | 390 | 34/34 |
+| x64-debug | 1798578101798830474 | e3cc6a6b1cd8 | 385 | 34/34 |
+| x64-release | 1798578003046644762 | 9bcb7a8ad943 | 385 | 34/34 |
+| x64-relwithdebinfo | 1798578054642389345 | 1adf76ca7c02 | 385 | 34/34 |
+| riscv64-debug | 1798578101968132641 | 4dd58e4dd5a6 | 385 | 33/34 |
+| riscv64-release | 1798578003039397237 | 67b4d1ea33dc | 385 | 34/34 |
+| riscv64-relwithdebinfo | 1798578054025391312 | 1aed804f63ab | 385 | 34/34 |
+
+`riscv64-debug` CTest timed out after 5.04 seconds on `moss-functional-vfs`.
+Report `1798578256667925823` had all 18 guest cases complete but remained unfinalized.
+Three isolated retries with the same deadline passed in 3.80, 3.78 and 3.86 seconds
+(`1798578347357181467`, `1798578351157568992`, `1798578354946331097`). The cause of
+the extra elapsed time remains open.
+
+The production checks used separate Debug artifacts before the initializer formatting change.
+Each completed 184 steps including rejection of two-page file, pipe and console transfers followed
+by successful one-page requests. IDs use the production path in §3.120.
+
+| Preset | Run | Kernel | Test initramfs |
+| --- | --- | --- | --- |
+| arm64-debug | kv5kt6vk | cbd564f42985 | f16d8c7d0b29 |
+| x64-debug | 8kroka4n | f08e83356179 | 0af41c1ee759 |
+| riscv64-debug | 0u_m8_mr | d78a33c21a12 | 0897767a38e6 |
+
+The 15 x64 PVH scenarios passed in `build/x64-debug/pvh-initrd/1798577901344315500/results.json`.
+Set-ID binaries, managed-session policy, current-source physical acceptance and Linux comparisons remain open.
+
+### 3.123 Anonymous mapping permissions (2026-12-30)
+
+The [slot 62 implementation](docs/adr/0050-change-anonymous-mapping-permissions.md) supports
+private and shared anonymous mappings. Read-only native aliases retain their ceiling across fork,
+handle closure and splits. `PROT_NONE` retains resident frames. Writable restoration preserves
+copy-on-write on private frames and shared writes on shared frames. Holes, a failed first or
+second split allocation and permission violations must leave the range unchanged.
+
+The original `arm64-debug` stub returned `ENOSYS` in report `1798578510917517520`.
+The new `users.vm/access_permissions`, `users.ipc/memory_object` and `users.libc/static_runtime`
+checks all failed there. The first implementation passed 150 focused cases on each Debug
+architecture, with different source snapshots during integration. The following reports all
+use the same source `85fe97539247` and include the allocation rollback and remote CPU tests.
+The focused run selected `mm.tlb_broadcast syscall_contracts mm.permissions users.vm users.ipc users.libc`.
+The full run selected all 39 default workloads. Report paths follow §3.119.
+
+| Preset | Focused, 92 passed | Full report | Image | Full cases passed |
+| --- | --- | --- | --- | ---: |
+| arm64-debug | 1798578689419421918 | 1798578824097423318 | 88cae1599292 | 390 |
+| arm64-release | — | 1798578745162041049 | d4cc3b3359b1 | 390 |
+| arm64-relwithdebinfo | — | 1798578785294520498 | ced55ffb5ade | 390 |
+| x64-debug | 1798578689420504849 | 1798578842729887684 | 7fc4d373655b | 385 |
+| x64-release | — | 1798578745165216482 | da3a974d0fe0 | 385 |
+| x64-relwithdebinfo | — | 1798578794766639696 | 1a7d351be2d0 | 385 |
+| riscv64-debug | 1798578689416591159 | 1798578843010263882 | 384b4b2020bc | 385 |
+| riscv64-release | — | 1798578745161935108 | 09e4e102a5cf | 385 |
+| riscv64-relwithdebinfo | — | 1798578794234074653 | 9b0fe12807ab | 385 |
+
+Catalog 103, QEMU 11.1.3, four CPUs and 2048 MiB. All reports finalized.
+The remote CPU kept its active root across RW, RO, inaccessible and RW transitions, checking
+the same frame and contents. The host suite passed 701 tests with one Windows skip and six
+deselections. The offline Pi runner now selects 17 suites including BusyBox and system information.
+This leaves file mappings, shared-thread teardown, physical Pi 3B+ checks and same-board
+Release/Linux comparisons open.
+
+### 3.124 Private page discard and CPU coverage (2026-12-30)
+
+[ADR-0051](docs/adr/0051-discard-private-anonymous-pages.md) adds explicit private page
+discard at slot 67. The ARM64 Debug client first failed to compile because the static
+profile hid the declaration and constants. After enabling the public interface,
+report `1798579884310842184` reproduced failures in `private_cow` and `static_runtime`
+against the stub. The kernel now validates the full range before releasing resident
+frames, including retained inaccessible pages. Tests cover holes, sharing, COW and refault.
+
+Catalog 104, source `8475546a1469`, QEMU 11.1.3, four CPUs and 2048 MiB. Report paths
+follow §3.119. All three reports finalized with 221 passes each across `users.vm`,
+`users.libc`, `mm.transactions`, `mm.permissions`, `mm.lifetime`, `mm.tlb_broadcast`,
+`syscall_contracts`, `scheduler`, `users.timers`, `users.signals`, `vfs`, `vfs.smp`,
+`users` and `users.ipc`. This includes fork from an alternate-stack signal handler,
+two synchronous timer cancellers, flagged pipe publication and sparse FD cleanup.
+
+| Preset | Focused report | Image | Fixture |
+| --- | --- | --- | --- |
+| arm64-debug | 1798579925713158488 | 7a71ffe29481 | cf1b17e62efc |
+| x64-debug | 1798579925713804965 | 6e273a8264d5 | 379c56732c94 |
+| riscv64-debug | 1798579925720908469 | 172befbce7dd | b6e1a616c8d7 |
+
+On `riscv64-debug`, CTest repeated `moss-functional-vfs` in 1.60, 1.57 and 1.57 seconds
+and `moss-functional-vfs.smp` in 1.21, 1.20 and 1.21 seconds with the unchanged five-second
+limit. These retries leave the original §3.122 timeout attribution open.
+
+Catalog 103 used source `ebf735d1ba3b` and the §3.123 Debug images. On `riscv64-debug`,
+Sv39 report `1798579162047849329` passed 98 cases with `--cpu rv64,sv48=false`.
+SBI timer report `1798579162509169377` passed 50 with `--cpu rv64,sstc=false`.
+On `arm64-debug` with one CPU, report `1798579162972939910` passed lifecycle and VM
+before failing `users.libc/static_runtime`. Two fixtures selected CPU 1 unconditionally.
+The fixed fixtures select CPU 0 only on single-CPU guests. The isolated `users.libc`
+retries used source `b01fe562b1fd` and passed both cases in each configuration.
+
+| Preset | Original 1-CPU failure | 1-CPU retry | 4-CPU retry |
+| --- | --- | --- | --- |
+| arm64-debug | 1798579198199044398 | 1798579333214646692 | 1798579357685756125 |
+| x64-debug | 1798579198201878347 | 1798579333215415450 | 1798579357685623474 |
+| riscv64-debug | 1798579198201980968 | 1798579333217914526 | 1798579357688761907 |
+
+Automatic reclaim, sustained pressure, physical Pi 3B+ acceptance and same-board
+Release/Linux comparisons remain open.
+
+### 3.125 Private file mappings and pipe contention (2026-12-30)
+
+[ADR-0052](docs/adr/0052-map-private-initramfs-files.md) maps readable immutable initramfs
+files privately. Only the reserved bytes outlive VFS lookup. The VM owns page faults,
+splits and COW. The original `arm64-debug` report `1798580243765439322` failed
+`private_cow`, `static_runtime` and `memory_allocation_matrix` before kernel and libc
+integration. Both VFS workloads passed in that run.
+
+Catalog 105, source `a27307957478`, QEMU 11.1.3, four CPUs and 2048 MiB. Each Debug preset
+passed 72 cases across `users.vm users.libc syscall_contracts vfs vfs.smp`. The focused reports
+were `1798580273124038670` on ARM64, `1798580273122802477` on x64 and `1798580273116677513`
+on RV64. Checks include allocation rollback, descriptor reuse before first touch, lazy
+fork and independent writes, offsets after splits, zero tails and unchanged archive data.
+The SMP test runs 128 rounds with two CPUs competing for the final PipeState. It holds
+the winning descriptors until the other CPU observes exhaustion, then verifies retry,
+payloads, EOF and resource recovery.
+
+All 39 default workloads finalized successfully on each preset, totaling 3,480 cases.
+All nine production reports passed 184 steps each. Validation paths follow §3.119.
+Production paths are `build/<preset>/production-boot/<run>/guest/results.json`.
+Image columns give SHA-256 prefixes for the validation kernel and the production guest.
+
+| Preset | Full report | Validation | Passed | Production run | Kernel | Initramfs |
+| --- | --- | --- | ---: | --- | --- | --- |
+| arm64-debug | 1798580406767618809 | 4df759453366 | 390 | run-9o6_a6yj | af18bb87ca67 | a73503efff27 |
+| arm64-release | 1798580316380419774 | 8f8a7b01cf16 | 390 | run-mjfdpny7 | 5ad1313f3c72 | a73503efff27 |
+| arm64-relwithdebinfo | 1798580368585783329 | 1310bac74d45 | 390 | run-kwkhjn31 | c59cb1178c57 | a73503efff27 |
+| x64-debug | 1798580424955552005 | 264f42ab2d6c | 385 | run-k_8r9qst | 82d25b467863 | 9499d6a5be57 |
+| x64-release | 1798580316376077109 | accb61b3741c | 385 | run-l0vahtj3 | 26218d6b499a | 9499d6a5be57 |
+| x64-relwithdebinfo | 1798580376386186700 | 72e34b6403f8 | 385 | run-sq4vrq3l | b2f149d5eed6 | 9499d6a5be57 |
+| riscv64-debug | 1798580424584529585 | f9ca467fdcf0 | 385 | run-146v0_6g | 2ffdfefbf775 | d4ba323862c2 |
+| riscv64-release | 1798580316374875537 | 4ebbe151d453 | 385 | run-g1tm_2ta | c4abd68edd6e | d4ba323862c2 |
+| riscv64-relwithdebinfo | 1798580376742984462 | 08573447e663 | 385 | run-v67vhezw | dc62505b735e | d4ba323862c2 |
+
+Single-CPU Debug reports passed 16 cases each across `users.lifecycle users.vm users.libc`
+on ARM64 (`1798580535192637526`), x64 (`1798580535189668896`) and RV64
+(`1798580535191625346`). ARM64 Debug GICv3 with 16 CPUs passed all 85 cases in
+`1798580534726402675` with `users.signals vfs.smp scheduler` added. The host suite passed
+701 tests with one Windows skip and six deselections. Mutable mapping, writeback,
+longer stress, hardware acceptance and Release/Linux board comparisons remain open.
+
+### 3.126 x64 benchmark clock diagnostics (2026-12-30)
+
+Catalog 106, source `0a65d8450a12`, QEMU 11.1.3. The x64 benchmark now records
+the rejection reason and available PIT samples before reporting a failed clock.
+The deterministic `timers/contracts` case checks the 16,384 and 60,000 tick boundaries,
+the 5% spread limit, one tick above that limit and overflow during scaling.
+The separate boot calibration path retains its existing policy.
+
+All three Debug runs passed 86 cases across `timers users.timers users.vm users.libc
+syscall_contracts vfs vfs.smp`. Report paths follow §3.119.
+
+| Preset | Report | Image |
+| --- | --- | --- |
+| arm64-debug | 1798580884747384092 | 41b4e1a7cada |
+| x64-debug | 1798580884752710697 | e38dafdbecf4 |
+| riscv64-debug | 1798580884748894508 | b11797510f0c |
+
+On `x64-release`, `--benchmark --workload bench.getpid` passed in report
+`1798580885211623743`, image `e69507094b25`. Channel 0 recorded 57,585,444,
+57,669,150 and 57,669,738 TSC ticks over 16,384 PIT ticks each. The reported median
+was 4,199,816,390 Hz. The historical rejection remains unattributed. Independent clock
+accuracy, firmware variants and board acceptance remain open.
+
+### 3.127 Synchronous I/O and sparse virtual memory (2026-12-30)
+
+[ADR-0044](docs/adr/0044-bind-io-to-one-address-space.md) binds synchronous `read`, `write`,
+`getcwd`, `getdents`, `pipe` and `pipe2` to one retained address space. The VFS copy view
+borrows that context for the duration of the call. In `arm64-debug` reports
+`1798581625663750881` and `1798581680607441593`, replacing the published process image
+and local root after the first byte exposed a split transfer. The strengthened test uses
+distinct replacement data for a wrapped pipe write and two-byte read and checks cleanup.
+
+Protection, discard and unmap now walk populated page-table branches. They restart after
+each mutation, since the previous leaf table may have been released. The sparse VMA case
+checks distant residents, a retained inaccessible page, the exclusive end, permission
+restoration, zero refault and frame recovery. x64 calibration uses typed rejection reasons
+with the same admission thresholds.
+
+Catalog 107 QEMU reports in `build/<preset>/validation/<id>/results.json` follow.
+The first column of runs passed 125 cases per preset at source `cfc2c9ad27b3`. The
+second passed 67 per preset at `1e18c64b104a`.
+
+| Preset | I/O report | Image | Sparse VM and timers report | Image |
+| --- | --- | --- | --- | --- |
+| arm64-debug | 1798581774604454606 | 82361fb01884 | 1798581970837979746 | a211f1c0d3a6 |
+| x64-debug | 1798581774604003131 | 73f36a009716 | 1798581970839630272 | 17132f3d06f4 |
+| riscv64-debug | 1798581774607810919 | 85121dda9e64 | 1798581970835958925 | 8219eb05592b |
+
+With `--cpu rv64,sv48=false`, the same RV64 image passed 67 cases in
+`1798581971297752104`. ARM64 report `1798581971753273499` retained the raw `self.fault`
+error and correctly passed the expected-fault workload in both JSON and JUnit.
+Shared-thread exec, concurrent frame retirement and the remaining T01–T12 cases stay open.
+
+### 3.128 Ramfs resize and block polling (2026-12-30)
+
+[ADR-0053](docs/adr/0053-resize-mutable-ramfs-files.md) adds `truncate` and `ftruncate`
+at Moss slots 54 and 55. Both share the ramfs resize operation with `O_TRUNC`.
+Path checks use the working directory and effective credentials. Descriptor access
+survives unlink. Regrowth clears newly visible bytes and offsets remain unchanged.
+The old dispatcher failed `users.libc/static_runtime` in `arm64-debug` report
+`1798582039593979281`. Catalog 108 at `227ce0f38b62` passed 121 focused cases per
+Debug preset in `1798582105850177556` (ARM64), `1798582105853506550` (x64) and
+`1798582105850177086` (RV64).
+
+Catalog 108 at `e716e3ab1e2e` passed 3,480 functional cases and nine production boots.
+CTest passed 305 of 306. In `arm64-relwithdebinfo` test 28, `storage.virtio/sector_io`
+reported one failed flush and 1,093 successful assertions. Five unchanged retries passed.
+The original report lacked the device error. Separately, a compile-time check reproduced
+premature timeout when the old poll limit counted advancing ticks. Only consecutive
+unchanged readings now count toward the stalled-clock limit. The one-second deadline
+remains. Failures include the device error and quarantine state. The original cause is open.
+
+Catalog 109 at source `b5d48d3ee4dd` passed all nine builds with Clang 24 and all
+3,480 cases in 39 functional workloads per preset under QEMU 11.1.3. Each production
+boot completed 184 steps. Validation paths follow §3.127. Production reports use
+`build/<preset>/production-boot/<run>/guest/results.json`. Hashes are SHA-256 prefixes.
+
+| Preset | Full report | Validation | Passed | Production run | Kernel | Initramfs |
+| --- | --- | --- | --- | --- | --- | --- |
+| arm64-debug | 1798582669589587274 | 3b29abef4c03 | 390 | run-551v9nwr | 97298d616c9a | df71d9ad2967 |
+| arm64-release | 1798582589334455117 | 933d8fba3794 | 390 | run-l5eeof7d | d340fec66fd8 | df71d9ad2967 |
+| arm64-relwithdebinfo | 1798582629647458576 | ea83ae3f70da | 390 | run-yujnwdvb | 659cf6896132 | df71d9ad2967 |
+| x64-debug | 1798582689557019223 | 0e52f05eda08 | 385 | run-ex4urq66 | f37fb8ab41a4 | 661a98cc1bc6 |
+| x64-release | 1798582589334343086 | 5261f2ec236b | 385 | run-znrcef6l | a729229a2bbb | 661a98cc1bc6 |
+| x64-relwithdebinfo | 1798582640437709686 | 08a90e55d551 | 385 | run-3gvo45gr | 84bc0dbb1b11 | 661a98cc1bc6 |
+| riscv64-debug | 1798582687708468515 | 378df1520eac | 385 | run-garfk8ye | 49473200cfa2 | 7f5347bb3650 |
+| riscv64-release | 1798582589334629809 | 10d17b93ff2a | 385 | run-96uypb13 | 13dfaede88a2 | 7f5347bb3650 |
+| riscv64-relwithdebinfo | 1798582639176794992 | b5dccd80c70b | 385 | run-276cv7wn | 9a68e3ac1617 | 7f5347bb3650 |
+
+CTest 4.4.3 passed 34/34 per preset, invoked one index at a time with separate output
+directories for 1–33 and the standard supervisor reset for 34. All 297 validation
+reports matched their preset's source, image and fixture hashes. Ten additional
+`arm64-relwithdebinfo` runs of index 28 passed independently.
+
+Host pytest with `dtc` passed 703 tests, skipped one Windows case and deselected six.
+Ruff and formatting passed. Each Debug lint run checked 146 indexed translation units
+and clang-tidy 24 checked the five new units separately. The per-preset databases omit
+other architectures, coverage sources and `scripts/rpi_perf.c`. Physical Pi 3B+ runs,
+same-board Release/Linux comparisons, named shared memory, durable storage and
+power-loss recovery remain open.
+
+### 3.129 Named shared memory and short writes (2026-12-30)
+
+[ADR-0054](docs/adr/0054-share-ramfs-pages-with-mappings.md) adds a volatile
+`/dev/shm` ramfs mount with sticky-directory checks. The static mlibc wrappers use
+ordinary file descriptors. Anonymous mappings, mutable shared files and native Memory
+Objects retain the same MM frame storage type. The native capability wrapper controls
+handle rights. The [workloads](docs/kernel-validation-usage.md#named-shared-memory-and-shared-ramfs-mappings)
+exercise allocation rollback, offset views, coherent I/O, descriptor ceilings, fork,
+partial unmap, unlink, name reuse, executable snapshots and frame retirement.
+
+At source `beed2c3e7756`, eleven focused workloads passed 184 cases per Debug preset
+in reports `1798583407777982586` (ARM64), `1798583407777958885` (x64) and
+`1798583407782025112` (RV64). A new real allocation-fault test then exposed an
+overwrite outside the reported prefix in both storage forms. ARM64 report
+`1798583544477739449` failed `users.uaccess/partial_write` with mask `0x101000`.
+The [fix](src/vfs/LESSONS.md#keep-short-writes-from-clearing-existing-bytes)
+commits only copied bytes. At `39a65833a1fc`, ARM64 `1798583594766418877` and x64
+`1798583594765036912` passed. RV64 `1798583594776735974` timed out during parallel
+builds. The unchanged isolated retry `1798583617308817814` passed.
+
+The final test prepares both files first and exhausts memory once for both files and the
+pipe. All 12 cases passed with the original deadline on ARM64 `1798583679796275703`,
+x64 `1798583679797320385` and RV64 `1798583679797488147`. The earlier timeout remains
+recorded separately.
+
+Catalog 110, source `c39aa54e6596`, Clang 24 and QEMU 11.1.3. All nine builds passed.
+All 39 workloads per preset passed for a total of 3,480 functional cases. Each production
+boot passed 184 steps. Report paths, hash prefixes and CTest invocation follow §3.128.
+
+| Preset | Full report | Validation | Passed | Production run | Kernel | Initramfs |
+| --- | --- | --- | --- | --- | --- | --- |
+| arm64-debug | 1798583777946468535 | c0c92d5c7f7b | 390 | run-n69e2qbm | c5bcfb7c4af3 | c5ef68e8a563 |
+| arm64-release | 1798583696098275312 | 96c45877162a | 390 | run-c_0dro3i | ec979196da85 | c5ef68e8a563 |
+| arm64-relwithdebinfo | 1798583738239721851 | 07f17b681e78 | 390 | run-_s70rbfu | 786b0f8da02d | c5ef68e8a563 |
+| x64-debug | 1798583797339606578 | 720504796da8 | 385 | run-fse5fxew | f44efeb388f1 | 812e045c46b6 |
+| x64-release | 1798583696100048792 | dbf4f9d17ea5 | 385 | run-kfs0f2hg | af57c9e3f705 | 812e045c46b6 |
+| x64-relwithdebinfo | 1798583748310522777 | 0bf3207c55f4 | 385 | run-estseuxu | 97a86682d618 | 812e045c46b6 |
+| riscv64-debug | 1798583796065786980 | 4ceb29d2bc38 | 385 | run-e6ad1ler | 33def274cfbd | 0ade661c40db |
+| riscv64-release | 1798583696100714159 | 51c5bde585db | 385 | run-ba911do1 | 8fd62218d9bf | 0ade661c40db |
+| riscv64-relwithdebinfo | 1798583747504571915 | addd857c2ac2 | 385 | run-2r9poa69 | cc7e0b268f8d | 0ade661c40db |
+
+All 306 CTest invocations passed, including nine supervisor resets. Each of the other
+297 reports matched its full run's source, image and fixture hashes. Host pytest passed
+703 tests with one Windows skip and six deselections. Ruff, formatting and three Debug
+lint runs passed. Each lint database covered 146 indexed units with the gaps in §3.128.
+The six new units passed clang-tidy 24 using the project's existing header filter.
+A direct ARM64 invocation without that filter had flagged vendored `fdt_header_size_`.
+
+Size changes with live mappings return `EBUSY`. Mutable private mappings, coordinated EOF
+invalidation, swap, durable writeback, Pi 3B+ acceptance and same-board measurements
+remain open.
+
+### 3.130 Mount enumeration and private file snapshots (2026-12-30)
+
+ARM64 Debug report `1798584360361823314` failed `users.libc/static_runtime` with mask
+`0x8600`. Opening `/dev/shm` succeeded but listing `/dev` omitted it. The
+[VFS regression](src/vfs/LESSONS.md#enumerate-mount-points-alongside-ordinary-directory-entries)
+now checks separate mount cookies, failed copyout, retry through a duplicate descriptor
+and stable EOF. Ordinary entries hidden by mounts are skipped. Catalog 111 at
+`a085d05589ee` passed 66 focused cases per Debug preset in ARM64 `1798584642852021894`,
+x64 `1798584642858779566` and RV64 `1798584642854282538`.
+
+[ADR-0055](docs/adr/0055-snapshot-private-ramfs-mappings.md) extends private mapping to
+readable mutable ramfs files. The VFS captures only the selected bytes up to EOF. Fork
+and split fragments retain the original snapshot. The [VM regression](src/userspace/validation/vm.c)
+checks both ordinary and shared-page file storage, descriptor reuse, truncation, unlink,
+a nonzero offset, private writes and delayed faults. A private mapping does not prevent
+resize. A surviving fragment retains its full captured range. Synchronization with
+concurrent stores through shared mappings remains the application's responsibility.
+
+Catalog 112 at `9df7b2f57b99` passed 175 focused cases per Debug preset in ARM64
+`1798584894523040305`, x64 `1798584894525639993` and RV64 `1798584894526308980`.
+Additional checks cover shared subview clone rollback under memory pressure,
+one-shot timer cancellation during synchronous retirement and fork within a signal
+handler. The handler test distinguishes x64 live x87 and MXCSR values from interrupted
+state and RV64 live `tp` from its interrupted value.
+
+### 3.131 Scheduler fixture isolation and integrated matrix (2026-12-30)
+
+Catalog 112 at `ca0982ebcc82` passed 3,480 functional cases and nine production boots.
+CTest passed 305/306. The `x64-debug` guest exited during test 18,
+`scheduler/load_balancer_contracts`, with `missing_completion` and no live guest
+available for diagnostics. Ten unchanged retries passed. Full report
+`1798585109690768670` used image `606589a355ea`.
+
+A separate check on `x64-debug` failed in report `1798585234232660898` because the
+fixture published its local scheduler and balancer globally. The
+[isolated fixture](src/test/LESSONS.md#keep-synthetic-runqueues-local-to-scheduler-validation)
+now keeps the live pointers intact. The original guest exit remains unattributed.
+All 32 scheduler cases passed in ARM64 Debug `1798585283394613038`, x64 Debug
+`1798585283395674398` and RV64 Debug `1798585283396973130`. Twenty more runs of
+`x64-debug` CTest 18 passed.
+
+Catalog 113 at `4d5010050a0b`, Clang 24, QEMU 11.1.3. All nine builds passed.
+Each preset passed 39 functional workloads, totaling 3,480 cases. Each production boot
+completed 184 steps. Report locations, hashes and per-index CTest commands follow §3.128.
+
+| Preset | Full report | Validation | Passed | Production run | Kernel | Initramfs |
+| --- | --- | --- | --- | --- | --- | --- |
+| arm64-debug | 1798585387206951406 | c577dc4789d4 | 390 | run-ialsxcku | d6adb4b876c4 | c5ef68e8a563 |
+| arm64-release | 1798585305802894492 | 08b5e821b218 | 390 | run-ck1fsgsc | 4fbc8085784b | c5ef68e8a563 |
+| arm64-relwithdebinfo | 1798585347393195196 | 5f7e5e4840b8 | 390 | run-e5fbcrhh | c2862921e7ea | c5ef68e8a563 |
+| x64-debug | 1798585407978782897 | 676c3eb4f67a | 385 | run-sgsoz78j | a808cc4673ff | 812e045c46b6 |
+| x64-release | 1798585305808278465 | cb3f1999e46c | 385 | run-5_rlx3j5 | 06b106de4c5d | 812e045c46b6 |
+| x64-relwithdebinfo | 1798585357951537571 | 6d1ab508eeec | 385 | run-8b1o6bzm | 5629081367f7 | 812e045c46b6 |
+| riscv64-debug | 1798585408334450824 | 4e59a937b4e5 | 385 | run-927b9z8u | 459c6b1bb10b | 0ade661c40db |
+| riscv64-release | 1798585305802876782 | 2228b1e334d0 | 385 | run-celw5_qp | dc62f5022fd9 | 0ade661c40db |
+| riscv64-relwithdebinfo | 1798585357038023685 | d4c96136250e | 385 | run-8qsxcmm7 | dbbe8987d009 | 0ade661c40db |
+
+CTest passed 34/34 per preset. The 297 validation reports matched the full source,
+image and fixture hashes. Nine supervisor resets passed. Host pytest passed 703 tests
+with one Windows skip and six deselections. Ruff and formatting passed. Debug lint
+checked 146 indexed translation units per architecture with the omissions in §3.128.
+The six new translation units passed the same clang-tidy configuration in catalog 112.
+Physical Pi 3B+ validation, sustained concurrency, full extended register coverage and
+same-board Release/Linux comparisons remain open.
+
+### 3.132 Ordinary process groups and sessions (2026-12-30)
+
+[ADR-0056](docs/adr/0056-control-ordinary-process-groups-in-the-kernel.md) adds `setpgid` at slot 188.
+Slot 26 remains the zero-argument `setpgrp`. Ordinary fork publishes the inherited group and session
+with the child. Successful exec ends parent-directed group changes with `EACCES`. A failed exec
+preserves them. Group membership survives a leader's departure. Session creation checks all members.
+
+After exposing the previous handler, ARM64 Debug `red114kernel` (source `cb3ddc1f0028`, image
+`aee5665e6337`) failed `syscall_contracts/edge_paths` on invalid IDs, admission and repeated
+`setsid`. `red114usr` (source `8ac97f320ed3`, image `56f50770c882`) failed
+`users.signals/group_signal_wait` and `users.libc/static_runtime`. The first fix exposed an
+obsolete slot 26 success expectation after session creation on all three Debug builds.
+`process_paths` now checks success before `setsid` and `EPERM` afterwards.
+
+Catalog 114 at `c76566c81206`, Clang 24 and QEMU 11.1.3. All nine builds passed. Each Debug preset
+passed 108 cases across `syscall_contracts`, `users.signals`, `users.libc` and `users.exec`.
+Full runs passed 39 workloads per preset and 3,480 cases overall. Each production boot passed
+184 steps, including the managed group checks. Reports use the §3.128 commands with
+`--output "$archive/$preset/$report"` for functional runs. The archive is `moss-validation114.bmQRhcZu`.
+The two red reports are under `<name>/arm64-debug/results.json` in that archive.
+
+| Preset | Full report | Validation | Passed | Production run | Kernel | Initramfs |
+| --- | --- | --- | --- | --- | --- | --- |
+| arm64-debug | full114-1798586261448454781 | 6127d9392515 | 390 | run-82p28bap | cb0c37cccfba | a7d3d8cb3e68 |
+| arm64-release | full114-1798586181782734909 | c0b4d5597e8b | 390 | run-3y9c2ms9 | f9d5e7ca76fc | a7d3d8cb3e68 |
+| arm64-relwithdebinfo | full114-1798586221893656842 | 3a112dd474f8 | 390 | run-vptrrojn | e59be9434fc3 | a7d3d8cb3e68 |
+| x64-debug | full114-1798586282036191970 | 60fff4c65a88 | 385 | run-emapjnze | cb63acf9885e | 768fabca0796 |
+| x64-release | full114-1798586181784266795 | 5b77be35e8cc | 385 | run-8x_6y0qo | 3021b711ff7d | 768fabca0796 |
+| x64-relwithdebinfo | full114-1798586232350147413 | 9b49f958fd9f | 385 | run-ldchrokf | 9431335fa3fe | 768fabca0796 |
+| riscv64-debug | full114-1798586281484945057 | 67aeaa63bb74 | 385 | run-o3numwc1 | baf4ee336ff1 | e4148f36223d |
+| riscv64-release | full114-1798586181782768190 | 3bb26ba7495a | 385 | run-oi4c7a82 | be29b46ec125 | e4148f36223d |
+| riscv64-relwithdebinfo | full114-1798586230962129302 | cfd50f78e0f2 | 385 | run-9ctycfrc | b940faf36a86 | e4148f36223d |
+
+CTest passed 305/306 on the first run. The 296 completed validation reports matched the full source,
+image and fixture hashes. All nine supervisor resets passed. In archive `moss-ctest114.HP2LrnrH`,
+`riscv64-debug/23` timed out at 5.07 s. The guest emitted all ten `users.timers` passes and its
+completion record. The host left an unfinalized report with no guests. Ten isolated reruns with
+`uv run ctest --preset riscv64-debug-test -I 23,23 --no-tests=error --output-on-failure` and separate
+output directories `retry23-1` through `retry23-10` took 3.13–3.29 s and passed with identical hashes.
+Keep the original timeout open.
+
+Host pytest passed 703 tests with one Windows skip and six deselections. Ruff, formatting and
+146 indexed Debug lint units per architecture passed. The six additional translation units passed
+Clang 24 clang-tidy on each architecture. Managed exec notification, terminal job control, sustained
+reparenting, Pi 3B+ acceptance and same-board Release/Linux comparisons remain open.
+
+### 3.133 Managed group admission after exec (2026-12-30)
+
+[ADR-0057](docs/adr/0057-observe-committed-exec-through-domain-inspection.md) lets the Process Service
+check the kernel's committed exec flag on the actual child domain. Slot 189 requires `DOMAIN_INSPECT`.
+The managed protocol maps an executed child to `EACCES`. A failed exec retains the parent's permission
+to move the child. The new image can still change its own group.
+
+With the old service, ARM64 Debug production run `run-pb74ghan` (kernel `fb5b077aa2e2`, initramfs
+`7b8ca42f8a73`) stopped after 16 steps with `MOSS_PROCESS_ERROR group`. The same kernel passed with
+the updated service. The [production probe](src/userspace/moss_process.c) synchronizes the two exec
+outcomes and checks both parent and child operations. The [kernel case](src/test/validation/core_syscall.cpp)
+checks fresh and committed domains, an observe-only duplicate and a closed handle.
+
+Catalog 115 at `993f9869b729`, Clang 24 and QEMU 11.1.3. All nine builds passed. Every preset passed
+39 functional workloads and 184 production steps. The 3,480 functional cases and all 306 first-run CTest
+invocations passed. The 297 validation reports matched full source, image and fixture hashes.
+All nine supervisor resets passed. The earlier §3.132 RV64 timer timeout remains unexplained.
+Archives follow §3.132 under `moss-validation115.BuC9ug1l` and `moss-ctest115.BIUK6du1`.
+
+| Preset | Full report | Validation | Passed | Production run | Kernel | Initramfs |
+| --- | --- | --- | --- | --- | --- | --- |
+| arm64-debug | full115-1798586950325151182 | ab7279c67416 | 390 | run-gam3gvi4 | fb5b077aa2e2 | bfa5ee5f0bc0 |
+| arm64-release | full115-1798586869801601739 | c537d7c4b2ff | 390 | run-60gotxyg | 8807d277f19b | bfa5ee5f0bc0 |
+| arm64-relwithdebinfo | full115-1798586908933698039 | 52f2264569bd | 390 | run-yvwkj5t2 | e0cd9fea3e37 | bfa5ee5f0bc0 |
+| x64-debug | full115-1798586971244780646 | 71bd3d06d9e2 | 385 | run-_012zwy2 | 64bc7aa4b0f4 | a1178f923746 |
+| x64-release | full115-1798586869802747851 | 5117ca156853 | 385 | run-hp45s4fj | 1a89bb9a1ed1 | a1178f923746 |
+| x64-relwithdebinfo | full115-1798586923138115786 | ab840e865a4e | 385 | run-25azvy34 | f4536f0f34cb | a1178f923746 |
+| riscv64-debug | full115-1798586969466781299 | 419affc0793b | 385 | run-oz73zexw | 2e9ad646486b | 3a0ccf80b09d |
+| riscv64-release | full115-1798586869802559629 | 6e61e5dceff8 | 385 | run-6zdhupwg | ab673e919289 | 3a0ccf80b09d |
+| riscv64-relwithdebinfo | full115-1798586921749334399 | 2a2c7c65e801 | 385 | run-04onj37y | 8b2598c56ab5 | 3a0ccf80b09d |
+
+Host pytest passed 703 tests with one Windows skip and six deselections. Ruff, formatting, 146 indexed
+Debug lint units and six additional clang-tidy units per architecture passed. Foreground terminal
+ownership, concurrent adoption, hardware acceptance and same-board performance remain open.
+
+### 3.134 File mappings beyond EOF (2026-12-30)
+
+[ADR-0058](docs/adr/0058-fault-on-whole-pages-past-end-of-file.md) admits private and shared file
+mappings beyond EOF. The final partial page has a zero-filled tail. A permitted access to a whole
+page beyond EOF raises `SIGBUS` without allocating a PTE. Access denied by `mprotect` still raises
+`SIGSEGV`. Kernel copies stop at the page boundary and preserve their short-copy contracts.
+Shared views of empty files retain the resize restriction until the last unmap.
+
+Before changing the kernel, ARM64 Debug `red116` (source `d41b50e89898`, image `d53e05dfd9a8`)
+failed `vfs/ramfs_errors`, `syscall_contracts/memory_allocation_matrix` and `users.vm/private_cow`.
+`redlibc116` (source `bb91f0aec5d1`, same image) failed `users.libc/static_runtime`. The initial
+build needed the qualified ABI termination bridge on all three architectures. Each Debug preset then
+passed 132 cases in `eof116` across VFS, syscall, VM, libc, uaccess, signal and MM transaction workloads.
+These focused reports use `<label>/<preset>/results.json` in the validation archive.
+
+Catalog 116 at `3f88affb9ba9`, Clang 24 and QEMU 11.1.3. All nine builds passed. Every preset passed
+39 functional workloads and 184 production steps. All 3,480 functional cases, 306 CTest invocations
+and nine supervisor resets passed. The 297 CTest validation reports matched the full source, image and
+fixture hashes. Archives follow §3.132 under `moss-validation116.xcWKCP4X` and `moss-ctest116.lx3cHJiV`.
+
+| Preset | Full report | Validation | Passed | Production run | Kernel | Initramfs |
+| --- | --- | --- | --- | --- | --- | --- |
+| arm64-debug | full116-1798587881256701546 | 4031ef756670 | 390 | run-n_4341ug | 404d18560d97 | bfa5ee5f0bc0 |
+| arm64-release | full116-1798587802918978801 | 660c97289301 | 390 | run-mx74z3js | d0d306eab75c | bfa5ee5f0bc0 |
+| arm64-relwithdebinfo | full116-1798587842051520429 | 6766a4b81072 | 390 | run-omox_zgt | 4c560279f266 | bfa5ee5f0bc0 |
+| x64-debug | full116-1798587902346263362 | 74d023e22ceb | 385 | run-r860xxvw | 33cc2a77872a | a1178f923746 |
+| x64-release | full116-1798587802918646087 | 493a480a054c | 385 | run-xn6_46zl | 3832028c75d3 | a1178f923746 |
+| x64-relwithdebinfo | full116-1798587852920067867 | c384699e8f32 | 385 | run-8bz6l05v | 6eb79fbed2a9 | a1178f923746 |
+| riscv64-debug | full116-1798587899924117067 | 124fd8ee01fb | 385 | run-g7pep5t1 | 5234bb936589 | 3a0ccf80b09d |
+| riscv64-release | full116-1798587802919142213 | d25b1c0c1ada | 385 | run-i5lmv_7a | 45c94c8676d6 | 3a0ccf80b09d |
+| riscv64-relwithdebinfo | full116-1798587851593512303 | f01e0a60d29b | 385 | run-2y1ay57n | 0381788c7f6f | 3a0ccf80b09d |
+
+Host pytest passed 703 tests with one Windows skip and six deselections. Ruff, formatting and lint
+passed, including the six additional clang-tidy units on all three Debug presets. Live shared resize
+still returns `EBUSY`. Coordinated invalidation, physical Pi acceptance and board comparisons remain open.
+
+### 3.135 Live resize within a shared page (2026-12-30)
+
+[ADR-0059](docs/adr/0059-resize-the-final-shared-ramfs-page-in-place.md) keeps the same shared frames
+and EOF fault boundary while the length changes within the final page. Truncation clears removed
+bytes. Growth clears newly visible bytes even after a mapped store past EOF. Extending writes
+clear the gap only after the first successful byte and publish only the copied prefix.
+
+ARM64 Debug `red117` (source `6bfd75ae8a01`) failed `users.vm/partial_unmap` and
+`users.libc/static_runtime`. `redcopy117` (source `cf77424ef232`) failed `users.uaccess/partial_write`.
+Both used kernel image `4031ef756670` with the earlier blanket resize restriction.
+
+Catalog 117, source `26b0b8453ccb`, Clang 24 and QEMU 11.1.3. All nine builds passed. Each Debug
+preset passed 83 cases across `users.uaccess`, `users.vm`, `users.libc`, `syscall_contracts` and `vfs`.
+Reports in `moss-validation117.wP6u031k` use `final117/<preset>/results.json`. Each Debug production
+boot passed 184 steps. Ruff, formatting and 146 indexed Debug lint units per architecture passed.
+
+| Preset | Validation | Fixture | Production run | Kernel | Initramfs |
+| --- | --- | --- | --- | --- | --- |
+| arm64-debug | 8215d871c592 | a3b9afddecb8 | run-a_hu84nb | f2b1a35820ab | bfa5ee5f0bc0 |
+| x64-debug | 530020bdcc93 | 277881eb2cc9 | run-_5rw_cpg | f5bdffe91b41 | a1178f923746 |
+| riscv64-debug | d6859e2a74d5 | cf729f5d578a | run-ub1ct021 | e882f909c32c | 3a0ccf80b09d |
+
+All nine presets passed 39 functional workloads and 184 production steps each. All 3,480 cases and
+306 CTest invocations passed, including nine supervisor resets. The 297 CTest validation reports
+matched the full runs' source, image and fixture hashes. The archives follow §3.132 under
+`moss-validation117.wP6u031k` and `moss-ctest117.8UL7PgKL`.
+
+| Preset | Full report | Validation | Passed | Production run | Kernel | Initramfs |
+| --- | --- | --- | --- | --- | --- | --- |
+| arm64-debug | full117-1798588585054034638 | 8215d871c592 | 390 | run-a_hu84nb | f2b1a35820ab | bfa5ee5f0bc0 |
+| arm64-release | full117-1798588505044010774 | afd7bb48f433 | 390 | run-6wadx1if | 7c4e5929e9c3 | bfa5ee5f0bc0 |
+| arm64-relwithdebinfo | full117-1798588544156971383 | e15cadf00526 | 390 | run-1ub9yvn2 | 657a79472ddd | bfa5ee5f0bc0 |
+| x64-debug | full117-1798588604586432319 | 530020bdcc93 | 385 | run-_5rw_cpg | f5bdffe91b41 | a1178f923746 |
+| x64-release | full117-1798588505044640961 | c84380f9d006 | 385 | run-mqvmg_x6 | 9df8f1bed42a | a1178f923746 |
+| x64-relwithdebinfo | full117-1798588555344707687 | e3cbecd93555 | 385 | run-req4e_wr | d4b3941a3d99 | a1178f923746 |
+| riscv64-debug | full117-1798588602233930462 | d6859e2a74d5 | 385 | run-ub1ct021 | e882f909c32c | 3a0ccf80b09d |
+| riscv64-release | full117-1798588505044792552 | 595df5176028 | 385 | run-g2ozr64a | 5d761a63ab70 | 3a0ccf80b09d |
+| riscv64-relwithdebinfo | full117-1798588554019754917 | ec90a88ae8da | 385 | run-h52fzeu5 | dc593bf0929c | 3a0ccf80b09d |
+
+Host pytest passed 703 tests with one Windows skip and six deselections. The six additional
+translation units passed clang-tidy on all three Debug presets.
+
+Changing the shared page count still returns `EBUSY`. Coordinated invalidation, hardware acceptance
+and same-board performance comparisons remain open.
+
+### 3.136 Clone rollback with a waiting unmap (2026-12-30)
+
+In `mm.concurrent/fork_unmap`, CPU 1 contends for the VM lock before CPU 0 clones with one
+free page. The allocation fails with `OutOfMemory`. The fixture checks the original PTE, frame
+reference, contents, child root and free page count before releasing pressure. CPU 0 retries
+on the same roots, then CPU 1 unmaps the parent. The child retains the original data under COW.
+
+Catalog 118, source `ca2c6eef3b46`, Clang 24 and QEMU 11.1.3. All nine builds and 54 focused cases
+passed. Reports are in `moss-validation118.Dsakqps7/fork118/<preset>/results.json`. The 161 host
+protocol tests, formatting, Ruff on both changed scripts and 146 Debug lint units per architecture
+passed. The fixture uses inactive roots. Active hardware roots and physical Pi acceptance remain open.
+
+| Preset | Validation | Fixture | Passed fork_unmap assertions |
+| --- | --- | --- | --- |
+| arm64-debug | aa3ea8f541c6 | a3b9afddecb8 | 528 |
+| arm64-release | c4dd33f05a55 | 30498792daa3 | 530 |
+| arm64-relwithdebinfo | 0405c2a3444a | 2b6d4a282816 | 528 |
+| x64-debug | 0e2aeb12bdb3 | 277881eb2cc9 | 531 |
+| x64-release | c204ba256bc3 | 511994033554 | 530 |
+| x64-relwithdebinfo | 3c2f260b54e6 | 1a26fe8a8b3c | 531 |
+| riscv64-debug | 604640a5b6aa | cf729f5d578a | 532 |
+| riscv64-release | 35bf7cabb332 | 7940ce10b177 | 533 |
+| riscv64-relwithdebinfo | 22102ff1446a | 9196d77fe608 | 532 |
+
+### 3.137 Clone rollback with the parent active on CPU 1 (2026-12-30)
+
+`mm.concurrent/active_fork_unmap` repeats §3.136 after CPU 1 installs the parent page tables
+and reads the resident byte. CPU 1 keeps interrupts masked while it waits for the VM lock,
+unmaps the parent page and checks that a raw read fails on the same hardware root.
+CPU 0 verifies the child's frame, COW permissions and contents after the unmap.
+
+Catalog 119 initially exceeded the 400 registered cases available in the guest. ARM64 Debug
+`active119` and `retry119` (source `f4c85c4b2f7e`, image `181220ce5794`) stopped before ready
+with `case_capacity`. Both runs executed zero cases. The other two Debug guests passed.
+Increasing the registry to 512 entries kept the overflow check and allowed ARM64 to start.
+
+Source `19d16f634945`, Clang 24 and QEMU 11.1.3. Nine builds and all 63 focused cases passed.
+Reports use `moss-validation119.S9jPJEOr/<label>/<preset>/results.json` with `fixed119` for
+the final runs. The 161 host protocol tests and 146 Debug lint units per architecture passed.
+Other fork publication failures and physical board acceptance remain open.
+
+| Preset | Validation | Fixture | Passed active_fork_unmap assertions |
+| --- | --- | --- | --- |
+| arm64-debug | 5383bedc3ab7 | a3b9afddecb8 | 529 |
+| arm64-release | 794cb5e4d8bf | 30498792daa3 | 531 |
+| arm64-relwithdebinfo | 3ebb6acc18a3 | 2b6d4a282816 | 529 |
+| x64-debug | cb3dc35fc10d | 277881eb2cc9 | 530 |
+| x64-release | 788f644d4992 | 511994033554 | 531 |
+| x64-relwithdebinfo | efc7a28807cb | 1a26fe8a8b3c | 531 |
+| riscv64-debug | 48d200e078d8 | cf729f5d578a | 532 |
+| riscv64-release | 5a4becd466a2 | 7940ce10b177 | 536 |
+| riscv64-relwithdebinfo | 6820166e4e03 | 9196d77fe608 | 536 |
+
 ## 4. 问题总表与当前状态
 
 | 编号 | 优先级 | 审计主题 | 当前状态与下一步 |
 | --- | --- | --- | --- |
 | MOSS-001 | P0 | 内核映射 USER / W^X | 已关闭（3.30）；最终 U/S、W^X/RO/NX 结构检查和五类内核对象的 identity/direct-map 用户读写隔离均通过三架构九配置；Sv39、GICv3 同镜像补验通过。 |
-| MOSS-002 | P0 | 用户域 / uaccess / 调试旁路 | 部分修复（3.13、3.20～3.21、3.31～3.39、3.42～3.46）；共享 uaccess/COW OOM、拥有型地址空间、软件 VM 事务、同步页租约、三架构 TLB 协议、双发布者交错、活动 root 拥有权/本核退休、首次 CPU 注册两顺序、单次 exec 输入版本绑定、缺页/unmap、缺页/fork 与 fork/unmap 交错及多线程 exec 失败关闭已补；完整共享 exec、异步页 pin 与完整并发验收未完成。 |
+| MOSS-002 | P0 | 用户域 / uaccess / 调试旁路 | 部分修复（3.13、3.20～3.21、3.31～3.39、3.42～3.46）；共享 uaccess/COW OOM、拥有型地址空间、软件 VM 事务、同步页租约、三架构 TLB 协议、双发布者交错、活动 root 拥有权/本核退休、首次 CPU 注册两顺序、单次 exec 输入版本绑定、缺页/unmap、缺页/fork 与 fork/unmap 交错及多线程 exec 失败关闭已补；完整共享 exec、异步页 pin 与完整并发验收未完成。 Stack guards survive later mappings. Synchronous VFS calls retain one image across copies. Partial writes preserve existing bytes after a fault. File EOF stops kernel copies and raises `SIGBUS` on direct access. Shared address-space teardown and board acceptance remain open. (§3.119, §3.127, §3.129, §3.134) |
 | MOSS-003 | P0 | 信号帧与特权状态恢复 | 已关闭（3.40）；修复注册栈容量越界，恶意帧、栈准入/撤销、内核哨兵及合法嵌套现场验收通过；不代表全部信号语义或共享 exec 协调完成。 |
 | MOSS-004 | P0 | 堆与页表/PFA 所有权重叠 | 已关闭（`e7fe8c91`）；当前布局、活动页表树/早期表池及元数据哨兵、耗尽、坏布局启动拒绝专项验收通过，见 3.7。 |
 | MOSS-005 | P0 | 启动保留区未排除 | 多 bank、保留洞、非对齐/重叠、容量/溢出及耗尽已验证；x64 PVH 非 RAM 保留、溢出、initrd 别名、重叠 RAM 和准入边界有真实启动验收（3.47～3.51）；低地址启动区仍保守保留，完整保留集合/回收及其他 PVH 异常表待补。 |
-| MOSS-006 | P0 | 容器与使用者的所有权 | 部分修复；伪 RCU 已替换为 LockedList/LockedHashMap，持有读者与双 CPU 交错有实测；生产启动已退出旧 DeviceManager/BootDriver，旧匹配框架仅留验证（3.77）；IRQ 注销等待回调（3.52），IPI 部分注册失败会回滚（3.53），旧 IPC 服务/通道发布与注销串行化（3.54）仅保留测试，生产不再链接该模块（3.76）；实际硬件回调、隔离驱动资源解绑及 native IPC 进程清理/在途消息仍待验收。 |
-| MOSS-007 | P0 | 跨 ISA TrapFrame / syscall 参数 | 部分实现（3.18～3.19）；有效原生帧、布局断言、六参数/GP/条件码与 native sigreturn 已通过九配置；全异常交错及完整扩展状态仍待验收。 |
-| MOSS-008 | P0 | 只读页被 COW 放宽权限 | 部分修复；只读 VMA、受控 OOM、多代 COW 与双 CPU fault 软件事务已有回归（3.16、3.31、3.33）；活动硬件 root 拥有权已有 3.38 验收，fault/unmap 夹具的提交页采样竞态已修复（3.55）；共享 exec/root 协调与完整并发 VM 生命周期仍待补。 |
-| MOSS-009 | P1 | RV64 fault 分类 / PPN | 部分修复；访问类型与驻留检查、COW 优先和 HAL PPN 编码已补，Sv39/Sv48 回归通过；受控 COW OOM 引用回归见 3.31，多地址编码、其他拒绝访问及并发生命周期专项仍待补。 |
-| MOSS-010 | P1 | 页表 clone/map 回滚 | 部分修复；除 3.17、3.32～3.33 外，当前已有 users.exec 的 fork FD/process/metadata allocation rollback 用例；继续核对全部后续分配点、并发 clone/unmap 与活动 root 协调，不重复列作全部未实现。 |
+| MOSS-006 | P0 | 容器与使用者的所有权 | 部分修复；伪 RCU 已替换为 LockedList/LockedHashMap，持有读者与双 CPU 交错有实测；生产启动已退出旧 DeviceManager/BootDriver，旧匹配框架仅留验证（3.77）；IRQ 注销等待回调（3.52），IPI 部分注册失败会回滚（3.53），旧 IPC 服务/通道发布与注销串行化（3.54）仅保留测试，生产不再链接该模块（3.76）；实际硬件回调、隔离驱动资源解绑及 native IPC 进程清理/在途消息仍待验收。 The ARM64 callback path now uses the same admission and retirement protocol. Verify controller variants and native IPC cleanup. (§3.118) |
+| MOSS-007 | P0 | 跨 ISA TrapFrame / syscall 参数 | 部分实现（3.18～3.19）；有效原生帧、布局断言、六参数/GP/条件码与 native sigreturn 已通过九配置；全异常交错及完整扩展状态仍待验收。 The handler fork probe checks x64 x87/MXCSR and RV64 thread-pointer state. Complete exception and preemption interleavings. (§3.130–131) |
+| MOSS-008 | P0 | 只读页被 COW 放宽权限 | 部分修复；只读 VMA、受控 OOM、多代 COW 与双 CPU fault 软件事务已有回归（3.16、3.31、3.33）；活动硬件 root 拥有权已有 3.38 验收，fault/unmap 夹具的提交页采样竞态已修复（3.55）；共享 exec/root 协调与完整并发 VM 生命周期仍待补。 Denied stale-COW writes preserve bytes, permissions and frame references. Concurrent COW OOM and a one-page retry passed on all three Debug builds. Sparse permission changes preserve inaccessible resident pages. Extend concurrent COW tests to active roots. (§3.118, §3.127) |
+| MOSS-009 | P1 | RV64 fault 分类 / PPN | RV64 tests cover multiple PPNs, zero-allocation denials and sparse traversal on Sv39 and Sv48. Verify concurrent frame retirement and wider firmware coverage. (§3.118, §3.127) |
+| MOSS-010 | P1 | 页表 clone/map 回滚 | The `users` suite covers fork FD, process, metadata and kernel-stack allocation failures. Sparse operations restore frame counts after distant page-table branches are freed. Clone failure preserves nonzero shared subviews under memory pressure. Clone rollback and retry with a waiting unmap passed on inactive and active roots. Audit remaining publication points and verify on hardware. (§3.118, §3.127, §3.130–131, §3.136–137) |
 | MOSS-011 | P1 | 活跃 ASID 回绕重用 | 已关闭（3.23）；加锁的 1…255 活跃租约、耗尽错误、析构归还和 ARM64 广播失效已核对，内核边界测试及同 VA/跨 CPU 的 300 次用户复用在六配置通过。 |
 | MOSS-012 | P1 | brk/VMA/PTE 权限生命周期 | 已关闭（3.24）；空堆、缩堆 PTE/ref/TLB 撤销、重新增长清零、增长冲突回滚及权限拒绝已在六配置通过；部分 munmap 与共享地址空间并发仍明确留在范围外。 |
 | MOSS-013 | P1 | 对齐 / buddy / 释放契约 | 已关闭（`e7fe8c91`）；heap/PFA 对齐、释放归属、保留洞分段/耗尽专项验收通过；页引用并发不在此结论内，见 3.4～3.5。 |
-| MOSS-014 | P1 | fork 用户现场与继承状态 | 部分实现；三 ISA GP/条件码及 x64 legacy FP 已有回归；2026-10-18 补 ARM64 实时 FP/NEON 继承和 Pi 红绿对照。完整属性继承、其他扩展状态/信号组合及失败覆盖仍开放，不能关闭整项。 |
+| MOSS-014 | P1 | fork 用户现场与继承状态 | Fork preserves GP state, saved IDs, VM cursors, shared offsets and active signal state. x64 x87/MXCSR and RV64 `tp` checks cover handler inheritance and return. Verify remaining extended register combinations. (§3.124–125, §3.130–131) |
 | MOSS-015 | P1 | exec 原子替换 | 已关闭（3.25）；全部可失败准备均在旧地址空间仍有效时完成，提交后才回收旧所有权；PFA 与六级 heap 失败、可变 ELF 快照及 FD 语义已在六配置通过。 |
 | MOSS-016 | P1 | ELF 校验与分段策略 | 已关闭（3.26）；不可变 LoadPlan、checked arithmetic、严格拒绝 oracle、17 个畸形映像，以及非页对齐 RX/RW 的实际字节/零填充/最终权限已在六配置通过。 |
-| MOSS-017 | P1 | 运行队列 / 迁移 / on-CPU | 部分修复；已有 task_transition_lock_、take_next_task、migrate_ready_task 与 migration_current_owner 回归，3.28 自身 affinity 红绿证据保留；3.110 补 try-lock 配对，3.111 接通统一用户返回，3.112 补无请求成本，3.117 补 CPU0 全局周期扫描拥有者及 Pi 红绿；十六核首轮锁等待超时、其他安全点、完整交接/负载、Linux 和长期性能仍开放。 |
-| MOSS-018 | P1 | wait/console 丢失唤醒 | 部分修复；wait 的 child-exit/登记交错及 EINTR 已有红绿验收（3.59～3.60）；console 的 RX 排队窗口、双读者及跨 CPU IRQ/登记交错分别在 3.62～3.64 验收，SA_RESTART 限定子集见 3.65。3.114 复现 Pi PL011 overrun 并修复普通 VFS 写的 IRQ 屏蔽窗口；同归档输入红绿及 Pi VFS 已通过。其他长 IRQ 屏蔽、持续负载/成本和历史 SMP 超时仍待验收。 |
-| MOSS-019 | P1 | nanosleep / timer 生命周期 | 部分修复；三 ISA 实际睡眠、容量失败、deadline 溢出、跨 CPU 交接及同步取消已有实现；捕获信号的 EINTR 与相对剩余时间已有九预设红绿验收（3.61）。更广定时交错仍待验收。 |
-| MOSS-020 | P1 | 信号投递 / STOP/CONT/SIGCHLD | 部分修复；结果/handler 参数写回、SIGCHLD、pipe/console 中断与部分传输、wait/nanosleep EINTR、限定 SA_RESTART 重试及 CPU-bound IRQ 投递已验收（3.60～3.66）。基本 STOP/CONT 交接、waitpid 一次性状态、信号致死状态、SA_NOCLDSTOP、进程组 wait 筛选与成员变更唤醒、SA_NOCLDWAIT/显式 SIG_IGN 自动回收及 action 一致快照通过（3.67～3.74）；完整 job control 与更广交错仍待补。 |
+| MOSS-017 | P1 | 运行队列 / 迁移 / on-CPU | Deterministic checks cover RB reuse, duplicate enqueue, dispatch affinity, deferred redirects and parked budgets. The load balancer fixture keeps synthetic queues local. Trace the earlier x64 guest exit and verify sustained contention and remaining preemption points. (§3.124–125, §3.131) |
+| MOSS-018 | P1 | wait/console 丢失唤醒 | Wait registration, interrupted waits, selected SA_RESTART calls and serialized console writes have tests. Preserve earlier boot timeouts and check physical UART output under load. (§3.120–125) |
+| MOSS-019 | P1 | nanosleep / timer 生命周期 | Tests cover capacity, deadline overflow, EINTR, owner retirement, simultaneous cancellers and reuse while cancellation is in flight. Extend cross-CPU teardown stress. (§3.124–125, §3.130–131) |
+| MOSS-020 | P1 | 信号投递 / STOP/CONT/SIGCHLD | QEMU covers group signals and waits, STOP/CONT, handler fork, ordinary and managed `setpgid` across exec, and session admission. Complete foreground terminal control, concurrent reparenting and board checks. (§3.124–125, §3.132–133) |
 | MOSS-021 | P1 | 信号状态生命周期 | 已关闭（3.23）；状态由 `Process` 拥有，fork/exec/exit 规则已核对，继承/重置及跨旧 256 槽边界的 300 次生命周期在六配置通过。 |
-| MOSS-022 | P1 | 退出 FD 关闭 | 实现已修复、验收部分；退出在 Zombie 前 close-all、析构兜底，EOF-before-wait 与默认 1,000 次资源恢复已有九预设通过记录。3.23 的 RV64 Debug 30 秒超时是旧报告；原故障复现/原因和更广压力仍待核对。 |
-| MOSS-023 | P1 | 退出换栈 / 连续执行停滞 | 部分验收；已复用 context_switch 返回 bootstrap 栈，默认 `users.lifecycle` 1,000 次随最近九预设矩阵通过；旧第 28 次停滞红绿对照、1/16 CPU 长循环仍缺。 |
-| MOSS-024 | P1 | VFS 访问模式 / 引用 / offset | 部分修复；read/write 已检查访问模式，FD 获取稳定 File 引用，FD/File 池及 ramfs offset 有锁；共享 offset、close/read 与池并发的专项交错仍待验收。 |
-| MOSS-025 | P1 | pipe 阻塞与 EOF | 主路径已实现；空且有 writer 的 read、满 write 等待，最后 writer 关闭才 EOF，无 reader 写返回 EPIPE/SIGPIPE，非阻塞和部分传输有处理；确定性多读写者/端点竞争仍待验收。 |
-| MOSS-026 | P1 | 固定池回收与 pipe 回滚 | 部分修复；inode/FD/pipe 槽复用、端点清理及 `sys_pipe` 输出失败回滚已有实现，1,000 次 pipe 复用及 FD 回滚有用例；各分配阶段故障注入和并发池复用仍待验收。 |
+| MOSS-022 | P1 | 退出 FD 关闭 | The 1,000-cycle test checks EOF before reap and eleven resource counters. It passed nine presets and single-CPU Debug on all three architectures. Preserve the old RV64 timeout attribution gap. (§3.125) |
+| MOSS-023 | P1 | 退出换栈 / 连续执行停滞 | ARM64 Debug passed 1,000 lifecycle cycles at 1, 4 and 16 CPUs. Keep historical cycle-28 attribution and longer Release stress open. (§3.118, §3.125) |
+| MOSS-024 | P1 | VFS 访问模式 / 引用 / offset | Shared offsets, 1,000 FD reuse cycles, one-image I/O, short writes, mount enumeration and snapshot lifetime passed QEMU. Extend sustained FD pressure. (§3.125, §3.127–131) |
+| MOSS-025 | P1 | pipe 阻塞与 EOF | Flagged pipe publication, failed copyout, fork, exec, atomic writes and multi-reader EOF passed QEMU checks. Verify blocking and cancellation under longer load and on hardware. (§3.124–125) |
+| MOSS-026 | P1 | 固定池回收与 pipe 回滚 | Tests cover allocation rollback, concurrent pool recovery and 128 races for the final PipeState. Extend exhaustive failure coverage and sustained pressure. (§3.125) |
 | MOSS-027 | P1 | x86 PVH / initramfs | 已关闭（3.22）；真实模块表/可用 RAM 范围、严格 newc、完成标记顺序及七场景生产 QEMU gate 已通过 Debug/Release。 |
-| MOSS-028 | P1 | 真实内核测试与失败传播 | 框架已替换，覆盖待补；生产模块、串口协议及三架构自检已落地，断言失败后的报告分类（3.56）、验证输入/未运行套件负向验收（3.57）及 ARM64 `containers.smp` 重放入口（3.58）已补；历史因果和 T01～T12 仍待闭合。 |
-| MOSS-029 | P2 | 计时源和 ISA 能力 | 部分实现；x86 双频率校准、RV64 SBI TIME 已落地；3.8 新暴露验证镜像一次校准拒绝，具体分支未定位，异常能力与时钟误差验收仍待补。 |
+| MOSS-028 | P1 | 真实内核测试与失败传播 | 框架已替换，覆盖待补；生产模块、串口协议及三架构自检已落地，断言失败后的报告分类（3.56）、验证输入/未运行套件负向验收（3.57）及 ARM64 `containers.smp` 重放入口（3.58）已补；历史因果和 T01～T12 仍待闭合。 The guest runs the final queued Reply case. Host checks reject missing tails and unsupported IRQ controller selections. JUnit now agrees with the expected-fault result. Keep the first flush failure and remaining T01–T12 coverage open. (§3.118, §3.127–128) |
+| MOSS-029 | P2 | 计时源和 ISA 能力 | x64 calibration reports typed failures for interval, overflow and spread checks. RV64 checks SBI TIME availability and results. Verify clock error and firmware variations. Preserve the historical §3.8 failure. (§3.124, §3.126–127) |
 | MOSS-030 | P2 | 空成功 / 固定地址 / 假统计 | 已关闭（3.28～3.29）；MM/IPC 未实现操作显式返回 `NotSupported` 且无副作用，真实 create/destroy/stats/sync 使用实际对象，假压力/成功率/固定地址已移除；初始化有序发布且不再公开原始 singleton 借用。三架构九 preset 的契约回归和完整 CTest 通过。 |
-| MOSS-031 | P2 | 核心边界与 ABI | 部分边界改善；启动/硬件/runner 已拆分，uaccess/TrapFrame/进程事务和共用 ABI 仍待收敛。 |
-| MOSS-032 | P2 | 文档 / 状态 / 统计一致性 | 文档部分已更新；能力矩阵及历史/当前证据已分开，启动假成功已随 3.22 修复，MOSS-030 的假 MM/IPC 统计与成功契约已随 3.29 关闭；其余日志、skip 与完整验收仍未关闭。 |
+| MOSS-031 | P2 | 核心边界与 ABI | 部分边界改善；启动/硬件/runner 已拆分，uaccess/TrapFrame/进程事务和共用 ABI 仍待收敛。 Preserve scheduler slots 22–24. Verify the remaining ABI contracts alongside `truncate` and `ftruncate` at slots 54–55. (§3.118, §3.128) |
+| MOSS-032 | P2 | 文档 / 状态 / 统计一致性 | 文档部分已更新；能力矩阵及历史/当前证据已分开，启动假成功已随 3.22 修复，MOSS-030 的假 MM/IPC 统计与成功契约已随 3.29 关闭；其余日志、skip 与完整验收仍未关闭。 Report each image and its actual suite scope separately. Keep hardware and performance acceptance pending. (§3.118) |
 
 001 已按 3.30 的当前页权限结构和用户异常隔离专项验收关闭，004/013 已按所列专项验收和修复提交关闭，011/021 已按 3.23 的当前实现复核和六配置专项验收关闭，012 已按 3.24 的红绿回归与六配置专项验收关闭，015 已按 3.25 的准备/提交事务、逐级真实压力与六配置验收关闭，016 已按 3.26 的 LoadPlan、畸形输入和边界页语义验收关闭，027 已按 3.22 的工作区修复和专项验收关闭，030 已按 3.28～3.29 的有序发布、显式 Unsupported 与九配置验收关闭；其余包含未完成验收的整项仍保持打开，有限子任务在第 11 节单独勾选。以下保留原始问题细节，避免修复后丢失回归依据。
 
@@ -2420,7 +3191,7 @@ fork_registers 失败，修复后两者通过；catalog 升至 v9，旧 GP-only 
 
 **原始位置与事实（修复前）：** `src/kernel/src/syscall_table.cpp:988` 的 wait4 先扫描 Zombie，再登记等待和改变状态；子进程可在这段窗口退出，使唤醒早于有效等待登记。`:2695` 的 console 阻塞路径也把缓冲区检查、状态/队列修改和单个 `blocked_reader` 注册分开；另一个 CPU 的 RX 可穿过窗口，且单指针无法支持多个等待者。
 
-原先 wait4 先 reap 后复制 status 的问题已在工作区修复：现在先 copyout，成功后才提交回收。`users/wait_status_rollback` 的旧实现失败及 16 次错误重试/回收回归见[当前验收记录](docs/kernel-validation.md#continued-acceptance-on-2026-09-15)。该次修复未关闭原子等待协议；随后 EINTR 见 3.60，自动重启仍未实现。
+原先 wait4 先 reap 后复制 status 的问题已在工作区修复：现在先 copyout，成功后才提交回收。`users/wait_status_rollback` 的旧实现失败及 16 次错误重试/回收回归见[当前验收记录](docs/kernel-validation.md#continued-acceptance-on-2026-09-15)。该次修复未关闭原子等待协议；随后 EINTR 见 3.60。 Limited restart for waitpid, pipes and console reads is covered in §3.65.
 
 **修复：** 为条件变量对应的等待队列定义原子协议：持锁检查条件 → 登记等待者和状态 → 安全释放并调度；唤醒方在同一协议下发布条件。醒来后重新检查条件并识别退出、数据、信号或超时原因。console 使用多等待者队列。wait 先保证输出可交付或保留可重试的退出结果，再完成不可逆 reap。
 
@@ -2482,7 +3253,7 @@ fork_registers 失败，修复后两者通过；catalog 升至 v9，旧 GP-only 
 
 ### MOSS-023 · 退出换栈需要汇编边界；连续执行停滞需要单独关闭
 
-**2026-09-23 源码复核：部分验收，见 3.41。** `CfsScheduler::schedule_after_exit` 已用 `context_switch(&discarded, &bootstrap_contexts_.get_cpu(cpu))` 返回现有调度栈；默认 4 CPU 的 `users.lifecycle` 1,000 次和资源检查随最近九预设矩阵通过。原第 28 次停滞的旧版红绿对照、1/16 CPU 长循环仍缺。下面 2026-09-06 的采样 PC 属于旧实现，不能用于定位新实现。
+**2026-09-23 源码复核：部分验收，见 3.41。** `CfsScheduler::schedule_after_exit` 已用 `context_switch(&discarded, &bootstrap_contexts_.get_cpu(cpu))` 返回现有调度栈；默认 4 CPU 的 `users.lifecycle` 1,000 次和资源检查随最近九预设矩阵通过。 The later 1/16-CPU loops passed (§3.118, §3.125). The original cycle-28 failure still lacks a causal comparison. 下面 2026-09-06 的采样 PC 属于旧实现，不能用于定位新实现。
 
 **位置与事实：** `src/process/src/process-scheduler.cppm:2097` 的 `schedule_after_exit()` 在普通 C++ 函数内部直接用 inline asm 修改 SP/RSP，然后继续执行 C++ 循环和函数调用。编译器已经建立的帧、局部变量和寄存器溢出位置不能依赖这种换栈后仍正确；仅添加 `memory` clobber 不会建立新的 C++ 调用帧契约。
 
@@ -2675,7 +3446,7 @@ fork_registers 失败，修复后两者通过；catalog 升至 v9，旧 GP-only 
 - [x] A3b：修复 heap 返回地址对齐/溢出与错误释放 order 契约，补全页/对象计数及边界验收（013，工作区 3.4～3.5）。
   - [x] 共享 RuntimeHeapAllocator 的对齐、溢出、错误释放与计数/复用回归（3.4）。
   - [x] PFA 原分配头/order/范围校验及保留洞后的分段、拆分/合并至耗尽（3.5）。
-- [ ] A4：替换错误的自动退休容器；先用明确锁与拥有关系闭合生命周期（006）。
+- [ ] A4 — Locked containers replaced automatic retirement. Verify callback quiescence on hardware and complete device resource teardown and native IPC ownership checks (006).
   - [x] 指针发布不自动析构仍通过 next 可达的旧节点（`c895c876`，3.8）。
   - [x] 删除伪 RCU，迁移 LockedList/LockedHashMap；查找复制值/拥有者，摘除与发布受锁保护，析构/快照回调移到锁外（工作区，3.9）。
   - [x] 持有读者的真实红绿对照、同容器回调/析构重入、双 CPU 查找—删除与同 key 创建/删除交错（工作区，3.9）。
@@ -2737,19 +3508,19 @@ fork_registers 失败，修复后两者通过；catalog 升至 v9，旧 GP-only 
 
 - [x] C1a：正常 PVH 模块发现、用户态基本闭环及复用生产启动的验证镜像已接通（027、028，`f7768373` / `83f5fa94`）。
 - [x] C1b：initrd 大小/位置变化、缺失/非法模块、坏 archive、关键 init 失败及无假完成标记的生产 QEMU 验收通过（027，工作区 3.22）。
-- [ ] C2：统一 fault 分类，修复 COW 权限、RISC-V 64 PPN、页表 walk 和克隆回滚（008–010）。
+- [ ] C2 — Extend the COW, PPN and fork rollback coverage in §3.118 to active-root concurrency and remaining allocation sites (008–010).
 - [x] C3a：实现并验证 ASID 活跃租约、耗尽与跨 CPU 重用隔离（011，工作区 3.23）。
-- [x] C3b：实现 VMA/PTE 一致的 brk/map/整段 unmap（012，工作区 3.24）；部分 munmap 仍明确拒绝。
+- [x] C3b — VMA/PTE consistency for brk, map and whole-region unmap (012, §3.24). See §§3.119, 3.121 and 3.123 for sparse unmap, anonymous protection and pending hardware acceptance.
 - [ ] C4：完成 fork 用户现场/继承状态、ELF LoadPlan 与 exec 替换事务（014–016）；当前仅 MOSS-014 仍阻止整项关闭。
   - [x] C4a：exec 的独立准备、单点提交、逐级 PFA/heap 回滚与成功 FD/可变 backing 语义已通过六配置验收（015，工作区 3.25）。
   - [x] C4b：外来 ELF 的不可变 LoadPlan、checked arithmetic、严格拒绝 oracle、边界页实际字节和最终权限已通过六配置验收（016，工作区 3.26）。
-  - [ ] C4c：补全 fork 继承/扩展状态及失败验收（014）。
+  - [ ] C4c — Extend saved-ID, native spawn and active-handler fork checks to full extended register state (014, §3.124–125).
 
 **退出条件：** 三架构 Debug/Release 均完成 shell → fork/exec hello → wait → shell；只读/COW/PROT_NONE 用例通过；每个分配失败点可回滚；fork 不立即 exec 的状态验证通过。
 
 ### 阶段 D：闭合调度、等待和退出生命周期
 
-- [ ] D1：运行队列原子取任务、on_cpu 交接、迁移锁序及 affinity（017）。
+- [ ] D1 — Stress final dispatch affinity, deferred redirects, parked budgets and ownership after their deterministic checks (017, §3.124–125).
 - [ ] D2：wait/console 的登记—睡眠、nanosleep 交接与同步取消已实现；child-exit/登记交错、wait/nanosleep EINTR、RX 排队窗口、双读者及跨 CPU IRQ/登记交错已验收，继续补更多定时交错（018、019）。
   - [x] child exit 完成唤醒后才登记 wait 的确定性交错；移除 Zombie 重查的红例与九预设 `users.signals` 20/20 通过（3.59）。
   - [x] waitpid 对捕获信号返回 EINTR，并保留状态与可重试回收；旧实现超时红例、九预设 `users.signals` 21/21 和完整 CTest 43/43 通过（3.60）。
@@ -2759,7 +3530,7 @@ fork_registers 失败，修复后两者通过；catalog 升至 v9，旧 GP-only 
   - [x] CPU1 读者持锁到达空检查/登记间隙后注入真实串口字节；CPU0 IRQ handler 已抵达同一锁，读者继续登记并成功读取。去掉 waiter 发布的负向用例超时（3.64）。
   - [x] 捕获信号的 SA_RESTART 对 waitpid、pipe 读写和 console 读重试；部分传输不重试，nanosleep 仍返回 EINTR（3.65）。
 - [x] D3a：删除 C++ inline 换栈，复用已有 context_switch 返回活跃 bootstrap 调度上下文（023，`f7768373`）。
-- [ ] D3b：默认 4 CPU 的 1,000 次生命周期与资源检查已有九预设通过记录；补旧第 28 次停滞红绿对照、1/16 CPU 长循环及旧栈/上下文生命周期专项验收（023）。
+- [ ] D3b — ARM64 Debug 1/16-CPU loops passed (§3.118). Keep cycle-28 attribution and broader stack/context lifetime testing open (023).
 - [x] D4a：`Process` 拥有信号状态，fork 继承、exec 重置、exit 回收及跨旧固定槽边界验收通过（021，工作区 3.23）。
 - [ ] D4b：FD 所有权、Zombie 前关闭及 EOF-before-wait 已验证，默认 1,000 次生命周期有最近九预设通过记录；保留 3.23 旧超时，继续查原故障因果和更广压力（022）。
 - [ ] D5：基本 SIGCHLD、pipe/console 中断、wait/nanosleep EINTR、CPU-bound IRQ 返回、STOP/CONT 交接、SA_NOCLDSTOP、SA_NOCLDWAIT/显式 SIG_IGN 自动回收、信号 action 更新交错、进程组 wait 筛选和成员变更唤醒及 waitpid 停止/继续与信号致死状态报告已有用例；补完整 job control 与其余信号交错（020）。
@@ -2778,8 +3549,8 @@ fork_registers 失败，修复后两者通过；catalog 升至 v9，旧 GP-only 
 
 ### 阶段 E：修复 VFS 语义并收敛对外能力
 
-- [ ] E1：FD 模式检查、稳定 File 引用、池锁/回收和 pipe 输出失败回滚已有实现；补共享 offset/close 并发及各分配阶段故障注入（024、026）。
-- [ ] E2：pipe 的阻塞、EOF、EPIPE/SIGPIPE 和小写入容量保留已有实现；补确定性多读写者、端点关闭交错和写入原子性验收（025，依赖 D2/D4）。
+- [ ] E1 — Extend 1,000 FD reuse cycles and 128 final-slot races to sustained concurrent pool pressure and remaining allocation failures (024, 026, §3.125).
+- [ ] E2 — Extend flagged pipe publication, rollback, fork and exec coverage to prolonged cancellation and hardware runs (025, §3.124–125).
 - [x] E3a：x86 TSC/LAPIC 独立 PIT 校准，RV64 DTB timebase + SBI TIME；无 Sstc 配置已有验收（029，`83f5fa94`）。
 - [ ] E3b：缺失/失败的计时能力、SBI 返回、误差和 CPU 变化验收；所有空实现改为 Unsupported（029、030）。
 - [x] E4a：按 ADR-0005 拆分内核/构建/runner；本次同步两份清单和能力矩阵，保留历史证据（031、032）。
@@ -2828,7 +3599,7 @@ fork_registers 失败，修复后两者通过；catalog 升至 v9，旧 GP-only 
 ### 12.3 执行矩阵
 
 - 三架构均验证 Debug 与 Release，避免调试版栈布局偶然掩盖汇编/C++ 边界问题。
-- ARM64 的完整生命周期目标仍覆盖 SMP 1、4（GICv2）和 16（GICv3）；现有 16 核结果仅 resources，不是长循环。x86/RV64 已有默认 4 核功能基线，应在现有 SMP 路径补交错和资源验证，而不是重做启动；未支持配置不能静默降为 1 核。
+- ARM64 Debug long runs now cover 1, 4 and 16 CPUs, including GICv3 at 16 CPUs. x64 and RV64 passed the same lifecycle checks at 1 and 4 CPUs (§3.125). Keep explicit CPU selection and verify wider configurations.
 - 每次运行记录源码提交、配置、QEMU/编译器版本、随机种子、timeout、pass/fail/skip 和原始输出。
 - 结构/逻辑测试按修改范围运行；改变页分配、调度或异常入口时必须运行受影响的真实内核用例。纯文档更新不要求重新跑全部压力。
 - 后续记录过独立构建目录六配置验收（`docs/kernel-validation-acceptance.md`，历史预设）和无 QEMU ARM64 新目录构建（`docs/generic-boot-acceptance.md`）。阶段 C 关闭仍需用当前预设和阶段 C 修复后的源码重跑六配置，保存明确的新目录/构建过程证据；不能只引用旧增量日志。

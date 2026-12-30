@@ -37,7 +37,10 @@ using moss::test::validation::HeapPressure;
 namespace moss::test::validation {
 void vma_boundaries() {
   using namespace process;
-  const auto before = mm::PageFrameAllocator::get_memory_stats().free_pages;
+  using Access = mm::UserFaultAccess;
+  using Pfa = mm::PageFrameAllocator;
+  using Tables = mm::PageTableManager;
+  const auto before = Pfa::get_memory_stats().free_pages;
   {
     auto created = user_space::create_user_address_space();
     if (!ut::expect(created.has_value())) {
@@ -65,6 +68,47 @@ void vma_boundaries() {
     }
     ut::expect(space.add_vma(base, base + page_size, vma_flags::READ, VmaType::MMAP));
     ut::expect(!space.add_vma(base, base + page_size, vma_flags::WRITE, VmaType::MMAP));
+    constexpr auto none = base + page_size;
+    ut::expect(space.add_vma(none, none + page_size, vma_flags::DEMAND_ZERO, VmaType::MMAP));
+    const auto denied = [&](VirtAddr address, Access access, bool cow_only = false) {
+      const auto stats = Pfa::get_memory_stats();
+      const auto *pte = Tables::get_user_pte(space.pgd_phys, address);
+      const auto raw = pte ? pte->raw : 0;
+      ut::expect(!space.resolve_fault(address, access, cow_only));
+      const auto after = Pfa::get_memory_stats();
+      const auto *current = Tables::get_user_pte(space.pgd_phys, address);
+      ut::expect(after.free_pages == stats.free_pages && after.used_pages == stats.used_pages);
+      ut::expect(current == pte && (!current || current->raw == raw));
+    };
+    denied(none, Access::Read);
+    denied(base, Access::Write, true);
+    denied(base, Access::Write);
+    denied(base, Access::Execute);
+    ut::expect(Tables::resident_user_pages(space.pgd_phys) == 0);
+
+    // A permitted read installs one RO/NX leaf. RV64 tries COW before demand on a store fault.
+    if (!ut::expect(space.resolve_fault(base, Access::Read, false))) {
+      return;
+    }
+    const auto *leaf = Tables::get_user_pte(space.pgd_phys, base);
+    if (!ut::expect(leaf && leaf->is_valid() && !leaf->is_writable() && !leaf->is_cow())) {
+      return;
+    }
+    const auto page = leaf->get_phys_addr();
+    if (!ut::expect(Pfa::page_ref_get(page) == 1)) {
+      return;
+    }
+    auto *bytes = reinterpret_cast<u8 *>(phys_to_virt(page));
+    bytes[0] = 0x5a; // A second demand-zero fill would erase this byte even if it reused the frame.
+    denied(base, Access::Write, true);
+    denied(base, Access::Write);
+    denied(base, Access::Execute);
+    denied(none, Access::Read);
+    ut::expect(Tables::resident_user_pages(space.pgd_phys) == 1);
+    ut::expect(Pfa::page_ref_get(page) == 1 && bytes[0] == 0x5a);
+    Tables::unmap_user_page(space.pgd_phys, base);
+    ut::expect(Pfa::page_ref_get(page) == 0);
+    ut::expect(space.remove_vma(none, none + page_size));
     ut::expect(space.remove_vma(base, base + page_size));
     ut::expect(!space.add_vma(base, base + page_size, ~u32{0}, VmaType::MMAP));
     ut::expect(
@@ -94,13 +138,22 @@ void vma_boundaries() {
     ut::expect(!space.resize_vma(heap, heap + page_size, collision_end, VmaType::HEAP,
                                  [&](const VmaRegion &) { resized = true; }));
     ut::expect(!resized && space.find_vma(heap) && space.find_vma(heap)->end_addr == heap + page_size);
+    // Put the stack within brk's reach and check both orders of admission.
+    ut::expect(!space.add_vma(collision_end, collision_end + page_size, heap_flags, VmaType::STACK));
+    ut::expect(space.remove_vma(collision_start, collision_end));
+    ut::expect(space.add_vma(collision_start, collision_end, heap_flags, VmaType::STACK));
+    ut::expect(!space.resize_vma(heap, heap + page_size, collision_start, VmaType::HEAP,
+                                 [&](const VmaRegion &) { resized = true; }));
+    ut::expect(!resized && !space.find_vma(heap + page_size));
     ut::expect(space.resize_vma(heap, heap + page_size, heap, VmaType::HEAP,
                                 [&](const VmaRegion &old) { resized = old.end_addr == heap + page_size; }));
     ut::expect(resized && !space.find_vma(heap));
     ut::expect(space.remove_vma(heap, heap));
-    ut::expect(space.remove_vma(collision_start, collision_end));
+    ut::expect(!space.remove_vma(collision_start, collision_end));
+    ut::expect(!space.add_vma(heap, heap + page_size, heap_flags, VmaType::STACK));
 
     const auto stub = user_layout::SIGRETURN_PAGE;
+    ut::expect(!space.add_vma(stub + page_size, stub + 2 * page_size, heap_flags, VmaType::STACK));
     ut::expect(!space.add_vma(stub, stub + page_size, vma_flags::WRITE, VmaType::SIGRETURN));
     ut::expect(space.add_vma(stub, stub + page_size, vma_flags::READ | vma_flags::EXEC, VmaType::SIGRETURN));
 
@@ -113,25 +166,47 @@ void vma_boundaries() {
     ut::expect(!space.add_vma(stub + page_size, stub + 2 * page_size, vma_flags::READ, VmaType::SIGRETURN));
     (void)sigreturn_wrong;
 
-    auto memory = make_shared<capability::Object>(capability::ObjectType::Memory);
-    const PhysAddr pages[] = {0x1000};
-    ut::expect(!space.add_vma(base, base + page_size, vma_flags::READ, VmaType::MMAP, nullptr, 0, 0, memory, nullptr,
-                              1));
-    ut::expect(!space.add_vma(base, base + page_size, vma_flags::READ, VmaType::DATA, nullptr, 0, 0, memory, pages,
-                              1));
+    auto memory = mm::SharedPages::create(2 * page_size);
+    if (!ut::expect(static_cast<bool>(memory))) {
+      return;
+    }
+    const auto *pages = memory->pages();
+    ut::expect(
+        !space.add_vma(base, base + page_size, vma_flags::READ, VmaType::MMAP, nullptr, 0, 0, memory, nullptr, 1));
+    ut::expect(!space.add_vma(base, base + page_size, vma_flags::READ, VmaType::DATA, nullptr, 0, 0, memory, pages, 1));
     ut::expect(!space.add_vma(base, base + page_size, vma_flags::READ, VmaType::MMAP, nullptr, 0, 0, memory, pages, 0));
-    ut::expect(!space.add_vma(base, base + 2 * page_size, vma_flags::READ, VmaType::MMAP, nullptr, 0, 0, memory, pages,
-                              1));
+    ut::expect(
+        !space.add_vma(base, base + 2 * page_size, vma_flags::READ, VmaType::MMAP, nullptr, 0, 0, memory, pages, 1));
     ut::expect(!space.add_vma(base, base + page_size, vma_flags::READ | vma_flags::EXEC, VmaType::MMAP, nullptr, 0, 0,
                               memory, pages, 1));
-    ut::expect(!space.add_vma(base, base + page_size, vma_flags::READ | vma_flags::DEMAND_ZERO, VmaType::MMAP,
-                              nullptr, 0, 0, memory, pages, 1));
+    ut::expect(!space.add_vma(base, base + page_size, vma_flags::READ | vma_flags::DEMAND_ZERO, VmaType::MMAP, nullptr,
+                              0, 0, memory, pages, 1));
     ut::expect(space.remove_vma(base, base + page_size));
     ut::expect(space.remove_vma(base + page_size, base + 2 * page_size));
+    const PhysAddr unrelated[] = {pages[0]};
+    ut::expect(
+        !space.add_vma(base, base + page_size, vma_flags::READ, VmaType::MMAP, nullptr, 0, 0, memory, unrelated, 1));
+    ut::expect(!space.add_vma(base, base + 2 * page_size, vma_flags::READ, VmaType::MMAP, nullptr, 0, 0, memory,
+                              pages + 1, 2));
+    ut::expect(
+        space.add_vma(base, base + page_size, vma_flags::READ, VmaType::MMAP, nullptr, 0, 0, memory, pages + 1, 1));
+    ut::expect(space.remove_vma(base, base + page_size));
     ut::expect(space.add_vma(base, base + page_size, vma_flags::READ, VmaType::MMAP, nullptr, 0, 0, memory, pages, 1));
     ut::expect(space.remove_vma(base, base + page_size));
+
+    // Fork can replay adjacent stack fragments in either order. Only the bottom needs a gap.
+    ut::expect(space.add_vma(base + page_size, base + 2 * page_size, heap_flags, VmaType::STACK));
+    ut::expect(space.add_vma(base, base + page_size, heap_flags, VmaType::STACK));
+    ut::expect(space.add_vma(base + 2 * page_size, base + 3 * page_size, heap_flags, VmaType::STACK));
+    ut::expect(!space.add_vma(base, base + 2 * page_size, heap_flags, VmaType::STACK));
+    const auto cut = space.unmap_range(base + page_size, base + 2 * page_size);
+    ut::expect(!cut && cut.error() == ErrorCode::InvalidArgument);
+    ut::expect(space.allows_user_access(base, 3 * page_size, vma_flags::WRITE));
+    ut::expect(!space.add_vma(base - page_size, base, vma_flags::READ, VmaType::MMAP, nullptr, 0, 0, memory, pages, 1));
+    ut::expect(space.add_vma(base - 2 * page_size, base - page_size, vma_flags::READ, VmaType::MMAP));
+    ut::expect(space.add_vma(base + 3 * page_size, base + 4 * page_size, vma_flags::READ, VmaType::MMAP));
   }
-  ut::expect(mm::PageFrameAllocator::get_memory_stats().free_pages == before);
+  ut::expect(Pfa::get_memory_stats().free_pages == before);
 }
 
 void pages() {

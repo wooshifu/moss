@@ -43,9 +43,10 @@ struct TlbBroadcast {
   // Local, IRQ-masked remote, VM-lock contention, interrupt-only delivery and
   // full-tree pruning, then concurrent remaps. Software publishers exercise
   // each CPU taking the lock first; ARM64 uses its native broadcasts. Every
-  // round has prime/remap/root-retired milestones in the outer handshake.
-  static constexpr u32 rounds = 7, milestones = 3;
-  static constexpr u32 lock_round = 2, irq_round = 3, prune_round = 4;
+  // round ends at the same offset, even when it skips the permission probes.
+  static constexpr u32 rounds = 7, milestones = 6;
+  static constexpr u32 read_only_phase = 3, none_phase = 4, writable_phase = 5;
+  static constexpr u32 remote_round = 1, lock_round = 2, irq_round = 3, prune_round = 4;
   static constexpr u32 publisher_round = prune_round + 1;
   static constexpr const char *names[rounds] = {"local_remap",  "remote_remap",       "locked_remap",      "ipi_remap",
                                                 "pruned_remap", "concurrent_remap_0", "concurrent_remap_1"};
@@ -207,6 +208,26 @@ struct TlbBroadcast {
     }
   }
 
+  void probe_protection(u32 base) {
+    const auto write = [](u8 value) {
+      return moss::abi::uaccess::moss_raw_copy_to_user(reinterpret_cast<void *>(address), &value, sizeof(value)) == 0;
+    };
+    const auto advance = [&](u32 step) {
+      __atomic_store_n(&arrived, base + step, __ATOMIC_RELEASE);
+      wait_for_phase(phase, base + step);
+    };
+    // Prime a writable translation with a byte distinct from both remap values.
+    constexpr u8 marker = 0x3c;
+    u8 value = 0;
+    ut::expect(active(*target) && write(marker));
+    advance(read_only_phase);
+    ut::expect(active(*target) && !write(before) && read(value) && value == marker);
+    advance(none_phase);
+    ut::expect(active(*target) && !read(value) && !write(before));
+    advance(writable_phase);
+    ut::expect(active(*target) && read(value) && value == marker && write(after) && read(value) && value == after);
+  }
+
   bool peer() {
     auto process = process::current_process();
     auto saved = process ? process->address_space() : shared_ptr<process::AddressSpace>{};
@@ -217,8 +238,8 @@ struct TlbBroadcast {
       wait_for_phase(phase, base + 1);
       if (round >= publisher_round) {
         publishers.perform(1);
-        __atomic_store_n(&arrived, base + 3, __ATOMIC_RELEASE);
-        wait_for_phase(phase, base + 3);
+        __atomic_store_n(&arrived, base + milestones, __ATOMIC_RELEASE);
+        wait_for_phase(phase, base + milestones);
         continue;
       }
       const bool interrupts = arch::interrupts_enabled();
@@ -250,6 +271,9 @@ struct TlbBroadcast {
       }
       if (remote && saved) {
         peer_ok = active(*target) && read(peer_after) && peer_ok;
+        if (round == remote_round) {
+          probe_protection(base);
+        }
         process::CfsScheduler::use_address_space(saved);
         if (round == irq_round) {
           hal::timer::enable();
@@ -259,8 +283,8 @@ struct TlbBroadcast {
         }
       }
       // No CPU may retain the target root when the owner releases its tables.
-      __atomic_store_n(&arrived, base + 3, __ATOMIC_RELEASE);
-      wait_for_phase(phase, base + 3);
+      __atomic_store_n(&arrived, base + milestones, __ATOMIC_RELEASE);
+      wait_for_phase(phase, base + milestones);
     }
     return peer_ok;
   }
@@ -277,7 +301,7 @@ struct TlbBroadcast {
         start_case(names[round]);
       }
       owner_round(base);
-      __atomic_store_n(&phase, base + 3, __ATOMIC_RELEASE);
+      __atomic_store_n(&phase, base + milestones, __ATOMIC_RELEASE);
     }
   }
 
@@ -288,7 +312,7 @@ struct TlbBroadcast {
       publishers.prepare(scenario - publisher_round);
       __atomic_store_n(&phase, base + 1, __ATOMIC_RELEASE);
       publishers.perform(0);
-      wait_for_phase(arrived, base + 3);
+      wait_for_phase(arrived, base + milestones);
       publishers.finish();
       ut::expect(affinity_valid());
       ut::expect(Pfa::get_memory_stats().free_pages == pages);
@@ -301,7 +325,8 @@ struct TlbBroadcast {
     // Keep a resident sibling in the same leaf table: otherwise unmap's
     // separate full-tree pruning flush would mask a broken per-address TLBI.
     constexpr u32 flags = process::vma_flags::READ | process::vma_flags::WRITE | process::vma_flags::DEMAND_ZERO;
-    smp_require(target->add_vma(address, address + 2 * page_size, flags));
+    const auto type = scenario == remote_round ? process::VmaType::MMAP : process::VmaType::DATA;
+    smp_require(target->add_vma(address, address + 2 * page_size, flags, type));
     smp_require(target->copy_to_user(address, &before, sizeof(before)) == 0);
     if (scenario != prune_round) {
       smp_require(target->copy_to_user(address + page_size, &before, sizeof(before)) == 0);
@@ -342,7 +367,23 @@ struct TlbBroadcast {
       process::CfsScheduler::use_address_space(saved);
     }
     __atomic_store_n(&phase, base + 2, __ATOMIC_RELEASE);
-    wait_for_phase(arrived, base + 3);
+    if (scenario == remote_round) {
+      const auto protect = [&](u32 step, u32 access) {
+        wait_for_phase(arrived, base + step);
+        // protect_range releases the VM lock before the peer's fault handler needs it.
+        ut::expect(target->protect_range(address, address + page_size, access).has_value());
+        if (ut::expect(Tables::get_user_pte(target->pgd_phys, address) == leaf)) {
+          ut::expect(leaf->get_phys_addr() == *replacement && Pfa::page_ref_get(*replacement) == 1);
+          ut::expect((leaf->raw & mm::page_attr::USER) != 0 && leaf->is_valid() == (access != 0));
+          ut::expect(leaf->is_writable() == ((access & process::vma_flags::WRITE) != 0));
+        }
+        __atomic_store_n(&phase, base + step, __ATOMIC_RELEASE);
+      };
+      protect(read_only_phase, process::vma_flags::READ);
+      protect(none_phase, 0);
+      protect(writable_phase, process::vma_flags::READ | process::vma_flags::WRITE);
+    }
+    wait_for_phase(arrived, base + milestones);
     if (interrupts) {
       arch::enable_interrupts();
     }

@@ -154,7 +154,8 @@ struct LoadPlan {
       return false;
     }
   } else if constexpr (is_riscv64) {
-    if (hdr->e_machine != EM_RISCV64) {
+    constexpr u32 EF_RISCV_FLOAT_ABI = 0x6; // rv64imac/lp64 requires soft-float and permits RVC.
+    if (hdr->e_machine != EM_RISCV64 || (hdr->e_flags & EF_RISCV_FLOAT_ABI) != 0) {
       return false;
     }
   }

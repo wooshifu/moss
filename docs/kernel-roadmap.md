@@ -10,9 +10,10 @@
 | 范围 | 已有实现 | 不能据此声称 |
 | --- | --- | --- |
 | 启动与平台 | 三 ISA 原生镜像、异常/中断、定时器、SMP/IPI、用户返回；ARM64 使用 DTB，RV64 使用 SBI，x64 使用 PVH/最小 ACPI | 任意机器可启动、UEFI 完整支持或所有设备可用 |
-| 内存 | Buddy PFA、heap、页引用、用户页表/VMA、匿名 demand paging、COW、brk、private mmap、安全用户复制与 TLB 协调 | 完整共享映射、部分 munmap、mprotect、文件页缓存、回收/swap/compaction |
-| 进程与调度 | fork/exec/wait/exit、CFS/RB 运行队列、亲和性与迁移、信号及定时等待；已有 task_transition_lock_ 和原子取队列节点 | 多线程共享地址空间的完整 exec/销毁事务、所有抢占安全点和扩展寄存器状态已闭合 |
-| 应用与文件 | 静态 mlibc、BusyBox ash/文件工具、ramfs/devfs、目录、FD、dup、pipe、基本 POSIX I/O；普通 ELF 与文件路径仍走内核 | 动态链接、完整 POSIX、跨重启持久化或磁盘文件系统 |
+| Memory | Buddy PFA, heap, page references, VMAs, demand paging, COW, brk, anonymous mmap, [sparse munmap and exact object mappings](../moss-todo.md#3121-sparse-unmap-and-exact-object-length-2026-12-30), [mprotect](../moss-todo.md#3123-anonymous-mapping-permissions-2026-12-30), [private page discard](../moss-todo.md#3124-private-page-discard-and-cpu-coverage-2026-12-30), [private archive mappings](adr/0052-map-private-initramfs-files.md), [sparse page-table traversal and synchronous I/O](../moss-todo.md#3127-synchronous-io-and-sparse-virtual-memory-2026-12-30), [shared ramfs and named memory](adr/0054-share-ramfs-pages-with-mappings.md), [mutable private snapshots](adr/0055-snapshot-private-ramfs-mappings.md), stack guards and TLB coordination | Changes to the shared page count, page cache, automatic reclaim, swap and compaction |
+| Storage | [QEMU virtio-blk sector I/O and flush, SDHOST register tests](../moss-todo.md#3119-vm-boundaries-and-block-io-2026-12-30), [poll deadlines and retries](../moss-todo.md#3128-ramfs-resize-and-block-polling-2026-12-30) | Physical SD card transfers, durable files, recovery after power loss |
+| 进程与调度 | fork/exec/wait/exit、[ordinary process groups and sessions](adr/0056-control-ordinary-process-groups-in-the-kernel.md)、[managed group admission after exec](adr/0057-observe-committed-exec-through-domain-inspection.md)、CFS/RB 运行队列、亲和性与迁移、信号及定时等待；已有 task_transition_lock_ 和原子取队列节点 | 多线程共享地址空间的完整 exec/销毁事务、所有抢占安全点和扩展寄存器状态已闭合 |
+| 应用与文件 | 静态 mlibc、BusyBox ash/文件工具、ramfs/devfs、[truncate/ftruncate](adr/0053-resize-mutable-ramfs-files.md)、目录、FD、dup、pipe、基本 POSIX I/O；普通 ELF 与文件路径仍走内核 | 动态链接、完整 POSIX、跨重启持久化或磁盘文件系统 |
 | 混合机制 | capabilities、同步 IPC/reply、Memory Objects、native domains、supervisor 和独立文件/进程/Loader 等服务 | 普通 shell FD 已迁至服务、所有权限路径统一或已具备隔离设备驱动 |
 | 工程验证 | 独立验证镜像、严格 @@MOSS 协议、版本化 catalog、九个构建预设、QEMU 回归；已有 Pi 性能/PMU 历史证据 | 历史真机报告覆盖当前镜像、所有套件已经在板上运行或 Linux 性能目标已达成 |
 
@@ -26,12 +27,12 @@
 
 | 顺序 | 工作 | 验收重点与依赖 |
 | --- | --- | --- |
-| P0-1 | 建立可重用的 Pi 内核套件 runner | 成套镜像/fixture/symbols 与 provenance；先开 UART、cache-off、上传全回读；严格 ready/catalog/case/end；失败后未执行 case 标 not_run。首批仅接通无需输入注入的 mm、users.frame、users.uaccess、users.ipc |
-| P0-2 | 修复 ARM64 fork FP/NEON 继承 | 捕获调用线程实时状态，父子进程不经 exec 检查所有向量及 FPCR/FPSR；保留旧实现红例、新实现绿例和真机证据，不扩大普通 syscall 帧 |
+| P0-1 | Extend Pi suite coverage | The [Pi runner](rpi3b-fork-validation.md) checks uploads and protocol completion. [Catalog 103](../moss-todo.md#3123-anonymous-mapping-permissions-2026-12-30) selected 17 suites offline. Verify the current images on hardware and retain raw UART results, fixture identities and unrun cases. |
+| P0-2 | Verify remaining extended register state | [ARM64 fork](rpi3b-fork-validation.md) preserved q0–q31, FPCR and FPSR in the catalog 9 QEMU and Pi tests. Keep that regression and complete the remaining fork and signal checks under MOSS-014. |
 | P0-3 | 完成抢占与调度交接审计 | 已接通统一用户返回并完成该路径的局部 Release 成本对照；继续核实内核态 IRQ 返回与最外层抢占恢复，补确定性交错、锁持有者、affinity/on-CPU 单一所有者及负载成本验收，避免在任意 unlock 调度 |
 | P0-4 | 关闭生命周期与失败事务的剩余缺口 | 复用已有 fork FD/process/metadata OOM 和 migration_current_owner 用例；补共享 exec/root、并发 unmap/fault/退出、迟到 IPC donor、取消/服务死亡交错，逐项核对资源计数 |
 | P1-1 | 存储基础：Pi SD 控制器、块 I/O、缓存和持久文件系统 | 根据实际 DTB 选择 SDHCI/SDHOST 路径；先完成 IRQ/超时/DMA/页寿命与 flush 契约，再接文件系统；验证落盘、重启、故障恢复及读写性能。virtio-blk 可补 QEMU 回归，不能代替 Pi 验收 |
-| P1-2 | VM/VFS 的通用映射能力 | 部分 unmap、mprotect、共享/文件后备 mmap、统一页缓存与脏页/writeback；并发截断、权限、OOM 与回收先明确，再开放接口；复用现有 Memory Objects |
+| P1-2 | VM and VFS mappings | [Live resize within the last page](adr/0059-resize-the-final-shared-ramfs-page-in-place.md) passed QEMU. Bound snapshot memory use and coordinate invalidation when page counts change. [EOF faults](adr/0058-fault-on-whole-pages-past-end-of-file.md) passed QEMU. Complete writeback, OOM and reclaim coverage. |
 | P1-3 | Pi 网络完整路径 | Pi 3B+ 有线网依赖 USB 主机与 LAN7800，先驱动/收发/缓冲区所有权，再 Ethernet/ARP/IPv4/ICMP/UDP、TCP、socket/poll 和 DHCP/DNS 消费者；逐层真机互通、错误包与负载验收 |
 | P2-1 | 应用兼容与统一权限模型 | 按实际 CLI 程序补 poll/select、终端/job control、多线程同步、凭据/DAC 和 errno；审计普通 POSIX 与 native capability/代码审批路径，避免两套 FD/权限真值；动态链接按消费者需要引入 |
 | P2-2 | 内存压力、资源限制和长期运行 | 将已有统计变为分配约束与可验证回收；覆盖文件缓存压力、进程/FD/capability 配额及饥饿，记录失败后的恢复和长期尾延迟 |

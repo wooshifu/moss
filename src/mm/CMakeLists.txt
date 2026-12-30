@@ -16,6 +16,7 @@ target_sources(
     PRIVATE src/page_table.cpp
             src/page_fault.cpp
             src/page_frame_allocator.cpp
+            src/shared_pages.cpp
             src/runtime_heap_allocator.cpp
             src/mm_interface_impl.cpp
 )

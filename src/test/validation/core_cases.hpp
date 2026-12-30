@@ -3,6 +3,8 @@
 namespace moss::test::validation {
 void timer_contracts();
 void timer_dispatch();
+void sdhost_contracts();
+void virtio_block_contracts();
 void register_containers_cases();
 void register_fdt_cases();
 void register_internals_cases();

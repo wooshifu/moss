@@ -17,6 +17,12 @@ export module moss.drivers.timer;
 import moss.std;
 import moss.types;
 import moss.platform;
+#if defined(MOSS_ARCH_X64) || defined(MOSS_ARCH_RISCV64)
+import moss.result;
+#endif
+#if defined(MOSS_ARCH_RISCV64)
+import moss.arch;
+#endif
 
 export namespace moss::kernel::drivers::timer {
 
@@ -77,7 +83,103 @@ inline void configure_local_timer(bool masked) noexcept {
 
 inline u64 lapic_frequency = 0; // Counter frequency after the configured divide-by-16.
 
-[[nodiscard]] inline bool calibrate() noexcept {
+enum class PitError : u8 { CountIncreased, PollLimit, InvalidInterval, TscOverflow, TscOutOfRange, LapicOutOfRange };
+
+[[nodiscard]] constexpr const char *pit_error_message(PitError error) noexcept {
+  switch (error) {
+  case PitError::CountIncreased:
+    return "PIT count increased (possible wrap)";
+  case PitError::PollLimit:
+    return "PIT poll limit reached";
+  case PitError::InvalidInterval:
+    return "PIT interval out of range";
+  case PitError::TscOverflow:
+    return "TSC scaling overflow";
+  case PitError::TscOutOfRange:
+    return "TSC frequency out of range";
+  case PitError::LapicOutOfRange:
+    return "divided LAPIC frequency out of range";
+  default:
+    return "unknown calibration error";
+  }
+}
+
+struct TimerFrequencies {
+  u64 tsc_hz;
+  u64 lapic_hz;
+
+  [[nodiscard]] constexpr Result<void, PitError> validate() const noexcept {
+    // Sanity policy: TSC 1 kHz..100 GHz, divided LAPIC 1 kHz..100 MHz.
+    // These are rejection bounds, not device specifications; exact bounds have
+    // no recorded derivation and must be revisited for hardware outside them.
+    if (tsc_hz < 1000 || tsc_hz > 100'000'000'000ULL) {
+      return PitError::TscOutOfRange;
+    }
+    if (lapic_hz < 1000 || lapic_hz > 100'000'000) {
+      return PitError::LapicOutOfRange;
+    }
+    return {};
+  }
+
+  // Boot validates both rates, so the fractional product fits in u64.
+  [[nodiscard]] constexpr u32 lapic_ticks(u64 tsc_delta) const noexcept {
+    constexpr u32 max_ticks = 0xFFFFFFFFU;
+    const u64 seconds = tsc_delta / tsc_hz;
+    if (seconds > max_ticks / lapic_hz) {
+      return max_ticks;
+    }
+    const u64 ticks = seconds * lapic_hz + (tsc_delta % tsc_hz) * lapic_hz / tsc_hz;
+    if (ticks > max_ticks) {
+      return max_ticks;
+    }
+    // Loading zero would disable the one-shot timer.
+    return static_cast<u32>(ticks ? ticks : 1);
+  }
+};
+
+inline constexpr u16 PIT_MIN_TICKS = 20'000;
+
+[[nodiscard]] inline Result<TimerFrequencies, PitError> pit_frequencies(u16 first, u16 last, u64 tsc_ticks,
+                                                                        u32 apic_ticks) noexcept {
+  constexpr u64 pit_hz = 1'193'182;
+  if (last > first) {
+    return PitError::CountIncreased;
+  }
+  const u64 reference_ticks = static_cast<u64>(first - last);
+  if (reference_ticks < PIT_MIN_TICKS || reference_ticks > 60'000) {
+    return PitError::InvalidInterval;
+  }
+  // A wrapped TSC product can look like a plausible rate. The LAPIC delta is only 32 bits.
+  if (tsc_ticks > ~u64{0} / pit_hz) {
+    return PitError::TscOverflow;
+  }
+  const TimerFrequencies rates{.tsc_hz = tsc_ticks * pit_hz / reference_ticks,
+                               .lapic_hz = apic_ticks * pit_hz / reference_ticks};
+  if (const auto check = rates.validate(); !check) {
+    return check.error();
+  }
+  return rates;
+}
+
+[[nodiscard]] inline Result<u16, PitError> poll_pit(u16 first, auto count) noexcept {
+  u16 last = first;
+  // Target 20000 PIT ticks (~16.8 ms). pit_frequencies rejects samples over 60000 ticks (~50.3 ms).
+  // The poll limit bounds a stalled PIT. Neither limit has recorded tuning evidence.
+  for (u32 retry = 0; retry < 1'000'000; ++retry) {
+    const u16 next = count();
+    if (next > last) {
+      // A wrap can leave both endpoints in range.
+      return PitError::CountIncreased;
+    }
+    if (first - next >= PIT_MIN_TICKS) {
+      return next;
+    }
+    last = next;
+  }
+  return PitError::PollLimit;
+}
+
+[[nodiscard]] inline Result<void, PitError> calibrate() noexcept {
   // Measure TSC and LAPIC against the legacy PIT reference clock. This profile
   // requires a working PIT; no guessed GHz value is used if it is unavailable.
   auto out = [](u16 port, u8 value) { asm volatile("outb %0, %1" ::"a"(value), "Nd"(port)); };
@@ -101,32 +203,41 @@ inline u64 lapic_frequency = 0; // Counter frequency after the configured divide
   out(0x43, 0x30);
   out(0x40, 0xFF);
   out(0x40, 0xFF);
-  u16 first = count(), last = first;
+  const u16 first = count();
   u64 tsc_start = read_counter();
   *initial = ~0U;
-  // Target 20000 PIT ticks (~16.8 ms); 1000000 polls bounds a stalled PIT.
-  // Reject >60000 ticks (~50.3 ms) or wraparound so a delayed sample cannot
-  // masquerade as a reliable interval. These window/poll policies have no
-  // recorded tuning evidence; poll counts are not elapsed-time guarantees.
-  for (u32 retry = 0; retry < 1000000 && first - last < 20000; ++retry) {
-    last = count();
-  }
-  u64 apic_ticks = ~0U - *current;
-  u64 tsc_ticks = read_counter() - tsc_start;
+  const auto last = poll_pit(first, count);
+  const u32 apic_ticks = ~0U - *current;
+  const u64 tsc_ticks = read_counter() - tsc_start;
   *initial = 0;
-  if (last > first || first - last < 20000 || first - last > 60000 || !tsc_ticks || !apic_ticks) {
-    return false;
+  if (!last) {
+    return last.error();
   }
-  u64 reference_ticks = static_cast<u64>(first - last);
-  // The PC PIT reference is 1193182 Hz. Scale both measured tick deltas by
-  // this rate; LAPIC frequency includes the divide-by-16 configured at boot.
-  platform::hardware.timebase_frequency = tsc_ticks * 1193182ULL / reference_ticks;
-  lapic_frequency = apic_ticks * 1193182ULL / reference_ticks;
-  // Sanity policy: TSC 1 kHz..100 GHz, divided LAPIC 1 kHz..100 MHz.
-  // These are rejection bounds, not device specifications; exact bounds have
-  // no recorded derivation and must be revisited for hardware outside them.
-  return frequency() >= 1000 && frequency() <= 100000000000ULL && lapic_frequency >= 1000 &&
-         lapic_frequency <= 100000000ULL;
+  const auto rates = pit_frequencies(first, *last, tsc_ticks, apic_ticks);
+  if (!rates) {
+    return rates.error();
+  }
+  platform::hardware.timebase_frequency = rates->tsc_hz;
+  lapic_frequency = rates->lapic_hz;
+  return {};
+}
+#elif defined(MOSS_ARCH_RISCV64)
+inline constexpr u64 SBI_EID_TIME = 0x54494D45;
+
+[[nodiscard]] inline VoidResult prepare_sbi_time(auto sbi_call) noexcept {
+  // SBI BASE (EID 0x10), probe_extension (FID 3). Only a successful probe defines a1.
+  const auto probe = sbi_call(0x10, 3, SBI_EID_TIME, 0, 0);
+  if (probe.error != 0) {
+    return VoidResult{ErrorCode::DeviceError};
+  }
+  if (probe.value == 0) {
+    return VoidResult{ErrorCode::NotSupported};
+  }
+  // Park the timer and clear any pending interrupt before enabling STIE.
+  if (sbi_call(SBI_EID_TIME, 0, ~u64{0}, 0, 0).error != 0) {
+    return VoidResult{ErrorCode::IoError};
+  }
+  return VoidResult{};
 }
 #endif
 
@@ -142,19 +253,10 @@ inline void set_compare(u64 value) noexcept {
   asm volatile("isb");
 #elif defined(MOSS_ARCH_X64)
   {
-    u64 now = read_counter();
-    // LAPIC is a 32-bit countdown, not a TSC deadline register. Convert the
-    // remaining TSC cycles into divided LAPIC ticks and saturate at 2^32-1.
-    // One tick is the minimum: loading zero would disable the timer entirely.
-    u64 delta = value > now ? value - now : 1;
-    u64 seconds = delta / frequency();
-    u64 ticks = seconds > 0xFFFFFFFFULL / lapic_frequency
-                    ? 0xFFFFFFFFULL
-                    : seconds * lapic_frequency + (delta % frequency()) * lapic_frequency / frequency();
-    if (ticks > 0xFFFFFFFFULL) {
-      ticks = 0xFFFFFFFFULL;
-    }
-    *reinterpret_cast<volatile u32 *>(platform::intc_dist_base() + 0x380) = static_cast<u32>(ticks ? ticks : 1);
+    const u64 now = read_counter();
+    const u64 delta = value > now ? value - now : 1;
+    const TimerFrequencies rates{.tsc_hz = frequency(), .lapic_hz = lapic_frequency};
+    *reinterpret_cast<volatile u32 *>(platform::intc_dist_base() + 0x380) = rates.lapic_ticks(delta);
   }
 #elif defined(MOSS_ARCH_RISCV64)
   // SBI TIME works with and without the optional Sstc extension.
@@ -163,8 +265,11 @@ inline void set_compare(u64 value) noexcept {
   register u64 a6 asm("a6") = 0;
   // SBI v0.2+: EID 0x54494d45 ("TIME"), FID 0=sbi_set_timer; value is an
   // absolute time-counter deadline. RV64 needs no high-word argument in a1.
-  register u64 a7 asm("a7") = 0x54494D45;
+  register u64 a7 asm("a7") = SBI_EID_TIME;
   asm volatile("ecall" : "+r"(a0), "+r"(a1) : "r"(a6), "r"(a7) : "memory");
+  if (a0 != 0) {
+    arch::kernel_panic("SBI TIME set_timer failed");
+  }
 #endif
 }
 

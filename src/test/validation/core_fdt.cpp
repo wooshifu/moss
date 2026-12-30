@@ -1,6 +1,6 @@
 import moss.std;
 import moss.types;
-import moss.arch;
+import moss.smart_ptr;
 import moss.fdt;
 import moss.mm;
 import moss.platform;
@@ -58,7 +58,13 @@ void store_be64(u8 *out, u64 value) noexcept {
 }
 
 class DtbBuilder {
-  alignas(8) u8 blob_[kBlobSize]{};
+  // Debug 构建不复用各场景的栈槽，设备树和解析快照由各自的构造器持有。
+  struct Storage {
+    alignas(8) u8 bytes[kBlobSize]{};
+    platform::PlatformInfo info{};
+  };
+  UniquePtr<Storage> storage_ = make_unique<Storage>();
+  u8 *blob_ = storage_->bytes;
   usize struct_size_ = 0;
   usize strings_size_ = 0;
   usize reserve_entries_ = 0;
@@ -193,56 +199,33 @@ public:
 
   [[nodiscard]] auto data() noexcept -> const void * { return blob_; }
   [[nodiscard]] auto bytes() noexcept -> u8 * { return blob_; }
-};
-
-class SavedPlatform {
-  platform::PlatformInfo saved_ = platform::hardware;
-
-public:
-  SavedPlatform() = default;
-  SavedPlatform(const SavedPlatform &) = delete;
-  auto operator=(const SavedPlatform &) -> SavedPlatform & = delete;
-  ~SavedPlatform() { restore(); }
-  void restore() noexcept { platform::hardware = saved_; }
+  [[nodiscard]] auto snapshot() noexcept -> platform::PlatformInfo & { return storage_->info; }
 };
 
 struct ParsedPlatform {
   bool ok;
-  platform::PlatformInfo info;
+  const platform::PlatformInfo &info;
 };
 
-auto parse_platform(DtbBuilder &dtb, SavedPlatform &saved) noexcept -> ParsedPlatform {
-  const bool restore_irqs = arch::interrupts_enabled();
-  arch::disable_interrupts();
-  const bool ok = fdt::parse_dtb(dtb.data());
-  const auto info = platform::hardware;
-  saved.restore();
-  if (restore_irqs) {
-    arch::enable_interrupts();
-  }
-  return {.ok = ok, .info = info};
+auto parse_platform(DtbBuilder &dtb) noexcept -> ParsedPlatform {
+  auto &info = dtb.snapshot();
+  return {.ok = fdt::parse_dtb(dtb.data(), info), .info = info};
 }
 
-bool parse_raw(const void *dtb, SavedPlatform &saved) noexcept {
-  const bool restore_irqs = arch::interrupts_enabled();
-  arch::disable_interrupts();
-  const bool ok = fdt::parse_dtb(dtb);
-  saved.restore();
-  if (restore_irqs) {
-    arch::enable_interrupts();
-  }
-  return ok;
-}
-
-template <typename T, usize N> constexpr auto count_of(const T (&)[N]) noexcept -> usize { return N; }
+template <typename T, usize N> constexpr auto count_of(const T (& /*array*/)[N]) noexcept -> usize { return N; }
 
 void missing_nodes() {
-  SavedPlatform saved;
+  const auto &live = platform::hardware;
+  const auto before = make_unique<platform::PlatformInfo>();
+  moss::memcpy(before.get(), &live, sizeof(live));
+  const auto live_unchanged = [&] { return moss::memcmp(before.get(), &live, sizeof(live)) == 0; };
+
   DtbBuilder dtb;
   dtb.begin("").end();
   dtb.finish();
-  const auto parsed = parse_platform(dtb, saved);
+  const auto parsed = parse_platform(dtb);
   ut::expect(parsed.ok);
+  ut::expect(live_unchanged());
   ut::expect(parsed.info.dtb_valid);
   ut::expect(parsed.info.cpu_count == 0);
   ut::expect(parsed.info.memory_region_count == 0);
@@ -250,18 +233,36 @@ void missing_nodes() {
   ut::expect(parsed.info.reserved_region_count == 1);
   ut::expect(!parsed.info.uart.valid);
   ut::expect(!parsed.info.intc.valid);
+  ut::expect(parsed.info.sdhost.kind == platform::SdHostKind::None && !parsed.info.sdhost.valid);
+  ut::expect(parsed.info.usb_host.kind == platform::UsbHostKind::None && !parsed.info.usb_host.valid);
+  ut::expect(parsed.info.virtio_mmio_count == 0);
 
-  ut::expect(!parse_raw(nullptr, saved));
-  DtbBuilder corrupt;
-  corrupt.begin("").end();
-  corrupt.finish();
-  corrupt.bytes()[0] = 0;
-  ut::expect(!parse_raw(corrupt.data(), saved));
-  ut::expect(!parse_raw(static_cast<const u8 *>(dtb.data()) + 1, saved));
+  DtbBuilder populated;
+  populated.begin("").u32_property("#address-cells", 1).u32_property("#size-cells", 1);
+  const u32 reg[] = {0x12000000, 0x1000, 0x12001000, 0x1000};
+  populated.begin("intc").string("compatible", "arm,gic-400").words("reg", reg, count_of(reg)).end();
+  populated.begin("chosen").string("bootargs", "private").end().end().finish();
+  const auto other = parse_platform(populated);
+  ut::expect(other.ok && other.info.dtb_valid && other.info.intc.valid);
+  ut::expect(&parsed.info != &other.info && &parsed.info != &live && &other.info != &live);
+  ut::expect(parsed.info.dtb_valid && !parsed.info.intc.valid && parsed.info.bootargs == nullptr);
+  ut::expect(live_unchanged());
+
+  ut::expect(!fdt::parse_dtb(nullptr, dtb.snapshot()));
+  ut::expect(!parsed.info.dtb_valid && parsed.info.reserved_region_count == 0);
+  ut::expect(live_unchanged());
+  ut::expect(!fdt::parse_dtb(static_cast<const u8 *>(dtb.data()) + 1, dtb.snapshot()));
+  ut::expect(other.info.dtb_valid && other.info.intc.valid && other.info.intc.dist_base == 0x12000000);
+  ut::expect(other.info.bootargs != nullptr && __builtin_strcmp(other.info.bootargs, "private") == 0);
+  ut::expect(live_unchanged());
+
+  populated.bytes()[0] = 0;
+  ut::expect(!parse_platform(populated).ok);
+  ut::expect(!other.info.dtb_valid && !other.info.intc.valid && other.info.bootargs == nullptr);
+  ut::expect(live_unchanged());
 }
 
 void cpu_topology() {
-  SavedPlatform saved;
   DtbBuilder dtb;
   dtb.begin("").u32_property("#address-cells", 1).u32_property("#size-cells", 1);
   dtb.begin("cpus")
@@ -283,7 +284,7 @@ void cpu_topology() {
   dtb.end();
   dtb.end();
   dtb.finish();
-  const auto parsed = parse_platform(dtb, saved);
+  const auto parsed = parse_platform(dtb);
   ut::expect(parsed.ok);
   const auto &info = parsed.info;
   ut::expect(info.cpu_count == 3);
@@ -304,7 +305,6 @@ void cpu_topology() {
 }
 
 void cpu_rejections() {
-  SavedPlatform saved;
   {
     DtbBuilder dtb;
     dtb.begin("").u32_property("#address-cells", 1);
@@ -313,7 +313,7 @@ void cpu_rejections() {
       dtb.begin("cpu").string("device_type", "cpu").u32_property("reg", i).end();
     }
     dtb.end().end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok);
     ut::expect(parsed.info.cpu_count == 17);
   }
@@ -323,7 +323,7 @@ void cpu_rejections() {
     dtb.begin("cpus").u32_property("#address-cells", 1);
     dtb.begin("cpu").string("device_type", "cpu").end();
     dtb.end().end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok);
     ut::expect(parsed.info.cpu_count == 0);
   }
@@ -333,7 +333,7 @@ void cpu_rejections() {
     dtb.begin("cpus").u32_property("#address-cells", 3);
     dtb.begin("cpu").string("device_type", "cpu").u32_property("reg", 0).end();
     dtb.end().end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok);
     ut::expect(parsed.info.cpu_count == 0);
   }
@@ -344,14 +344,13 @@ void cpu_rejections() {
     const u32 reg[] = {0, 0};
     dtb.begin("cpu").string("device_type", "cpu").words("reg", reg, count_of(reg)).end();
     dtb.end().end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok);
     ut::expect(parsed.info.cpu_count == 0);
   }
 }
 
 void memory_layout() {
-  SavedPlatform saved;
   {
     DtbBuilder dtb;
     dtb.begin("").u32_property("#address-cells", 2).u32_property("#size-cells", 2);
@@ -367,7 +366,7 @@ void memory_layout() {
         .end();
     dtb.begin("other").string("device_type", "cpu").words("reg", disabled_reg, count_of(disabled_reg)).end();
     dtb.end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok);
     const auto &info = parsed.info;
     ut::expect(info.memory_region_count == 3);
@@ -385,7 +384,7 @@ void memory_layout() {
     const u32 regs[] = {0x1000, 0x2000, 0x2000, 0x2000};
     dtb.begin("memory").string("device_type", "memory").words("reg", regs, count_of(regs)).end();
     dtb.end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok);
     ut::expect(parsed.info.memory_region_count == 0);
     ut::expect(!parsed.info.memory_map_valid);
@@ -396,7 +395,7 @@ void memory_layout() {
     const u32 regs[] = {0xffffffff, 0, 0, 0x100000};
     dtb.begin("memory").string("device_type", "memory").words("reg", regs, count_of(regs)).end();
     dtb.end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok);
     ut::expect(parsed.info.memory_region_count == 0);
   }
@@ -405,12 +404,12 @@ void memory_layout() {
     dtb.begin("").u32_property("#address-cells", 1).u32_property("#size-cells", 1);
     u32 regs[18];
     for (u32 i = 0; i < 9; ++i) {
-      regs[i * 2] = i * 0x2000;
-      regs[i * 2 + 1] = 0x1000;
+      regs[i * 2UZ] = i * 0x2000;
+      regs[i * 2UZ + 1] = 0x1000;
     }
     dtb.begin("memory").string("device_type", "memory").words("reg", regs, count_of(regs)).end();
     dtb.end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok);
     ut::expect(parsed.info.memory_region_count == 0);
   }
@@ -420,7 +419,7 @@ void memory_layout() {
     const u32 regs[] = {0, 0x1000};
     dtb.begin("memory").string("device_type", "memory").words("reg", regs, count_of(regs)).end();
     dtb.end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok);
     ut::expect(parsed.info.memory_region_count == 0);
   }
@@ -430,14 +429,13 @@ void memory_layout() {
     const u32 regs[] = {0, 0, 0x1000};
     dtb.begin("memory").string("device_type", "memory").words("reg", regs, count_of(regs)).end();
     dtb.end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok);
     ut::expect(parsed.info.memory_region_count == 1);
   }
 }
 
 void chosen_uart() {
-  SavedPlatform saved;
   {
     DtbBuilder dtb;
     dtb.begin("").u32_property("#address-cells", 1).u32_property("#size-cells", 1).u32_property("#interrupt-cells", 1);
@@ -456,7 +454,7 @@ void chosen_uart() {
     const u32 memory_reg[] = {0, 0x100000};
     dtb.begin("memory").string("device_type", "memory").words("reg", memory_reg, count_of(memory_reg)).end();
     dtb.end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok);
     const auto &info = parsed.info;
     ut::expect(info.bootargs != nullptr && info.bootargs[0] == 'c');
@@ -482,7 +480,7 @@ void chosen_uart() {
         .u32_property("clock-frequency", 1843200)
         .end();
     dtb.end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok);
     const auto &info = parsed.info;
     ut::expect(info.bootargs == nullptr);
@@ -494,7 +492,6 @@ void chosen_uart() {
 }
 
 void uart_rejections() {
-  SavedPlatform saved;
   const auto root = [](DtbBuilder &dtb) {
     dtb.begin("").u32_property("#address-cells", 1).u32_property("#size-cells", 1);
   };
@@ -504,7 +501,7 @@ void uart_rejections() {
     const u32 reg[] = {0x1000, 0x44};
     dtb.begin("serial").string("compatible", "arm,pl011").words("reg", reg, count_of(reg)).end();
     dtb.end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok);
     ut::expect(!parsed.info.uart.valid);
   }
@@ -518,7 +515,7 @@ void uart_rejections() {
         .u32_property("reg-shift", 4)
         .end();
     dtb.end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok);
     ut::expect(!parsed.info.uart.valid);
   }
@@ -532,7 +529,7 @@ void uart_rejections() {
         .u32_property("reg-io-width", 2)
         .end();
     dtb.end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok);
     ut::expect(!parsed.info.uart.valid);
   }
@@ -547,7 +544,7 @@ void uart_rejections() {
         .words("reg", reg, count_of(reg))
         .end();
     dtb.end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok);
     ut::expect(!parsed.info.uart.valid);
   }
@@ -559,14 +556,13 @@ void uart_rejections() {
     dtb.begin("serial").string("compatible", "arm,pl011").string("status", "okay").words("reg", reg, count_of(reg));
     dtb.end();
     dtb.end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok);
     ut::expect(!parsed.info.uart.valid);
   }
 }
 
 void interrupt_controllers() {
-  SavedPlatform saved;
   const auto add_cpu = [](DtbBuilder &dtb, u32 id, u32 phandle) {
     dtb.begin("cpu");
     dtb.string("device_type", "cpu").u32_property("reg", id);
@@ -582,7 +578,7 @@ void interrupt_controllers() {
     dtb.begin("intc").string("compatible", "arm,gic-400").u32_property("phandle", 1);
     dtb.words("reg", reg, count_of(reg)).end();
     dtb.end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok);
     const auto &intc = parsed.info.intc;
     ut::expect(intc.valid && intc.gic_version == 2);
@@ -597,7 +593,7 @@ void interrupt_controllers() {
         .u64_property("redistributor-stride", 0x20000)
         .u32_property("#redistributor-regions", 1);
     dtb.end().end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok);
     const auto &intc = parsed.info.intc;
     ut::expect(intc.valid && intc.gic_version == 3 && intc.redist_base == 0x80a0000);
@@ -611,7 +607,7 @@ void interrupt_controllers() {
         .u64_property("redistributor-stride", 0x30000)
         .u32_property("#redistributor-regions", 2);
     dtb.end().end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok);
     ut::expect(!parsed.info.intc.valid);
   }
@@ -630,7 +626,7 @@ void interrupt_controllers() {
     const u32 extended[] = {1, 9, 2, 9};
     dtb.words("reg", reg, count_of(reg)).words("interrupts-extended", extended, count_of(extended)).end();
     dtb.end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok);
     const auto &info = parsed.info;
     ut::expect(info.intc.valid && info.intc.gic_version == 0);
@@ -650,7 +646,7 @@ void interrupt_controllers() {
         .u32_property("interrupts-extended", 1)
         .end();
     dtb.end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok);
     ut::expect(!parsed.info.intc.valid);
   }
@@ -675,7 +671,7 @@ void interrupt_controllers() {
         .words("reg", armctrl_reg, count_of(armctrl_reg))
         .end();
     dtb.end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok);
     const auto &intc = parsed.info.intc;
     ut::expect(intc.valid && intc.gic_version == 1 && intc.cpu_base == 0x4000b000);
@@ -683,7 +679,6 @@ void interrupt_controllers() {
 }
 
 void reserved_memory() {
-  SavedPlatform saved;
   {
     DtbBuilder dtb;
     dtb.reserve(0x30000000, 0x1000);
@@ -699,7 +694,7 @@ void reserved_memory() {
     dtb.begin("disabled").string("status", "disabled").end();
     dtb.end();
     dtb.end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok);
     ut::expect(parsed.info.memory_map_valid);
     ut::expect(parsed.info.reserved_region_count == 3);
@@ -714,7 +709,7 @@ void reserved_memory() {
     dtb.begin("pool").string("compatible", "shared-dma-pool").words("size", pool_size, count_of(pool_size));
     dtb.property("reusable", "", 0).property("no-map", "", 0).end();
     dtb.end().end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok);
     ut::expect(!parsed.info.memory_map_valid);
   }
@@ -726,7 +721,7 @@ void reserved_memory() {
     dtb.begin("reserved-memory");
     dtb.begin("bad").u32_property("reg", 0).end();
     dtb.end().end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok);
     ut::expect(!parsed.info.memory_map_valid);
   }
@@ -737,7 +732,7 @@ void reserved_memory() {
     dtb.begin("memory").string("device_type", "memory").words("reg", memory_reg, count_of(memory_reg)).end();
     dtb.begin("reserved-memory").u32_property("#address-cells", 3).end();
     dtb.end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok);
     ut::expect(!parsed.info.memory_map_valid);
   }
@@ -748,14 +743,271 @@ void reserved_memory() {
     dtb.begin("memory").string("device_type", "memory").words("reg", memory_reg, count_of(memory_reg)).end();
     dtb.begin("chosen").u32_property("linux,initrd-start", 0x1000).u32_property("linux,initrd-end", 0x800).end();
     dtb.end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok);
     ut::expect(!parsed.info.memory_map_valid);
   }
 }
 
+void sdhost_discovery() {
+  enum class Wiring { Absent, Valid, WrongPins, WrongFunction, DisabledGpio, MissingFirmware, MailboxCells };
+  const auto discover = [&](auto configure, Wiring wiring = Wiring::Absent) {
+    DtbBuilder dtb;
+    dtb.begin("").u32_property("#address-cells", 1).u32_property("#size-cells", 1).u32_property("interrupt-parent", 1);
+    dtb.begin("armctrl")
+        .string("compatible", "brcm,bcm2836-armctrl-ic")
+        .u32_property("phandle", 1)
+        .u32_property("#interrupt-cells", 2)
+        .end();
+    dtb.begin("clocks").u32_property("phandle", 7).u32_property("#clock-cells", 1);
+    if (wiring != Wiring::Absent) {
+      dtb.string("compatible", "brcm,bcm2835-cprman")
+          .u32_property("firmware", wiring == Wiring::MissingFirmware ? 99 : 6);
+    }
+    dtb.end();
+    const u32 ranges[] = {0x7e000000, 0x3f000000, 0x01000000};
+    dtb.begin("soc").u32_property("#address-cells", 1).u32_property("#size-cells", 1).words("ranges", ranges, 3);
+    if (wiring != Wiring::Absent) {
+      const u32 pins[] = {48, 49, 50, 51, 52, wiring == Wiring::WrongPins ? 52U : 53U};
+      const u32 gpio[] = {0x7e200000, 0xb4};
+      const u32 mailbox[] = {0x7e00b880, 0x40};
+      dtb.begin("gpio")
+          .string("compatible", "brcm,bcm2835-gpio")
+          .string("status", wiring == Wiring::DisabledGpio ? "disabled" : "okay")
+          .words("reg", gpio, 2)
+          .begin("sd-pins")
+          .u32_property("phandle", 11)
+          .words("brcm,pins", pins, 6)
+          .u32_property("brcm,function", wiring == Wiring::WrongFunction ? 7 : 4)
+          .end()
+          .end();
+      dtb.begin("firmware")
+          .string("compatible", "raspberrypi,bcm2835-firmware")
+          .u32_property("phandle", 6)
+          .u32_property("mboxes", 9)
+          .end();
+      dtb.begin("mailbox")
+          .string("compatible", "brcm,bcm2835-mbox")
+          .u32_property("phandle", 9)
+          .u32_property("#mbox-cells", wiring == Wiring::MailboxCells ? 1 : 0)
+          .words("reg", mailbox, 2)
+          .end();
+    }
+    dtb.begin("mmc@7e300000").string("compatible", "brcm,bcm2835-sdhci").string("status", "disabled").end();
+    dtb.begin("mmcnr@7e300000").string("compatible", "brcm,bcm2835-mmc").property("non-removable", nullptr, 0).end();
+    const u32 reg[] = {0x7e202000, 0x100};
+    const u32 irq[] = {2, 24};
+    dtb.begin("mmc@7e202000")
+        .string("compatible", "brcm,bcm2835-sdhost")
+        .words("reg", reg, 2)
+        .words("interrupts", irq, 2);
+    if (wiring != Wiring::Absent) {
+      dtb.string("pinctrl-names", "default").u32_property("pinctrl-0", 11);
+    }
+    configure(dtb);
+    dtb.end().end().end().finish();
+    const auto parsed = parse_platform(dtb);
+    ut::expect(parsed.ok && parsed.info.dtb_valid);
+    return parsed.info.sdhost;
+  };
+  const auto clock = [](DtbBuilder &dtb) {
+    const u32 clocks[] = {7, 20};
+    dtb.words("clocks", clocks, 2);
+  };
+  const auto host = discover([&](DtbBuilder &dtb) {
+    clock(dtb);
+    dtb.string("status", "okay").u32_property("bus-width", 4);
+  });
+  ut::expect(host.kind == platform::SdHostKind::Bcm2835 && host.valid);
+  ut::expect(host.base_addr == 0x3f202000 && host.size == 0x100 && host.irq == 88);
+  ut::expect(host.clock_phandle == 7 && host.clock_id == 20 && host.bus_width == 4);
+  ut::expect(!host.pinctrl_gpio.size && !host.firmware_mailbox.size);
+  const auto wired = discover(clock, Wiring::Valid);
+  ut::expect(wired.valid && wired.pinctrl_gpio.base_addr == 0x3f200000 && wired.pinctrl_gpio.size == 0xb4);
+  ut::expect(wired.firmware_mailbox.base_addr == 0x3f00b880 && wired.firmware_mailbox.size == 0x40);
+  const Wiring bad_pins[] = {Wiring::WrongPins, Wiring::WrongFunction, Wiring::DisabledGpio};
+  for (auto wiring : bad_pins) {
+    const auto info = discover(clock, wiring);
+    ut::expect(info.valid && !info.pinctrl_gpio.base_addr && !info.pinctrl_gpio.size && info.firmware_mailbox.size);
+  }
+  const Wiring bad_clock[] = {Wiring::MissingFirmware, Wiring::MailboxCells};
+  for (auto wiring : bad_clock) {
+    const auto info = discover(clock, wiring);
+    ut::expect(info.valid && info.pinctrl_gpio.size && !info.firmware_mailbox.base_addr && !info.firmware_mailbox.size);
+  }
+  const auto narrow = discover(clock);
+  ut::expect(narrow.valid && narrow.bus_width == 1);
+  const auto disabled = discover([](DtbBuilder &dtb) { dtb.string("status", "disabled"); });
+  ut::expect(disabled.kind == platform::SdHostKind::None && !disabled.valid);
+  const auto fixed = discover([](DtbBuilder &dtb) { dtb.property("non-removable", nullptr, 0); });
+  ut::expect(fixed.kind == platform::SdHostKind::None && !fixed.valid);
+
+  const auto expect_invalid = [](const platform::SdHostInfo &info) {
+    ut::expect(info.kind == platform::SdHostKind::Bcm2835 && !info.valid);
+    ut::expect(!info.base_addr && !info.size && !info.irq && !info.bus_width && !info.clock_phandle && !info.clock_id);
+  };
+  expect_invalid(discover([](DtbBuilder &) {}));
+  expect_invalid(discover([](DtbBuilder &dtb) {
+    const u32 clocks[] = {8, 20};
+    dtb.words("clocks", clocks, 2);
+  }));
+  expect_invalid(discover([&](DtbBuilder &dtb) {
+    clock(dtb);
+    dtb.u32_property("bus-width", 8);
+  }));
+  expect_invalid(discover([&](DtbBuilder &dtb) {
+    clock(dtb);
+    dtb.end().begin("other").string("compatible", "brcm,bcm2835-sdhost");
+  }));
+}
+
+void virtio_mmio_discovery() {
+  DtbBuilder dtb;
+  dtb.begin("").u32_property("#address-cells", 2).u32_property("#size-cells", 2);
+  const u32 memory[] = {0, 0x80000000, 0, 0x10000000};
+  dtb.begin("memory").string("device_type", "memory").words("reg", memory, 4).end();
+  const auto transport = [&](const char *name, u32 base, u32 size) {
+    const u32 reg[] = {0, base, 0, size};
+    dtb.begin(name).string("compatible", "virtio,mmio").words("reg", reg, 4).end();
+  };
+  transport("first", 0xa000000, 0x200);
+  transport("duplicate", 0xa000000, 0x200);
+  transport("overlap", 0xa000100, 0x200);
+  transport("ram", 0x7fffff00, 0x200);
+  transport("unaligned", 0xa000201, 0x200);
+  transport("truncated", 0xa000400, 0x104);
+  transport("adjacent", 0xa000200, 0x200);
+  dtb.begin("soc").u32_property("#address-cells", 2).u32_property("#size-cells", 2).property("ranges", nullptr, 0);
+  transport("second", 0x10001000, 0x1000);
+  dtb.end().end().finish();
+  const auto parsed = parse_platform(dtb);
+  ut::expect(parsed.ok && parsed.info.memory_map_valid && parsed.info.virtio_mmio_count == 3);
+  const auto &regions = parsed.info.virtio_mmio;
+  ut::expect(regions[0].base_addr == 0xa000000 && regions[0].size == 0x200);
+  ut::expect(regions[1].base_addr == 0xa000200 && regions[1].size == 0x200);
+  ut::expect(regions[2].base_addr == 0x10001000 && regions[2].size == 0x1000);
+}
+
+void usb_host_discovery() {
+  enum class Case {
+    Valid,
+    Minimal,
+    Disabled,
+    BusOff,
+    Duplicate,
+    Peripheral,
+    Reg,
+    CoreRamPage,
+    MphiUart,
+    Irqs,
+    Parent,
+    Names,
+    Clock,
+    Phy,
+    Power,
+    Dma
+  };
+  const auto discover = [&](Case scenario) {
+    DtbBuilder dtb;
+    dtb.begin("").u32_property("#address-cells", 2).u32_property("#size-cells", 1).u32_property("interrupt-parent", 1);
+    if (scenario == Case::CoreRamPage) {
+      const u32 ram[] = {0, 0x20980000, 4};
+      dtb.begin("memory").string("device_type", "memory").words("reg", ram, 3).end();
+    }
+    if (scenario == Case::MphiUart) {
+      const u32 uart[] = {0, 0x20006000, 0x200};
+      dtb.begin("uart").string("compatible", "arm,pl011").words("reg", uart, 3).end();
+    }
+    dtb.begin("armctrl")
+        .string("compatible", "brcm,bcm2836-armctrl-ic")
+        .u32_property("phandle", 1)
+        .u32_property("#interrupt-cells", 2)
+        .end();
+    dtb.begin("otg")
+        .string("compatible", "fixed-clock")
+        .u32_property("phandle", 2)
+        .u32_property("#clock-cells", scenario == Case::Clock ? 1 : 0)
+        .u32_property("clock-frequency", 480000000)
+        .end();
+    dtb.begin("phy")
+        .string("compatible", "usb-nop-xceiv")
+        .u32_property("phandle", 3)
+        .u32_property("#phy-cells", 0)
+        .end();
+    dtb.begin("power")
+        .string("compatible", "raspberrypi,bcm2835-power")
+        .u32_property("phandle", 4)
+        .u32_property("#power-domain-cells", 1)
+        .string("status", scenario == Case::Power ? "disabled" : "okay")
+        .end();
+    const u32 ranges[] = {0x7e000000, 0, 0x20000000, 0x01000000};
+    const u32 dma[] = {0x80000000, 0, 0x100000, 0x10000000};
+    dtb.begin("soc")
+        .string("status", scenario == Case::BusOff ? "disabled" : "okay")
+        .u32_property("#address-cells", 1)
+        .u32_property("#size-cells", 1)
+        .words("ranges", ranges, 4);
+    if (scenario != Case::Minimal) {
+      dtb.words("dma-ranges", dma, scenario == Case::Dma ? 3 : 4);
+    }
+    const u32 reg[] = {scenario == Case::CoreRamPage ? 0x7e980004U : 0x7e980000U, 0x10000, 0x7e006000, 0x1000};
+    const u32 irqs[] = {1, 10, 2, 7};
+    const u32 power[] = {4, 6};
+    dtb.begin("usb@7e980000")
+        .string("compatible", "brcm,bcm2708-usb")
+        .string("status", scenario == Case::Disabled ? "disabled" : "okay")
+        .string("dr_mode", scenario == Case::Peripheral ? "peripheral" : "host")
+        .words("reg", reg, scenario == Case::Reg ? 2 : 4)
+        .words("interrupts", irqs, scenario == Case::Irqs ? 2 : 4)
+        .raw_string("interrupt-names", "usb\0soft", scenario == Case::Names ? 8 : 9)
+        .string("clock-names", "otg")
+        .u32_property("clocks", 2)
+        .words("power-domains", power, 2);
+    if (scenario != Case::Minimal) {
+      dtb.string("phy-names", "usb2-phy").u32_property("phys", scenario == Case::Phy ? 99 : 3);
+    }
+    if (scenario == Case::Parent) {
+      dtb.u64_property("interrupt-parent", 1);
+    }
+    dtb.end();
+    if (scenario == Case::Duplicate) {
+      dtb.begin("other").string("compatible", "brcm,bcm2708-usb").end();
+    }
+    dtb.end().end().finish();
+    const auto parsed = parse_platform(dtb);
+    ut::expect(parsed.ok && parsed.info.dtb_valid);
+    ut::expect(scenario != Case::CoreRamPage || parsed.info.memory_map_valid);
+    ut::expect(scenario != Case::MphiUart || parsed.info.uart.valid);
+    return parsed.info.usb_host;
+  };
+
+  const auto host = discover(Case::Valid);
+  ut::expect(host.kind == platform::UsbHostKind::Bcm2708 && host.valid);
+  ut::expect(host.base_addr == 0x20980000 && host.size == 0x10000 && host.mphi_base == 0x20006000 &&
+             host.mphi_size == 0x1000);
+  ut::expect(host.irq == 42 && host.soft_irq == 71 && host.clock_phandle == 2 && host.clock_freq == 480000000);
+  ut::expect(host.phy_phandle == 3 && host.power_phandle == 4 && host.power_domain == 6);
+  ut::expect(host.dma_bus_base == 0x80000000 && host.dma_cpu_base == 0x100000 && host.dma_size == 0x10000000);
+  const auto minimal = discover(Case::Minimal);
+  ut::expect(minimal.valid && !minimal.dma_size && !minimal.phy_phandle);
+  const auto disabled = discover(Case::Disabled);
+  ut::expect(disabled.kind == platform::UsbHostKind::None && !disabled.valid);
+  const auto bus_off = discover(Case::BusOff);
+  ut::expect(bus_off.kind == platform::UsbHostKind::None && !bus_off.valid);
+  const Case invalid[] = {Case::Duplicate, Case::Peripheral, Case::Reg,   Case::CoreRamPage, Case::MphiUart, Case::Irqs,
+                          Case::Parent,    Case::Names,      Case::Clock, Case::Phy,         Case::Power,    Case::Dma};
+  for (auto scenario : invalid) {
+    const auto info = discover(scenario);
+    ut::expect(info.kind == platform::UsbHostKind::Bcm2708 && !info.valid);
+    ut::expect(!info.base_addr && !info.mphi_base && !info.irq && !info.soft_irq && !info.clock_phandle &&
+               !info.phy_phandle && !info.power_phandle && !info.dma_size);
+  }
+}
+
 void interrupt_sources_and_firmware() {
-  SavedPlatform saved;
+  sdhost_discovery();
+  virtio_mmio_discovery();
+  usb_host_discovery();
   DtbBuilder dtb;
   dtb.begin("").u32_property("#address-cells", 1).u32_property("#size-cells", 1);
   const u32 intc_reg[] = {0x8000000, 0x1000, 0x8001000, 0x1000};
@@ -775,7 +1027,7 @@ void interrupt_sources_and_firmware() {
   const u32 memory_reg[] = {0, 0x1000};
   dtb.begin("memory").string("device_type", "memory").words("reg", memory_reg, count_of(memory_reg)).end();
   dtb.end().finish();
-  const auto parsed = parse_platform(dtb, saved);
+  const auto parsed = parse_platform(dtb);
   ut::expect(parsed.ok);
 #if defined(MOSS_ARCH_RISCV64)
   // RISC-V uses the architectural supervisor timer interrupt, not a GIC PPI.
@@ -794,14 +1046,13 @@ void interrupt_sources_and_firmware() {
   const u32 smc_memory_reg[] = {0, 0x1000};
   smc.begin("memory").string("device_type", "memory").words("reg", smc_memory_reg, count_of(smc_memory_reg)).end();
   smc.end().finish();
-  const auto smc_parsed = parse_platform(smc, saved);
+  const auto smc_parsed = parse_platform(smc);
   ut::expect(smc_parsed.ok);
   ut::expect(smc_parsed.info.psci_valid && smc_parsed.info.psci_smc);
 }
 
 void order_cpu_topology() {
-  SavedPlatform saved;
-  auto &info = platform::hardware;
+  platform::PlatformInfo info{};
   info.cpu_count = 3;
   info.cpus[0] = {.hardware_id = 7, .release_address = 0, .enable_method = platform::CpuEnableMethod::Psci};
   info.cpus[1] = {.hardware_id = 3, .release_address = 0, .enable_method = platform::CpuEnableMethod::Psci};
@@ -809,23 +1060,22 @@ void order_cpu_topology() {
   info.plic_contexts[0] = 4;
   info.plic_contexts[1] = 5;
   info.plic_contexts[2] = 6;
-  ut::expect(platform::order_cpus(3));
+  ut::expect(platform::order_cpus(3, info));
   ut::expect(info.cpus[0].hardware_id == 3 && info.cpus[1].hardware_id == 7);
   ut::expect(info.plic_contexts[0] == 5 && info.plic_contexts[1] == 4);
-  ut::expect(platform::logical_cpu(9) == 2);
-  ut::expect(platform::logical_cpu(42) == 16);
+  ut::expect(platform::logical_cpu(9, info) == 2);
+  ut::expect(platform::logical_cpu(42, info) == 16);
   info.cpus[2].hardware_id = 7;
-  ut::expect(!platform::order_cpus(3));
+  ut::expect(!platform::order_cpus(3, info));
   info.cpu_count = 0;
-  ut::expect(!platform::order_cpus(0));
-  ut::expect(platform::logical_cpu(0) == 0);
+  ut::expect(!platform::order_cpus(0, info));
+  ut::expect(platform::logical_cpu(0, info) == 0);
   info.cpu_count = 17;
-  ut::expect(!platform::order_cpus(0));
+  ut::expect(!platform::order_cpus(0, info));
 }
 
 void matrix_edges() {
-  SavedPlatform saved;
-  const auto parsed = [&](DtbBuilder &dtb) { return parse_platform(dtb, saved); };
+  const auto parsed = [&](DtbBuilder &dtb) { return parse_platform(dtb); };
 
   // read_reg: valid translation through a bus ranges window.
   {
@@ -835,11 +1085,7 @@ void matrix_edges() {
     dtb.begin("soc").u32_property("#address-cells", 1).u32_property("#size-cells", 1);
     dtb.words("ranges", ranges, count_of(ranges));
     const u32 reg[] = {0x100, 0x100};
-    dtb.begin("uart")
-        .string("compatible", "arm,pl011")
-        .words("reg", reg, count_of(reg))
-        .end()
-        .end();
+    dtb.begin("uart").string("compatible", "arm,pl011").words("reg", reg, count_of(reg)).end().end();
     dtb.end().finish();
     const auto info = parsed(dtb);
     ut::expect(info.ok);
@@ -1104,7 +1350,11 @@ void matrix_edges() {
     DtbBuilder dtb;
     dtb.begin("").u32_property("#address-cells", 1).u32_property("#size-cells", 1);
     const u32 reg[] = {0x1000, 0x100};
-    dtb.begin("serial").string("compatible", "ns16550a").words("reg", reg, count_of(reg)).u32_property("reg-shift", shift).end();
+    dtb.begin("serial")
+        .string("compatible", "ns16550a")
+        .words("reg", reg, count_of(reg))
+        .u32_property("reg-shift", shift)
+        .end();
     dtb.end().finish();
     const auto info = parsed(dtb);
     ut::expect(info.ok && !info.info.uart.valid);
@@ -1114,7 +1364,11 @@ void matrix_edges() {
     DtbBuilder dtb;
     dtb.begin("").u32_property("#address-cells", 1).u32_property("#size-cells", 1);
     const u32 reg[] = {0x1000, 0x100};
-    dtb.begin("serial").string("compatible", "ns16550a").words("reg", reg, count_of(reg)).u32_property("reg-io-width", width).end();
+    dtb.begin("serial")
+        .string("compatible", "ns16550a")
+        .words("reg", reg, count_of(reg))
+        .u32_property("reg-io-width", width)
+        .end();
     dtb.end().finish();
     const auto info = parsed(dtb);
     ut::expect(info.ok && !info.info.uart.valid);
@@ -1196,7 +1450,11 @@ void matrix_edges() {
     DtbBuilder dtb;
     dtb.begin("").u32_property("#address-cells", 1).u32_property("#size-cells", 1);
     const u32 reg[] = {0x1000, 0x100};
-    dtb.begin("serial").string("compatible", "arm,pl011").string("status", status).words("reg", reg, count_of(reg)).end();
+    dtb.begin("serial")
+        .string("compatible", "arm,pl011")
+        .string("status", status)
+        .words("reg", reg, count_of(reg))
+        .end();
     dtb.end().finish();
     const auto info = parsed(dtb);
     ut::expect(info.ok);
@@ -1206,7 +1464,6 @@ void matrix_edges() {
 }
 
 void intc_edges() {
-  SavedPlatform saved;
   const auto cpu = [](DtbBuilder &dtb, u32 id, const char *mmu = nullptr) {
     dtb.begin("cpu").string("device_type", "cpu").u32_property("reg", id);
     if (mmu) {
@@ -1222,7 +1479,7 @@ void intc_edges() {
     const u32 reg[] = {0x8000000, 0x10000};
     dtb.begin("intc").string("compatible", "arm,gic-v3").words("reg", reg, count_of(reg)).end();
     dtb.end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok && !parsed.info.intc.valid);
   }
   // BCM L1 rejects a core outside its four slots.
@@ -1236,7 +1493,7 @@ void intc_edges() {
     const u32 reg[] = {0x40000000, 0x100};
     dtb.begin("local").string("compatible", "brcm,bcm2836-l1-intc").words("reg", reg, count_of(reg)).end();
     dtb.end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok && !parsed.info.intc.valid);
   }
   // BCM L1 requires a readable ARMCTRL window.
@@ -1255,7 +1512,7 @@ void intc_edges() {
         .u32_property("interrupts", 24)
         .end();
     dtb.end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok && !parsed.info.intc.valid);
   }
   // GICv2 without a CPU interface window.
@@ -1265,7 +1522,7 @@ void intc_edges() {
     const u32 reg[] = {0x8000000, 0x10000};
     dtb.begin("intc").string("compatible", "arm,gic-400").words("reg", reg, count_of(reg)).end();
     dtb.end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok && !parsed.info.intc.valid);
   }
   // PLIC context whose controller lacks #interrupt-cells.
@@ -1276,11 +1533,20 @@ void intc_edges() {
     cpu(dtb, 0);
     dtb.end();
     const u32 reg[] = {0xc000000, 0x400000};
-    dtb.begin("plic").string("compatible", "riscv64,plic0").u32_property("phandle", 1).words("reg", reg, count_of(reg)).end();
+    dtb.begin("plic")
+        .string("compatible", "riscv64,plic0")
+        .u32_property("phandle", 1)
+        .words("reg", reg, count_of(reg))
+        .end();
     const u32 extended[] = {1, 9};
-    dtb.begin("plic2").string("compatible", "riscv64,plic0").u32_property("phandle", 2).words("reg", reg, count_of(reg)).words("interrupts-extended", extended, count_of(extended)).end();
+    dtb.begin("plic2")
+        .string("compatible", "riscv64,plic0")
+        .u32_property("phandle", 2)
+        .words("reg", reg, count_of(reg))
+        .words("interrupts-extended", extended, count_of(extended))
+        .end();
     dtb.end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok && !parsed.info.intc.valid);
   }
   // PLIC context for a non-external interrupt does not populate a context.
@@ -1300,7 +1566,7 @@ void intc_edges() {
         .words("interrupts-extended", extended, count_of(extended))
         .end();
     dtb.end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok && !parsed.info.intc.valid);
   }
   // PLIC context whose CPU reg is malformed.
@@ -1320,7 +1586,7 @@ void intc_edges() {
         .words("interrupts-extended", extended, count_of(extended))
         .end();
     dtb.end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok && !parsed.info.intc.valid);
   }
   // PLIC window too small for the context page range.
@@ -1340,7 +1606,7 @@ void intc_edges() {
         .words("interrupts-extended", extended, count_of(extended))
         .end();
     dtb.end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok && !parsed.info.intc.valid);
   }
   // ARMCTRL basic IRQ out of range and unsupported bank index.
@@ -1352,7 +1618,11 @@ void intc_edges() {
     dtb.end();
     const u32 local_reg[] = {0x40000000, 0x100};
     const u32 reg[] = {0x4000b000, 0x28};
-    dtb.begin("local").string("compatible", "brcm,bcm2836-l1-intc").u32_property("phandle", 1).words("reg", local_reg, count_of(local_reg)).end();
+    dtb.begin("local")
+        .string("compatible", "brcm,bcm2836-l1-intc")
+        .u32_property("phandle", 1)
+        .words("reg", local_reg, count_of(local_reg))
+        .end();
     dtb.begin("armctrl")
         .string("compatible", "brcm,bcm2836-armctrl-ic")
         .u32_property("interrupt-parent", 1)
@@ -1361,7 +1631,7 @@ void intc_edges() {
         .u32_property("interrupts", 24)
         .end();
     dtb.end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok);
   }
   {
@@ -1373,7 +1643,7 @@ void intc_edges() {
     cpu(dtb, 2, "riscv64,sv99");
     dtb.end();
     dtb.end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok && parsed.info.mmu_levels == 4);
   }
   // Reserved memory size zero is ignored; overflow invalidates the map.
@@ -1383,19 +1653,18 @@ void intc_edges() {
     dtb.reserve(0x1000, 0);
     dtb.reserve(0xfffffffffffff000ULL, 0x2000);
     dtb.end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok && !parsed.info.memory_map_valid);
   }
 }
 
 void parser_edges() {
-  SavedPlatform saved;
-  const auto parsed_dtb = [&](DtbBuilder &dtb) { return parse_platform(dtb, saved); };
+  const auto parsed_dtb = [&](DtbBuilder &dtb) { return parse_platform(dtb); };
   {
     DtbBuilder dtb;
     dtb.begin("").string("compatible", "arm,pl011").u32_property("reg", 0x1000);
     dtb.end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok && !parsed.info.uart.valid);
   }
   {
@@ -1404,7 +1673,7 @@ void parser_edges() {
     dtb.begin("chosen").string("stdout-path", "/not-a-uart").end();
     dtb.begin("not-a-uart").string("compatible", "vendor,other").end();
     dtb.end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok && !parsed.info.uart.valid);
   }
   {
@@ -1413,7 +1682,7 @@ void parser_edges() {
     dtb.begin("cpus").u32_property("#address-cells", 1);
     dtb.begin("cpu").string("device_type", "cpu").u32_property("reg", 0).string("mmu-type", "riscv64,sv57").end();
     dtb.end().end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok && parsed.info.mmu_levels == 5);
   }
   {
@@ -1423,7 +1692,7 @@ void parser_edges() {
     const u32 reg[] = {0, 1};
     dtb.begin("cpu").string("device_type", "cpu").words("reg", reg, count_of(reg)).end();
     dtb.end().end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok && parsed.info.cpu_count == 0);
   }
   {
@@ -1432,7 +1701,7 @@ void parser_edges() {
     const u32 reg[] = {0x1000, 0x100};
     dtb.begin("memory").string("device_type", "memory").words("reg", reg, count_of(reg)).end();
     dtb.end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok && !parsed.info.memory_map_valid);
   }
   {
@@ -1441,7 +1710,7 @@ void parser_edges() {
     const u32 reg[] = {1, 0, 1, 0};
     dtb.begin("memory").string("device_type", "memory").words("reg", reg, count_of(reg)).end();
     dtb.end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok && !parsed.info.memory_map_valid);
   }
   {
@@ -1453,7 +1722,7 @@ void parser_edges() {
     const u64 reg[] = {0x1000, 0x100};
     dtb.begin("uart").string("compatible", "arm,pl011").property("reg", reg, sizeof(reg)).end().end();
     dtb.end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok && !parsed.info.uart.valid);
   }
   {
@@ -1474,7 +1743,7 @@ void parser_edges() {
         .words("reg", uart_reg, count_of(uart_reg))
         .end();
     dtb.end().finish();
-    const auto parsed = parse_platform(dtb, saved);
+    const auto parsed = parse_platform(dtb);
     ut::expect(parsed.ok && parsed.info.uart.valid && parsed.info.uart.irq == 0);
   }
 
@@ -1571,32 +1840,64 @@ void parser_edges() {
   {
     DtbBuilder dtb;
     dtb.begin("").u32_property("#address-cells", 1).u32_property("#size-cells", 1);
-    dtb.begin("intc").string("compatible", "arm,gic-400").u32_property("phandle", 1).u32_property("#interrupt-cells", 3);
+    dtb.begin("intc")
+        .string("compatible", "arm,gic-400")
+        .u32_property("phandle", 1)
+        .u32_property("#interrupt-cells", 3);
     const u32 intc_reg[] = {0x8000000, 0x1000};
     dtb.words("reg", intc_reg, count_of(intc_reg)).end();
     const u32 irq[] = {2, 5, 4};
     const u32 reg[] = {0x1000, 0x100};
-    dtb.begin("uart").string("compatible", "arm,pl011").u32_property("interrupt-parent", 1).words("interrupts", irq, count_of(irq)).words("reg", reg, count_of(reg)).end().end().finish();
+    dtb.begin("uart")
+        .string("compatible", "arm,pl011")
+        .u32_property("interrupt-parent", 1)
+        .words("interrupts", irq, count_of(irq))
+        .words("reg", reg, count_of(reg))
+        .end()
+        .end()
+        .finish();
     const auto info = parsed_dtb(dtb);
     ut::expect(info.ok && info.info.uart.irq == 0);
   }
   {
     DtbBuilder dtb;
     dtb.begin("").u32_property("#address-cells", 1).u32_property("#size-cells", 1);
-    dtb.begin("intc").string("compatible", "vendor,intc").u32_property("phandle", 1).u32_property("#interrupt-cells", 2).end();
+    dtb.begin("intc")
+        .string("compatible", "vendor,intc")
+        .u32_property("phandle", 1)
+        .u32_property("#interrupt-cells", 2)
+        .end();
     const u32 irq[] = {1, 5};
     const u32 reg[] = {0x1000, 0x100};
-    dtb.begin("uart").string("compatible", "arm,pl011").u32_property("interrupt-parent", 1).words("interrupts", irq, count_of(irq)).words("reg", reg, count_of(reg)).end().end().finish();
+    dtb.begin("uart")
+        .string("compatible", "arm,pl011")
+        .u32_property("interrupt-parent", 1)
+        .words("interrupts", irq, count_of(irq))
+        .words("reg", reg, count_of(reg))
+        .end()
+        .end()
+        .finish();
     const auto info = parsed_dtb(dtb);
     ut::expect(info.ok && info.info.uart.irq == 0);
   }
   {
     DtbBuilder dtb;
     dtb.begin("").u32_property("#address-cells", 1).u32_property("#size-cells", 1);
-    dtb.begin("intc").string("compatible", "brcm,bcm2836-armctrl-ic").u32_property("phandle", 1).u32_property("#interrupt-cells", 2).end();
+    dtb.begin("intc")
+        .string("compatible", "brcm,bcm2836-armctrl-ic")
+        .u32_property("phandle", 1)
+        .u32_property("#interrupt-cells", 2)
+        .end();
     const u32 irq[] = {0, 8};
     const u32 reg[] = {0x1000, 0x100};
-    dtb.begin("uart").string("compatible", "arm,pl011").u32_property("interrupt-parent", 1).words("interrupts", irq, count_of(irq)).words("reg", reg, count_of(reg)).end().end().finish();
+    dtb.begin("uart")
+        .string("compatible", "arm,pl011")
+        .u32_property("interrupt-parent", 1)
+        .words("interrupts", irq, count_of(irq))
+        .words("reg", reg, count_of(reg))
+        .end()
+        .end()
+        .finish();
     const auto info = parsed_dtb(dtb);
     ut::expect(info.ok && info.info.uart.irq == 0);
   }
@@ -1604,7 +1905,12 @@ void parser_edges() {
     DtbBuilder dtb;
     dtb.begin("").u32_property("#address-cells", 1).u32_property("#size-cells", 1);
     dtb.begin("cpus").u32_property("#address-cells", 1);
-    dtb.begin("cpu").string("device_type", "cpu").u32_property("reg", 0).raw_string("enable-method", "psci", 4).raw_string("mmu-type", "riscv64,sv", 10).end();
+    dtb.begin("cpu")
+        .string("device_type", "cpu")
+        .u32_property("reg", 0)
+        .raw_string("enable-method", "psci", 4)
+        .raw_string("mmu-type", "riscv64,sv", 10)
+        .end();
     dtb.end();
     const u32 reg[] = {0, 0x1000};
     dtb.begin("memory").string("device_type", "memory").words("reg", reg, count_of(reg)).end();
@@ -1671,7 +1977,13 @@ void parser_edges() {
     dtb.begin("cpu").string("device_type", "cpu").u32_property("reg", 0).end().end();
     const u32 regs[] = {0xc000000, 0x400000};
     const u32 extended[] = {1, 9};
-    dtb.begin("plic").string("compatible", "riscv64,plic0").u32_property("phandle", 1).u32_property("#interrupt-cells", 1).words("reg", regs, count_of(regs)).property("interrupts-extended", extended, 4).end();
+    dtb.begin("plic")
+        .string("compatible", "riscv64,plic0")
+        .u32_property("phandle", 1)
+        .u32_property("#interrupt-cells", 1)
+        .words("reg", regs, count_of(regs))
+        .property("interrupts-extended", extended, 4)
+        .end();
     dtb.end().finish();
     const auto info = parsed_dtb(dtb);
     ut::expect(info.ok && !info.info.intc.valid);
@@ -1682,7 +1994,11 @@ void parser_edges() {
     const u32 reg[] = {0, 0x1000};
     dtb.begin("memory").string("device_type", "memory").words("reg", reg, count_of(reg)).end();
     dtb.begin("reserved-memory").u32_property("#address-cells", 3).u32_property("#size-cells", 1);
-    dtb.begin("pool").string("compatible", "shared-dma-pool").u32_property("size", 0x1000).property("reusable", "", 0).end();
+    dtb.begin("pool")
+        .string("compatible", "shared-dma-pool")
+        .u32_property("size", 0x1000)
+        .property("reusable", "", 0)
+        .end();
     dtb.end().end().finish();
     const auto info = parsed_dtb(dtb);
     ut::expect(info.ok && !info.info.memory_map_valid);
@@ -1693,7 +2009,11 @@ void parser_edges() {
     const u32 reg[] = {0, 0x1000};
     dtb.begin("memory").string("device_type", "memory").words("reg", reg, count_of(reg)).end();
     dtb.begin("reserved-memory").u32_property("#address-cells", 1).u32_property("#size-cells", 1);
-    dtb.begin("pool").string("compatible", "shared-dma-pool").u32_property("size", 0x1000).property("reusable", "", 0).end();
+    dtb.begin("pool")
+        .string("compatible", "shared-dma-pool")
+        .u32_property("size", 0x1000)
+        .property("reusable", "", 0)
+        .end();
     dtb.end().end().finish();
     const auto info = parsed_dtb(dtb);
     ut::expect(info.ok && info.info.memory_map_valid);
@@ -1704,7 +2024,12 @@ void parser_edges() {
     const u32 reg[] = {0, 0x1000};
     dtb.begin("memory").string("device_type", "memory").words("reg", reg, count_of(reg)).end();
     dtb.begin("reserved-memory").u32_property("#address-cells", 1).u32_property("#size-cells", 1);
-    dtb.begin("pool").string("compatible", "shared-dma-pool").u32_property("size", 0x1000).property("reusable", "", 0).property("no-map", "", 0).end();
+    dtb.begin("pool")
+        .string("compatible", "shared-dma-pool")
+        .u32_property("size", 0x1000)
+        .property("reusable", "", 0)
+        .property("no-map", "", 0)
+        .end();
     dtb.end().end().finish();
     const auto info = parsed_dtb(dtb);
     ut::expect(info.ok && !info.info.memory_map_valid);
@@ -1728,7 +2053,13 @@ void parser_edges() {
     dtb.begin("").u32_property("#address-cells", 1).u32_property("#size-cells", 1);
     const u32 reg[] = {0x1000, 0x100};
     const usize length = __builtin_strlen(status) + 1;
-    dtb.begin("uart").string("compatible", "arm,pl011").raw_string("status", status, length).words("reg", reg, count_of(reg)).end().end().finish();
+    dtb.begin("uart")
+        .string("compatible", "arm,pl011")
+        .raw_string("status", status, length)
+        .words("reg", reg, count_of(reg))
+        .end()
+        .end()
+        .finish();
     const auto info = parsed_dtb(dtb);
     const bool enabled = length == 3 || length == 5;
     ut::expect(info.ok && info.info.uart.valid == enabled);
@@ -1737,7 +2068,13 @@ void parser_edges() {
     DtbBuilder dtb;
     dtb.begin("").u32_property("#address-cells", 1).u32_property("#size-cells", 1);
     const u32 reg[] = {0x1000, 0x100};
-    dtb.begin("uart").string("compatible", "arm,pl011").property("status", "", 0).words("reg", reg, count_of(reg)).end().end().finish();
+    dtb.begin("uart")
+        .string("compatible", "arm,pl011")
+        .property("status", "", 0)
+        .words("reg", reg, count_of(reg))
+        .end()
+        .end()
+        .finish();
     const auto info = parsed_dtb(dtb);
     ut::expect(info.ok && !info.info.uart.valid);
   }
@@ -1749,7 +2086,14 @@ void parser_edges() {
       DtbBuilder dtb;
       dtb.begin("").u32_property("#address-cells", 1).u32_property("#size-cells", 1);
       const u32 reg[] = {0x1000, 0x100};
-      dtb.begin("uart").string("compatible", "ns16550a").u32_property("reg-shift", shift).u32_property("reg-io-width", width).words("reg", reg, count_of(reg)).end().end().finish();
+      dtb.begin("uart")
+          .string("compatible", "ns16550a")
+          .u32_property("reg-shift", shift)
+          .u32_property("reg-io-width", width)
+          .words("reg", reg, count_of(reg))
+          .end()
+          .end()
+          .finish();
       const auto info = parsed_dtb(dtb);
       ut::expect(info.ok && info.info.uart.valid == (shift <= 3 && (width == 1 || width == 4)));
     }
@@ -1763,34 +2107,49 @@ void parser_edges() {
     ut::expect(info.ok && !info.info.uart.valid);
   }
   // CPU enable methods, release addresses and MMU levels.
-  const char *methods[] = {"psci", "spin-table", "other"};
-  for (const char *method : methods) {
+  struct MethodCase {
+    const char *name;
+    platform::CpuEnableMethod expected;
+  };
+  const MethodCase methods[] = {{.name = "psci", .expected = platform::CpuEnableMethod::Psci},
+                                {.name = "spin-table", .expected = platform::CpuEnableMethod::SpinTable},
+                                {.name = "other", .expected = platform::CpuEnableMethod::None}};
+  for (const auto &[method, expected] : methods) {
     DtbBuilder dtb;
     dtb.begin("").u32_property("#address-cells", 1).u32_property("#size-cells", 1);
     dtb.begin("cpus").u32_property("#address-cells", 1);
     auto &cpu = dtb.begin("cpu").string("device_type", "cpu").u32_property("reg", 0).string("enable-method", method);
-    if (method[0] == 's') {
+    if (expected == platform::CpuEnableMethod::SpinTable) {
       cpu.u64_property("cpu-release-addr", 0x80000);
     }
     cpu.end().end().end().finish();
     const auto info = parsed_dtb(dtb);
-    const auto expected = method[0] == 'p' ? platform::CpuEnableMethod::Psci
-                          : method[0] == 's' ? platform::CpuEnableMethod::SpinTable
-                                             : platform::CpuEnableMethod::None;
-    ut::expect(info.ok && info.info.cpu_count == 1 &&
-               info.info.cpus[0].enable_method == expected_cpu_enable(expected));
+    ut::expect(info.ok && info.info.cpu_count == 1 && info.info.cpus[0].enable_method == expected_cpu_enable(expected));
     if (expected == platform::CpuEnableMethod::SpinTable) {
       ut::expect(info.info.cpus[0].release_address == 0x80000);
     }
   }
-  const char *mmus[] = {"riscv64,sv39", "riscv64,sv48", "riscv64,sv57", "riscv64,sv"};
-  for (const char *mmu : mmus) {
+  struct MmuCase {
+    const char *name;
+    u32 levels;
+  };
+  const MmuCase mmus[] = {{.name = "riscv64,sv39", .levels = 3},
+                          {.name = "riscv64,sv48", .levels = 4},
+                          {.name = "riscv64,sv57", .levels = 5},
+                          {.name = "riscv64,sv", .levels = 0}};
+  for (const auto &[mmu, levels] : mmus) {
     DtbBuilder dtb;
     dtb.begin("").u32_property("#address-cells", 1).u32_property("#size-cells", 1);
     dtb.begin("cpus").u32_property("#address-cells", 1);
-    dtb.begin("cpu").string("device_type", "cpu").u32_property("reg", 0).string("mmu-type", mmu).end().end().end().finish();
+    dtb.begin("cpu")
+        .string("device_type", "cpu")
+        .u32_property("reg", 0)
+        .string("mmu-type", mmu)
+        .end()
+        .end()
+        .end()
+        .finish();
     const auto info = parsed_dtb(dtb);
-    const u32 levels = mmu[10] == '3' ? 3 : mmu[10] == '4' ? 4 : mmu[10] == '5' ? 5 : 0;
     ut::expect(info.ok && info.info.mmu_levels == levels);
   }
   // PSCI method decoding.
@@ -1827,7 +2186,10 @@ void parser_edges() {
     dtb.begin("").u32_property("#address-cells", 3).u32_property("#size-cells", 1);
     const u32 ranges[] = {0, 0, 0, 0, 0x100};
     const u32 reg[] = {0x1000, 0x100};
-    dtb.begin("soc").u32_property("#address-cells", 1).u32_property("#size-cells", 1).words("ranges", ranges, count_of(ranges));
+    dtb.begin("soc")
+        .u32_property("#address-cells", 1)
+        .u32_property("#size-cells", 1)
+        .words("ranges", ranges, count_of(ranges));
     dtb.begin("uart").string("compatible", "arm,pl011").words("reg", reg, count_of(reg)).end().end().end().finish();
     const auto info = parsed_dtb(dtb);
     ut::expect(info.ok && !info.info.uart.valid);
@@ -1837,7 +2199,10 @@ void parser_edges() {
     dtb.begin("").u32_property("#address-cells", 1).u32_property("#size-cells", 1);
     const u32 ranges[] = {0x2000, 0x10000, 0x100};
     const u32 reg[] = {0x1000, 0x100};
-    dtb.begin("soc").u32_property("#address-cells", 1).u32_property("#size-cells", 1).words("ranges", ranges, count_of(ranges));
+    dtb.begin("soc")
+        .u32_property("#address-cells", 1)
+        .u32_property("#size-cells", 1)
+        .words("ranges", ranges, count_of(ranges));
     dtb.begin("uart").string("compatible", "arm,pl011").words("reg", reg, count_of(reg)).end().end().end().finish();
     const auto info = parsed_dtb(dtb);
     ut::expect(info.ok && !info.info.uart.valid);
@@ -1886,23 +2251,45 @@ void parser_edges() {
   {
     DtbBuilder dtb;
     dtb.begin("").u32_property("#address-cells", 1).u32_property("#size-cells", 1);
-    dtb.begin("intc").string("compatible", "arm,gic-400").u32_property("phandle", 1).raw_string("#interrupt-cells", "x", 4);
+    dtb.begin("intc")
+        .string("compatible", "arm,gic-400")
+        .u32_property("phandle", 1)
+        .raw_string("#interrupt-cells", "x", 4);
     const u32 intc_reg[] = {0x8000000, 0x1000};
     dtb.words("reg", intc_reg, count_of(intc_reg)).end();
     const u32 irq[] = {0, 5};
     const u32 reg[] = {0x1000, 0x100};
-    dtb.begin("uart").string("compatible", "arm,pl011").u32_property("interrupt-parent", 1).words("interrupts", irq, count_of(irq)).words("reg", reg, count_of(reg)).end().end().end().finish();
+    dtb.begin("uart")
+        .string("compatible", "arm,pl011")
+        .u32_property("interrupt-parent", 1)
+        .words("interrupts", irq, count_of(irq))
+        .words("reg", reg, count_of(reg))
+        .end()
+        .end()
+        .end()
+        .finish();
     const auto info = parsed_dtb(dtb);
     ut::expect(info.ok && info.info.uart.valid && info.info.uart.irq == 0);
   }
   {
     DtbBuilder dtb;
     dtb.begin("").u32_property("#address-cells", 1).u32_property("#size-cells", 1);
-    dtb.begin("intc").string("compatible", "arm,gic-400").u32_property("phandle", 1).u32_property("#interrupt-cells", 2);
+    dtb.begin("intc")
+        .string("compatible", "arm,gic-400")
+        .u32_property("phandle", 1)
+        .u32_property("#interrupt-cells", 2);
     const u32 intc_reg[] = {0x8000000, 0x1000};
     dtb.words("reg", intc_reg, count_of(intc_reg)).end();
     const u32 reg[] = {0x1000, 0x100};
-    dtb.begin("uart").string("compatible", "arm,pl011").u32_property("interrupt-parent", 1).property("interrupts", "", 1).words("reg", reg, count_of(reg)).end().end().end().finish();
+    dtb.begin("uart")
+        .string("compatible", "arm,pl011")
+        .u32_property("interrupt-parent", 1)
+        .property("interrupts", "", 1)
+        .words("reg", reg, count_of(reg))
+        .end()
+        .end()
+        .end()
+        .finish();
     const auto info = parsed_dtb(dtb);
     ut::expect(info.ok && info.info.uart.valid && info.info.uart.irq == 0);
   }
@@ -1910,21 +2297,36 @@ void parser_edges() {
   {
     DtbBuilder dtb;
     dtb.begin("").u32_property("#address-cells", 1).u32_property("#size-cells", 1);
-    dtb.begin("chosen").u32_property("linux,initrd-start", 0x1000).u32_property("linux,initrd-end", 0x2000).end().end().finish();
+    dtb.begin("chosen")
+        .u32_property("linux,initrd-start", 0x1000)
+        .u32_property("linux,initrd-end", 0x2000)
+        .end()
+        .end()
+        .finish();
     const auto info = parsed_dtb(dtb);
     ut::expect(info.ok && info.info.initrd_start == 0x1000 && info.info.initrd_end == 0x2000);
   }
   {
     DtbBuilder dtb;
     dtb.begin("").u32_property("#address-cells", 2).u32_property("#size-cells", 2);
-    dtb.begin("chosen").u64_property("linux,initrd-start", 0x100000000ULL).u64_property("linux,initrd-end", 0x100002000ULL).end().end().finish();
+    dtb.begin("chosen")
+        .u64_property("linux,initrd-start", 0x100000000ULL)
+        .u64_property("linux,initrd-end", 0x100002000ULL)
+        .end()
+        .end()
+        .finish();
     const auto info = parsed_dtb(dtb);
     ut::expect(info.ok && info.info.initrd_start == 0x100000000ULL && info.info.initrd_end == 0x100002000ULL);
   }
   {
     DtbBuilder dtb;
     dtb.begin("").u32_property("#address-cells", 1).u32_property("#size-cells", 1);
-    dtb.begin("chosen").u32_property("linux,initrd-start", 0x2000).u32_property("linux,initrd-end", 0x1000).end().end().finish();
+    dtb.begin("chosen")
+        .u32_property("linux,initrd-start", 0x2000)
+        .u32_property("linux,initrd-end", 0x1000)
+        .end()
+        .end()
+        .finish();
     const auto info = parsed_dtb(dtb);
     ut::expect(info.ok && !info.info.memory_map_valid);
   }
@@ -1935,7 +2337,11 @@ void parser_edges() {
     const u32 reg[] = {0, 0x1000};
     dtb.begin("memory").string("device_type", "memory").words("reg", reg, count_of(reg)).end();
     dtb.begin("reserved-memory").u32_property("#address-cells", 1).u32_property("#size-cells", 1);
-    dtb.begin("pool").string("compatible", "shared-dma-pool").u32_property("size", 0x1000).property("reusable", "", 0).end();
+    dtb.begin("pool")
+        .string("compatible", "shared-dma-pool")
+        .u32_property("size", 0x1000)
+        .property("reusable", "", 0)
+        .end();
     dtb.end().end().finish();
     const auto info = parsed_dtb(dtb);
     ut::expect(info.ok && info.info.memory_map_valid);
@@ -1944,7 +2350,11 @@ void parser_edges() {
     DtbBuilder dtb;
     dtb.begin("").u32_property("#address-cells", 1).u32_property("#size-cells", 1);
     dtb.begin("reserved-memory").u32_property("#address-cells", 1).u32_property("#size-cells", 1);
-    dtb.begin("pool").string("compatible", "shared-dma-pool").raw_string("size", "x", 4).property("reusable", "", 0).end();
+    dtb.begin("pool")
+        .string("compatible", "shared-dma-pool")
+        .raw_string("size", "x", 4)
+        .property("reusable", "", 0)
+        .end();
     dtb.end().end().finish();
     const auto info = parsed_dtb(dtb);
     ut::expect(info.ok && !info.info.memory_map_valid);
@@ -1964,7 +2374,11 @@ void parser_edges() {
     DtbBuilder dtb;
     dtb.begin("").u32_property("#address-cells", 1).u32_property("#size-cells", 1);
     const u32 reg[] = {0, 0x1000};
-    dtb.begin("memory").string("device_type", "memory").raw_string("status", "off", 4).words("reg", reg, count_of(reg)).end();
+    dtb.begin("memory")
+        .string("device_type", "memory")
+        .raw_string("status", "off", 4)
+        .words("reg", reg, count_of(reg))
+        .end();
     dtb.end().finish();
     const auto info = parsed_dtb(dtb);
     ut::expect(info.ok && !info.info.memory_map_valid);
@@ -1972,7 +2386,11 @@ void parser_edges() {
   {
     DtbBuilder dtb;
     dtb.begin("").u32_property("#address-cells", 1).u32_property("#size-cells", 1);
-    dtb.begin("intc").string("compatible", "arm,gic-400").raw_string("status", "off", 4).u32_property("phandle", 1).u32_property("#interrupt-cells", 2);
+    dtb.begin("intc")
+        .string("compatible", "arm,gic-400")
+        .raw_string("status", "off", 4)
+        .u32_property("phandle", 1)
+        .u32_property("#interrupt-cells", 2);
     const u32 reg[] = {0x8000000, 0x1000};
     dtb.words("reg", reg, count_of(reg)).end();
     dtb.end().finish();
@@ -1993,7 +2411,11 @@ void parser_edges() {
     const u32 reg[] = {0, 0x1000};
     dtb.begin("memory").string("device_type", "memory").words("reg", reg, count_of(reg)).end();
     dtb.begin("reserved-memory").u32_property("#address-cells", 1).u32_property("#size-cells", 1);
-    dtb.begin("pool").string("compatible", "shared-dma-pool").raw_string("status", "off", 4).property("reg", reg, sizeof(reg)).end();
+    dtb.begin("pool")
+        .string("compatible", "shared-dma-pool")
+        .raw_string("status", "off", 4)
+        .property("reg", reg, sizeof(reg))
+        .end();
     dtb.end().end().finish();
     const auto info = parsed_dtb(dtb);
     ut::expect(info.ok && info.info.memory_map_valid);
@@ -2009,7 +2431,10 @@ void parser_edges() {
   {
     DtbBuilder dtb;
     dtb.begin("").u32_property("#address-cells", 1).u32_property("#size-cells", 1);
-    dtb.begin("intc").string("compatible", "arm,gic-400").u32_property("phandle", 1).u32_property("#interrupt-cells", 2);
+    dtb.begin("intc")
+        .string("compatible", "arm,gic-400")
+        .u32_property("phandle", 1)
+        .u32_property("#interrupt-cells", 2);
     dtb.property("reg", "", 3).end();
     dtb.end().finish();
     const auto info = parsed_dtb(dtb);

@@ -132,7 +132,7 @@ unsigned long exec_probe(long test) {
   return child > 0 && waited == child && status == (expected << 8) ? 0 : 1 | (unsigned long)status << 8;
 }
 
-unsigned long busybox_script(const char *script, const char *expected) {
+static unsigned long run_busybox_script(const char *script, const char *expected) {
   long fds[2];
   if (pipe(fds)) {
     return 1;
@@ -177,6 +177,20 @@ unsigned long busybox_script(const char *script, const char *expected) {
   return errors;
 }
 
+unsigned long busybox_script(const char *script, const char *expected) {
+  unsigned long errors = run_busybox_script(script, expected);
+  if (errors || !streq(script, "exit 37")) {
+    return errors;
+  }
+  // Extend ash_exit only. Moss publishes wait status before SIGCHLD, so ash
+  // can collect the finished job without the missing sigsuspend for live jobs.
+  return run_busybox_script("trap 'exited=yes' CHLD || exit 91; (exit 37) & pid=$!; "
+                            "until [ \"$exited\" = yes ]; do :; done; "
+                            "wait \"$pid\"; status=$?; printf 'wait %s\\n' \"$status\"; exit \"$status\"",
+                            "wait 37\n")
+         << 32;
+}
+
 unsigned long wait_status_rollback(void) {
   unsigned long errors = 0;
   // Repeat sixteen failed/retried waits to expose retained zombie ownership.
@@ -203,6 +217,13 @@ unsigned long wait_status_rollback(void) {
       break;
     }
   }
+  // 信号致死的状态高字节也为零，不能把崩溃的验证进程当作正常退出。
+  long child = fork();
+  if (child == 0) {
+    kill(getpid(), SIGKILL);
+    _exit(0);
+  }
+  errors |= (unsigned long)(child <= 1 || wait_exit(child, 0) || waitpid(child, 0, 1) != -10) << 6;
   return errors;
 }
 
@@ -246,41 +267,60 @@ unsigned long fork_allocation_rollback(long arm, long release, unsigned cycles) 
 }
 
 unsigned long mmap_heap_rollback(void) {
+  const long page_bytes = 4096, mapping_bytes = 3 * page_bytes;
+  enum { ENOMEM = 12 };
   // Control 42/43 exhausts/restores the VMA-allocation heap; four independent
   // retries check resource reuse. The repetition count is a bounded fixture choice.
-  for (unsigned long page = (unsigned long)__user_text_start; page < (unsigned long)__user_text_end; page += 4096) {
+  for (unsigned long page = (unsigned long)__user_text_start; page < (unsigned long)__user_text_end;
+       page += page_bytes) {
     (void)*(const volatile unsigned char *)page;
   }
   unsigned long errors = 0;
   for (unsigned cycle = 0; cycle < 4 && !errors; ++cycle) {
-    long original = syscall6(SYS_MMAP, 0, 4096, 3, 0x22, -1, 0);
+    long original = syscall6(SYS_MMAP, 0, mapping_bytes, 3, 0x22, -1, 0);
     if (original < 0) {
       return errors | 1;
     }
-    volatile unsigned char *byte = (volatile unsigned char *)original;
-    *byte = 37;
+    const long middle = original + page_bytes;
+    volatile unsigned char *data = (volatile unsigned char *)original;
+    // Fault in all three pages before control 42 snapshots the resource counts.
+    data[0] = 37;
+    data[page_bytes] = 41;
+    data[2 * page_bytes] = 43;
     if (!control(42, 0, 0)) {
-      syscall2(SYS_MUNMAP, original, 4096);
+      errors |= syscall2(SYS_MUNMAP, original, mapping_bytes) != 0 ? 128 : 0;
       return errors | 2;
     }
-    long failed = syscall6(SYS_MMAP, 0, 4096, 3, 0x22, -1, 0);
-    errors |= failed != -12 ? 4 : 0;
+    long failed = syscall6(SYS_MMAP, 0, page_bytes, 3, 0x22, -1, 0);
+    long split = syscall2(SYS_MUNMAP, middle, page_bytes);
     errors |= !control(43, 0, 0) ? 8 : 0;
+    errors |= failed != -ENOMEM ? 4 : 0;
+    errors |= split != -ENOMEM ? 256 : 0;
     if (failed >= 0) {
-      syscall2(SYS_MUNMAP, failed, 4096);
+      errors |= syscall2(SYS_MUNMAP, failed, page_bytes) != 0 ? 128 : 0;
     }
-    errors |= *byte != 37 ? 16 : 0;
-    *byte = 53;
-    errors |= *byte != 53 ? 16 : 0;
-    long retry = syscall6(SYS_MMAP, 0, 4096, 3, 0x22, -1, 0);
-    errors |= retry != original + 4096 ? 32 : 0;
+    if (split == -ENOMEM) {
+      errors |= data[0] != 37 || data[page_bytes] != 41 || data[2 * page_bytes] != 43 ? 16 : 0;
+      data[0] = 53;
+      data[page_bytes] = 59;
+      data[2 * page_bytes] = 61;
+      errors |= data[0] != 53 || data[page_bytes] != 59 || data[2 * page_bytes] != 61 ? 16 : 0;
+      split = syscall2(SYS_MUNMAP, middle, page_bytes);
+      errors |= split != 0 ? 512 : 0;
+      errors |= data[0] != 53 || data[2 * page_bytes] != 61 ? 1024 : 0;
+    }
+    long retry = syscall6(SYS_MMAP, 0, page_bytes, 3, 0x22, -1, 0);
+    errors |= retry != original + mapping_bytes ? 32 : 0;
     if (retry >= 0) {
       volatile unsigned char *mapped = (volatile unsigned char *)retry;
       *mapped = 71;
       errors |= *mapped != 71 ? 64 : 0;
-      errors |= syscall2(SYS_MUNMAP, retry, 4096) != 0 ? 128 : 0;
+      errors |= syscall2(SYS_MUNMAP, retry, page_bytes) != 0 ? 128 : 0;
     }
-    errors |= syscall2(SYS_MUNMAP, original, 4096) != 0 ? 128 : 0;
+    if (split == 0) {
+      errors |= syscall2(SYS_MUNMAP, middle, page_bytes) != 0 ? 2048 : 0;
+    }
+    errors |= syscall2(SYS_MUNMAP, original, mapping_bytes) != 0 ? 128 : 0;
   }
   return errors;
 }
@@ -415,6 +455,37 @@ static int copy_mutable_exec_fixture(const char *source_path, const char *target
   return copied;
 }
 
+static unsigned long exec_shared_snapshot(void) {
+  enum { OPEN_READ_WRITE = 2, PROT_READ_WRITE = 3, MAP_SHARED = 1 };
+  const char *path = "/libc-copy.elf";
+  if (!copy_mutable_exec_fixture("/libc_validation.elf", path)) {
+    return 1;
+  }
+  long child = fork();
+  if (child == 0) {
+    // Repair the ELF magic only through the shared page so a stale heap copy cannot run.
+    long fd = open(path, OPEN_READ_WRITE);
+    if (fd < 0 || write((int)fd, "\0", 1) != 1) {
+      _exit(96);
+    }
+    long page = syscall6(SYS_MMAP, 0, MOSS_DOMAIN_PAGE_BYTES, PROT_READ_WRITE, MAP_SHARED, fd, 0);
+    if (close((int)fd) != 0 || page < 0) {
+      _exit(97);
+    }
+    *(volatile unsigned char *)page = 0x7f;
+    // Exec drops the only mapping. The probe overwrites, truncates and unlinks its file before checking lazy pages.
+    const char *args[] = {"libc-copy", "snapshot", 0};
+    syscall3(SYS_EXECVE, (long)path, (long)args, 0);
+    _exit(98);
+  }
+  int status = 0;
+  if (child <= 0 || waitpid(child, &status, 0) != child || status != (39 << 8)) {
+    (void)syscall1(SYS_UNLINK, (long)path);
+    return 2 | (unsigned long)status << 8;
+  }
+  return 0;
+}
+
 unsigned long exec_mutable_snapshot_rollback(void) {
   enum {
     // Validation-only controls; these are unrelated to native syscall numbers.
@@ -494,7 +565,37 @@ unsigned long exec_mutable_snapshot_rollback(void) {
   }
   errors |= close((int)fd) != 0 ? EXEC_HEAP_ERR_CLEANUP : 0;
   errors |= syscall1(SYS_UNLINK, (long)path) != 0 ? EXEC_HEAP_ERR_CLEANUP : 0;
-  return errors;
+  return errors ? errors : exec_shared_snapshot() << 8;
+}
+
+static int exec_guard_segment(const char *path, unsigned long address, int reject) {
+  // The boundary fixture ends with a two-page RW LOAD. Keep its ELF64 alignment and prefix intact.
+  enum { PHOFF = 32, PHNUM = 56, PHENTSIZE = 56, VADDR = 16, READ_WRITE = 2 };
+  long fd = open(path, READ_WRITE);
+  if (fd < 0) {
+    return 0;
+  }
+  unsigned long phoff = 0, vaddr = 0;
+  unsigned short phnum = 0;
+  int ok = syscall3(SYS_LSEEK, fd, PHOFF, 0) == PHOFF && read((int)fd, &phoff, sizeof(phoff)) == sizeof(phoff) &&
+           syscall3(SYS_LSEEK, fd, PHNUM, 0) == PHNUM && read((int)fd, &phnum, sizeof(phnum)) == sizeof(phnum) && phnum;
+  if (ok) {
+    const long offset = (long)phoff + (phnum - 1L) * PHENTSIZE + VADDR;
+    ok = syscall3(SYS_LSEEK, fd, offset, 0) == offset && read((int)fd, &vaddr, sizeof(vaddr)) == sizeof(vaddr);
+    vaddr = address + vaddr % MOSS_DOMAIN_PAGE_BYTES;
+    ok = ok && syscall3(SYS_LSEEK, fd, offset, 0) == offset && write((int)fd, &vaddr, sizeof(vaddr)) == sizeof(vaddr);
+  }
+  if (close((int)fd) != 0 || !ok) {
+    return 0;
+  }
+  long child = fork();
+  if (!child) {
+    volatile unsigned long canary = 0x12345678;
+    const char *args[] = {reject ? "must-reject" : "exec", 0};
+    long result = syscall3(SYS_EXECVE, (long)path, (long)args, 0);
+    _exit(reject && result == -8 && canary == 0x12345678 ? 37 : 98);
+  }
+  return child > 0 && wait_exit(child, 37);
 }
 
 unsigned long exec_boundary_load_plan(void) {
@@ -506,7 +607,21 @@ unsigned long exec_boundary_load_plan(void) {
   }
   int status = 0;
   long waited = child > 0 ? waitpid(child, &status, 0) : -1;
-  return child > 0 && waited == child && status == (37 << 8) ? 0 : 1 | (unsigned long)status << 8;
+  if (child <= 0 || waited != child || status != (37 << 8)) {
+    return 1 | (unsigned long)status << 8;
+  }
+  const char *path = "/exec-guard.elf";
+  struct moss_domain_layout layout = {0};
+  if (syscall1(SYS_DOMAIN_LAYOUT, (long)&layout) != 0 || layout.page_size != MOSS_DOMAIN_PAGE_BYTES ||
+      !copy_mutable_exec_fixture("/boundary_load.elf", path)) {
+    return 2;
+  }
+  const unsigned long bottom = layout.stack_top - layout.stack_size;
+  unsigned long errors = !exec_guard_segment(path, bottom - 3 * layout.page_size, 0) ? 4 : 0;
+  errors |= !exec_guard_segment(path, bottom - 2 * layout.page_size, 1) ? 8 : 0;
+  errors |= !exec_guard_segment(path, layout.stack_top, 0) ? 16 : 0;
+  errors |= syscall1(SYS_UNLINK, (long)path) ? 32 : 0;
+  return errors;
 }
 
 unsigned long exec_source_version(void) {

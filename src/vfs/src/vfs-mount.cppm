@@ -85,6 +85,17 @@ public:
     return nullptr;
   }
 
+  // Static slots stay valid across calls, even when the parent loses ordinary children.
+  [[nodiscard]] const MountEntry *next_child(const Dentry *parent, u32 &slot) const noexcept {
+    while (slot < count_) {
+      const auto &mount = mounts_[slot++];
+      if (mount.active && mount.parent == parent) {
+        return &mount;
+      }
+    }
+    return nullptr;
+  }
+
 private:
   MountEntry mounts_[MAX_MOUNTS];
   u32 count_;
@@ -97,7 +108,7 @@ inline MountTable g_mount_table;
 // VFS initialization — implemented in vfs_init.cpp
 // ============================================================================
 
-/// Initialize the VFS: mount root ramfs, mount devfs at /dev.
+/// Mount the root ramfs, devfs and the shared memory ramfs.
 /// Called once from kernel_main after memory subsystem is ready.
 void vfs_init() noexcept;
 

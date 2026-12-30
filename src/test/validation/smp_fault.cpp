@@ -33,16 +33,16 @@ namespace ut = boost::ut;
 namespace bench = moss::bench;
 
 namespace moss::test::validation {
-// Exercise the same fault transaction as native exception entry, on a real
-// but inactive root. This checks software PTE/frame ownership, not remote TLBs.
+// Only active_fork_unmap installs the parent root on the waiting CPU.
 struct FaultTransactions {
   using Tables = mm::PageTableManager;
   using Pfa = mm::PageFrameAllocator;
   static constexpr VirtAddr address = process::user_layout::CODE_BASE;
   static constexpr u8 resident_byte = 0x5a; // Nonzero so demand-zero cannot masquerade as resident data.
-  // COW, demand-zero, fault/unmap, fault/fork, then fork/unmap. Each uses the
-  // same milestones so the peer contends before the owner commits.
-  static constexpr u32 scenarios = 5, milestones = 3;
+  // The last case runs two transactions on the same roots: OOM, then a one-page retry.
+  static constexpr const char *cases[] = {"cow_fault",  "demand_fault",      "fault_unmap",  "fault_fork",
+                                          "fork_unmap", "active_fork_unmap", "cow_oom_retry"};
+  static constexpr u32 scenarios = sizeof(cases) / sizeof(cases[0]), milestones = 3;
   shared_ptr<process::AddressSpace> source, target, clone;
   PhysAddr original = 0, owner_page = 0, peer_page = 0;
   u64 contents = 0;
@@ -50,8 +50,8 @@ struct FaultTransactions {
   // ready/contending/finished. The host's normal deadline bounds a stuck peer.
   u32 phase = 0, arrived = 0, snapshots = 0, contentions = 0;
   u32 round_base = 0;
-  bool demand = false, unmap = false, fork = false, fork_unmap = false;
-  bool peer_ok = false;
+  bool demand = false, unmap = false, fork = false, fork_unmap = false, cow_oom = false;
+  bool active_fork = false, peer_ok = false;
 
   void snapshot(PhysAddr root, VirtAddr fault_address) {
     if (!target || root != target->pgd_phys || fault_address != address) {
@@ -88,9 +88,15 @@ struct FaultTransactions {
   bool peer() {
     peer_ok = arch::get_current_cpu_id() == 1;
     for (u32 round = 0; round < scenarios; ++round) {
-      const auto base = round * milestones;
+      u32 base = round * milestones;
       __atomic_store_n(&arrived, base + 1, __ATOMIC_RELEASE);
       wait_for_phase(phase, base + 1);
+      if (cow_oom) {
+        peer_ok = !target->resolve_fault(address, mm::UserFaultAccess::Write, true) && peer_ok;
+        __atomic_store_n(&arrived, base + 3, __ATOMIC_RELEASE);
+        base += milestones;
+        wait_for_phase(phase, base + 1);
+      }
       if (fork) {
         auto transaction = target->lock_vm();
         peer_ok = static_cast<bool>(Tables::clone_user_page_tables(target->pgd_phys, clone->pgd_phys)) && peer_ok;
@@ -98,11 +104,7 @@ struct FaultTransactions {
         peer_page = pte && pte->is_valid() ? pte->get_phys_addr() : 0;
         peer_ok = peer_page != 0 && peer_ok;
       } else if (unmap || fork_unmap) {
-        auto transaction = target->lock_vm();
-        const auto *pte = Tables::get_user_pte(target->pgd_phys, address);
-        peer_page = pte && pte->is_valid() ? pte->get_phys_addr() : 0;
-        Tables::unmap_user_page(target->pgd_phys, address);
-        peer_ok = target->remove_vma(address, address + page_size) && peer_page != 0 && peer_ok;
+        unmap_peer();
       } else {
         peer_ok = target->resolve_fault(address, mm::UserFaultAccess::Write, !demand) && peer_ok;
         const auto *pte = Tables::get_user_pte(target->pgd_phys, address);
@@ -114,28 +116,49 @@ struct FaultTransactions {
     return peer_ok;
   }
 
+  void unmap_peer() {
+    using Scheduler = process::CfsScheduler;
+    shared_ptr<process::AddressSpace> saved;
+    const bool interrupts = arch::interrupts_enabled();
+    u8 byte = 0;
+    if (active_fork) {
+      arch::disable_interrupts();
+      saved = Scheduler::active_address_space();
+      smp_require(saved);
+      Scheduler::use_address_space(target);
+      peer_ok = tlb_active(*target) && tlb_read(byte, address) && byte == resident_byte && peer_ok;
+    }
+    {
+      auto transaction = target->lock_vm();
+      const auto *pte = Tables::get_user_pte(target->pgd_phys, address);
+      peer_page = pte && pte->is_valid() ? pte->get_phys_addr() : 0;
+      Tables::unmap_user_page(target->pgd_phys, address);
+      peer_ok = target->remove_vma(address, address + page_size) && peer_page != 0 && peer_ok;
+    }
+    if (active_fork) {
+      peer_ok = tlb_active(*target) && !tlb_read(byte, address) && peer_ok;
+      Scheduler::use_address_space(moss::move(saved));
+      if (interrupts) {
+        arch::enable_interrupts();
+      }
+    }
+  }
+
   void owner() {
     for (u32 round = 0; round < scenarios; ++round) {
       wait_for_phase(arrived, round * milestones + 1);
       round_base = round * milestones;
-      demand = round != 0;
+      cow_oom = round == 6;
+      demand = round != 0 && !cow_oom;
       unmap = round == 2;
       fork = round == 3;
-      fork_unmap = round == 4;
+      active_fork = round == 5;
+      fork_unmap = round == 4 || active_fork;
       snapshots = 0;
       contentions = 0;
-      if (fork_unmap) {
+      if (round != 0) {
         end_case();
-        start_case("fork_unmap");
-      } else if (fork) {
-        end_case();
-        start_case("fault_fork");
-      } else if (unmap) {
-        end_case();
-        start_case("fault_unmap");
-      } else if (demand) {
-        end_case();
-        start_case("demand_fault");
+        start_case(cases[round]);
       }
       owner_round();
       __atomic_store_n(&phase, round_base + 3, __ATOMIC_RELEASE);
@@ -179,6 +202,23 @@ struct FaultTransactions {
     // COW starts with one shared mapping in each root. Demand starts with an
     // empty target and a separate resident zero-page content oracle in source.
     smp_require(Pfa::page_ref_get(original) == (demand ? 1U : 2U));
+    PagePressure pressure;
+    if (cow_oom) {
+      const auto *pte = Tables::get_user_pte(target->pgd_phys, address);
+      smp_require(pte && pte->is_cow() && !pte->is_writable());
+      const auto before = pte->raw;
+      smp_require(pressure.acquire(1));
+      const bool failed = !target->resolve_fault(address, mm::UserFaultAccess::Write, true);
+      __atomic_store_n(&phase, round_base + 2, __ATOMIC_RELEASE);
+      wait_for_phase(arrived, round_base + 3);
+      ut::expect(failed && peer_ok && snapshots == 2 && contentions == 1);
+      ut::expect(pte->raw == before && Pfa::page_ref_get(original) == 2 &&
+                 memory_hash(phys_to_virt(original), page_size) == contents && Pfa::get_memory_stats().free_pages == 0);
+      pressure.give_one();
+      snapshots = 0;
+      contentions = 0;
+      round_base += milestones;
+    }
     owner_page = 0;
     const bool owner_ok = target->resolve_fault(address, mm::UserFaultAccess::Write, !demand);
     if (!unmap) {
@@ -218,6 +258,10 @@ struct FaultTransactions {
       return;
     }
     ut::expect(owner_page != 0 && owner_page == peer_page && owner_page != original);
+    if (cow_oom) {
+      ut::expect(Pfa::get_memory_stats().free_pages == 0);
+      pressure.release();
+    }
     const auto old_refs = Pfa::page_ref_get(original);
     const bool ownership = old_refs == 1 && peer_page != 0 && Pfa::page_ref_get(peer_page) == 1;
     if (!ut::expect(ownership)) {
@@ -271,12 +315,26 @@ struct FaultTransactions {
     contents = memory_hash(phys_to_virt(original), page_size);
     smp_require(Tables::map_user_page(target->pgd_phys, address, original, mm::page_perms::USER_RW));
 
+    const auto *leaf = Tables::get_user_pte(target->pgd_phys, address);
+    smp_require(leaf && leaf->is_writable());
+    const auto child_hash = page_table_hash(clone->pgd_phys);
+    PagePressure pressure;
+    smp_require(pressure.acquire(1));
+    pressure.give_one();
     bool cloned = false;
     bool metadata_copied = false;
     {
       auto transaction = target->lock_vm();
       __atomic_store_n(&phase, round_base + 1, __ATOMIC_RELEASE);
       wait_for_phase(arrived, round_base + 2);
+      const auto before = leaf->raw;
+      // Exhaust the table reserve while the peer waits to unmap, then retry on the same roots.
+      const auto failed = Tables::clone_user_page_tables(target->pgd_phys, clone->pgd_phys);
+      smp_require(!failed && failed.error() == ErrorCode::OutOfMemory);
+      ut::expect(Pfa::get_memory_stats().free_pages == 1 && Pfa::page_ref_get(original) == 1);
+      ut::expect(leaf->raw == before && memory_hash(phys_to_virt(original), page_size) == contents);
+      ut::expect(page_table_hash(clone->pgd_phys) == child_hash && !Tables::get_user_pte(clone->pgd_phys, address));
+      pressure.release();
       cloned = static_cast<bool>(Tables::clone_user_page_tables(target->pgd_phys, clone->pgd_phys));
       auto vma = target->find_vma(address);
       metadata_copied = vma && clone->add_vma(vma->start_addr, vma->end_addr, vma->flags);
@@ -305,11 +363,9 @@ FaultTransactions *fault_transactions = nullptr;
 static void empty_case() {}
 void register_fault_smp() {
   ut::register_suite("mm.concurrent", [] {
-    ut::register_test("cow_fault", empty_case);
-    ut::register_test("demand_fault", empty_case);
-    ut::register_test("fault_unmap", empty_case);
-    ut::register_test("fault_fork", empty_case);
-    ut::register_test("fork_unmap", empty_case);
+    for (const auto *name : FaultTransactions::cases) {
+      ut::register_test(name, empty_case);
+    }
   });
 }
 

@@ -189,8 +189,8 @@ using FaultAccess = moss::kernel::mm::UserFaultAccess;
 static bool try_cow_fault(moss::kernel::u64 far_addr) noexcept {
   return resolve_current_user_fault(far_addr, static_cast<unsigned int>(FaultAccess::Write), true) != 0;
 }
-static bool try_demand_page(moss::kernel::u64 far_addr, FaultAccess access) noexcept {
-  return resolve_current_user_fault(far_addr, static_cast<unsigned int>(access), false) != 0;
+static bool try_demand_page(moss::kernel::u64 far_addr, FaultAccess access, bool from_user) noexcept {
+  return resolve_current_user_fault(far_addr, static_cast<unsigned int>(access), false, from_user) != 0;
 }
 
 static bool fixup_user_access(void *raw_frame, moss::kernel::u64 address) noexcept {
@@ -291,7 +291,7 @@ extern "C" void kernel_page_fault_handler(unsigned long long esr, unsigned long 
     // uaccess resolves pages before copying through physical aliases instead;
     // raw accesses still use the native demand/COW and exact-PC fixup path.
     if (is_user_address) {
-      if (try_demand_page(far_addr, access)) {
+      if (try_demand_page(far_addr, access, false)) {
         return; // Demand page resolved — eret retries instruction
       }
       if (ec == 0x25 && fixup_user_access(raw_frame, far_addr)) {
@@ -553,7 +553,7 @@ bool moss::kernel::mm::resolve_user_demand_fault(const UserFaultContext &context
       return false;
     }
     page_pa = context.shared_pages[page_index];
-    // The Memory Object owns the original reference. Each resident PTE
+    // SharedPages owns the original reference. Each resident PTE
     // acquires another before publication, including fork aliases.
     if (mm::PageFrameAllocator::page_ref_get(page_pa) == 0) {
       return false;
@@ -676,8 +676,8 @@ extern "C" void user_page_fault_handler(unsigned long long esr, unsigned long lo
   bool is_translation_fault = (dfsc >= 0x04 && dfsc <= 0x07);
 
   if (is_translation_fault) {
-    if (try_demand_page(far_addr, access)) {
-      return; // Fault resolved — eret retries instruction
+    if (try_demand_page(far_addr, access, true)) {
+      return;
     }
   }
 
@@ -747,8 +747,9 @@ extern "C" void riscv64_page_fault_handler(unsigned long long scause, unsigned l
   // 2. Try demand paging only for absent pages (U-mode and S-mode accesses).
   //    S-mode faults remain possible for low-level raw user accesses. Shared
   //    process uaccess resolves pages before its physical-alias copy instead.
-  if (scause >= 12 && try_demand_page(stval, access)) {
-    return; // Fault resolved — sret retries instruction
+  const bool from_user = static_cast<moss::abi::TrapFrame *>(raw_frame)->from_user();
+  if (scause >= 12 && try_demand_page(stval, access, from_user)) {
+    return;
   }
 
   if (access != FaultAccess::Execute && fixup_user_access(raw_frame, stval)) {
@@ -758,9 +759,7 @@ extern "C" void riscv64_page_fault_handler(unsigned long long scause, unsigned l
   // 3. Determine if this is a kernel-mode or user-mode fault.
   //    S-mode faults that reach here are unrecoverable kernel bugs.
   //    U-mode faults terminate the user process (SIGSEGV equivalent).
-  bool from_smode = !static_cast<moss::abi::TrapFrame *>(raw_frame)->from_user();
-
-  if (from_smode) {
+  if (!from_user) {
     log::klog::error("KERNEL PAGE FAULT: scause={:#x} addr={:#x} pc={:#x}", scause, stval, sepc);
     while (true) {
       asm volatile("wfi");
@@ -796,10 +795,11 @@ extern "C" void x64_page_fault_handler(unsigned long long error_code, unsigned l
     access = FaultAccess::Write;
   }
 
+  const bool is_user_mode = (error_code & (1ULL << 2)) != 0;
   // 1. Not-present fault (translation fault equivalent) — demand paging
   if (!is_present && !reserved_bit_fault) {
-    if (try_demand_page(cr2, access)) {
-      return; // Demand page resolved — iretq retries instruction
+    if (try_demand_page(cr2, access, is_user_mode)) {
+      return;
     }
   }
 
@@ -815,8 +815,6 @@ extern "C" void x64_page_fault_handler(unsigned long long error_code, unsigned l
   }
 
   // 3. Unresolvable fault
-  bool is_user_mode = (error_code & (1ULL << 2)) != 0;
-
   if (is_user_mode) {
     log::klog::error("x64 USER PAGE FAULT: addr={:#x} pc={:#x} err={:#x}", cr2, rip, error_code);
     kill_user_process("page fault", cr2, rip);

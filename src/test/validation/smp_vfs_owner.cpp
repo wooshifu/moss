@@ -34,51 +34,242 @@ namespace ut = boost::ut;
 namespace bench = moss::bench;
 
 namespace moss::test::validation {
-void FileReferences::owner() {
-  wait_for_phase(arrived, 1);
-  require(peer_cpu == 1 && affinity_valid());
+void FileReferences::shared_reads() {
+  auto proc = process::current_process();
+  require(native_table && proc && proc->fd_table() && proc->fd_table() != native_table);
+  u8 first[] = {0xff, 0xff};
+  auto output = vfs::OutputBuffer::user(reinterpret_cast<u64>(first), sizeof(first), copy_first);
+  require(ut::eq(vfs::syscall::do_read(proc->fd_table(), shared_read_fd, output), 1L));
+  require(ut::eq(first[0], u8{0}));
+  require(ut::eq(first[1], u8{0xff}));
+  wait_for_phase(offset_phase, 2);
+  require(ut::eq(shared_read_result, 1L));
+  require(ut::eq(shared_byte, u8{1}));
+  require(ut::eq(vfs::syscall::do_lseek(proc->fd_table(), shared_read_fd, 0, 1), 2L));
+  require(ut::eq(vfs::syscall::do_lseek(native_table, shared_read_fd, 0, 1), 2L));
+  require(ut::eq(vfs::syscall::do_close(proc->fd_table(), shared_read_fd), 0L));
+
+  // ramfs holds namespace_lock during copyout. Open the independent description
+  // first so CPU0 can reuse the last descriptor with dup while CPU1 is paused.
+  const long replacement = vfs::syscall::do_open(native_table, "/fixture.bin", vfs::O_RDONLY, 0);
+  require(replacement >= 0 && replacement != shared_read_fd);
+  __atomic_store_n(&offset_phase, 3U, __ATOMIC_RELEASE);
+  wait_for_phase(offset_phase, 4);
+  require(__atomic_load_n(&offset_phase, __ATOMIC_ACQUIRE) == 4);
+  auto *original = native_table->get_file(shared_read_fd);
+  require(original && original->ref_count.load() == 2); // Only the descriptor and CPU1's read.
+  require(ut::eq(vfs::syscall::do_close(native_table, shared_read_fd), 0L));
+  u8 byte = 0xff;
+  auto buffer = vfs::OutputBuffer::kernel(&byte, 1);
+  const long bad_fd = -static_cast<long>(vfs::VfsError::BadFd);
+  require(ut::eq(vfs::syscall::do_read(native_table, shared_read_fd, buffer), bad_fd));
+  require(ut::eq(vfs::syscall::do_dup(native_table, replacement), shared_read_fd));
+  require(ut::eq(vfs::file_pool_usage(), before_fork.files + 2U));
+  __atomic_store_n(&offset_phase, 5U, __ATOMIC_RELEASE);
+  wait_for_phase(offset_phase, 6);
+  require(ut::eq(shared_read_result, 1L));
+  require(ut::eq(shared_byte, u8{2}));
+  require(ut::eq(vfs::file_pool_usage(), before_fork.files + 1U));
+  require(ut::eq(vfs::syscall::do_lseek(native_table, shared_read_fd, 0, 1), 0L));
+  require(ut::eq(vfs::syscall::do_read(native_table, shared_read_fd, buffer), 1L));
+  require(ut::eq(byte, u8{0}));
+  require(ut::eq(vfs::syscall::do_lseek(native_table, replacement, 0, 1), 1L));
+  require(ut::eq(vfs::syscall::do_close(native_table, shared_read_fd), 0L));
+  require(ut::eq(vfs::syscall::do_close(native_table, replacement), 0L));
+}
+
+void FileReferences::flagged_pipe() {
+  wait_for_phase(flagged_phase, 1);
+  require(__atomic_load_n(&flagged_phase, __ATOMIC_ACQUIRE) == 1);
+  require(!reader.get_file(0) && !reader.get_file(1));
+  auto *copy = reader.clone();
+  require(copy && !copy->get_file(0) && !copy->get_file(1));
+  __atomic_store_n(&flagged_phase, 2U, __ATOMIC_RELEASE);
+
+  wait_for_phase(flagged_phase, 3);
+  require(__atomic_load_n(&flagged_phase, __ATOMIC_ACQUIRE) == 3);
+  require(shared_pipe_fds[0] == 0 && shared_pipe_fds[1] == 1);
+  require(!copy->get_file(0) && !copy->get_file(1));
+  delete copy;
+
+  copy = reader.clone();
+  require(copy != nullptr);
+  for (const long fd : shared_pipe_fds) {
+    require(reader.get_file(fd) && copy->get_file(fd) == reader.get_file(fd));
+    require(reader.descriptor_flags(fd) == 1 && copy->descriptor_flags(fd) == 1);
+    const long status = (fd == 0 ? vfs::O_RDONLY : vfs::O_WRONLY) | vfs::O_NONBLOCK;
+    require(vfs::syscall::do_fcntl(&reader, fd, 3, 0) == status);
+    require(vfs::syscall::do_fcntl(copy, fd, 3, 0) == status);
+  }
+  copy->close_on_exec();
+  require(!copy->get_file(0) && !copy->get_file(1));
+  require(reader.descriptor_flags(0) == 1 && reader.descriptor_flags(1) == 1);
+  delete copy;
+  __atomic_store_n(&flagged_phase, 4U, __ATOMIC_RELEASE);
+  wait_for_phase(flagged_phase, 5);
+  require(shared_pipe_result == 0);
+  reader.close_all();
+}
+
+vfs::FdTable *FileReferences::Writer::clone() {
+  auto *copy = table.clone();
+  const bool installed = copy && vfs::syscall::do_open(copy, "/fixture.bin", vfs::O_RDONLY, 0) == copies;
+  opened = installed ? copy->get_file(copies) : nullptr;
+  return copy;
+}
+
+void FileReferences::last_pipe_state(vfs::File *file) {
+  constexpr long first = vfs::MAX_FDS - 2;
+  for (auto &writer : writers) {
+    for (long fd = copies; fd < first; ++fd) {
+      require(writer.table.alloc_fd(file) == fd);
+    }
+  }
+  const auto heap = mm::RuntimeHeapAllocator::get_heap_stats().allocated_bytes;
   const auto baseline = vfs::pool_usage();
+  require(baseline.files == vfs::MAX_FILES - 4);
+  auto occupied = baseline;
+  occupied.files += 2;
+  ++occupied.inodes;
+  const auto check_and_close = [&](Writer &writer, u8 sent) {
+    require(writer.pipe_fds[0] == first && writer.pipe_fds[1] == first + 1);
+    require(vfs::pool_usage() == occupied);
+    auto &table = writer.table;
+    require(vfs::syscall::do_write(&table, first + 1, vfs::InputBuffer::kernel(&sent, 1)) == 1);
+    require(table.close_fd(first + 1) == 0);
+    u8 received = 0;
+    auto output = vfs::OutputBuffer::kernel(&received, 1);
+    require(vfs::syscall::do_read(&table, first, output) == 1 && received == sent);
+    require(vfs::syscall::do_read(&table, first, output) == 0);
+    require(table.close_fd(first) == 0);
+    require(vfs::pool_usage() == baseline && mm::RuntimeHeapAllocator::get_heap_stats().allocated_bytes == heap);
+  };
+  for (u32 round = 1; round <= pipe_rounds; ++round) {
+    __atomic_store_n(&pipe_round, round, __ATOMIC_RELEASE);
+    race_pipe(writers[0], round);
+    require(wait_for_pressure(peer_done, round));
+    const bool owner_won = writers[0].pipe_result == 0;
+    auto &winner = writers[owner_won ? 0 : 1];
+    auto &loser = writers[owner_won ? 1 : 0];
+    require(winner.pipe_result == 0 && loser.pipe_result == -static_cast<long>(vfs::VfsError::NoMemory));
+    require(loser.pipe_fds[0] == -37 && loser.pipe_fds[1] == -73);
+    require(!loser.table.get_file(first) && !loser.table.get_file(first + 1));
+    check_and_close(winner, static_cast<u8>(round));
+    auto retry = vfs::OutputBuffer::kernel(loser.pipe_fds, sizeof(loser.pipe_fds));
+    require(vfs::syscall::do_pipe(&loser.table, retry, vfs::O_NONBLOCK) == 0);
+    check_and_close(loser, static_cast<u8>(~round));
+  }
+}
+
+void FileReferences::pool_pressure() {
   const auto heap = mm::RuntimeHeapAllocator::get_heap_stats().allocated_bytes;
   long ends[2] = {-1, -1};
-  require(vfs::syscall::do_pipe(&reader, ends) == 0);
+  require(vfs::syscall::do_pipe(&reader, ends) == 0 && ends[0] == 0 && ends[1] == 1);
   auto *file = reader.get_file(ends[1]);
-  for (auto &table : writers) {
+  require(file != nullptr);
+  for (auto &writer : writers) {
     for (u32 fd = 0; fd < copies; ++fd) {
-      require(table.alloc_fd(file) == static_cast<long>(fd));
+      require(writer.table.alloc_fd(file) == static_cast<long>(fd));
     }
   }
   require(reader.close_fd(ends[1]) == 0);
+
+  // PoolUsage omits PipeState. Leave just one of the 64 states for rollback and retry.
+  constexpr long pipe_capacity = 64;
+  long next = 1;
+  for (long i = 1; i < pipe_capacity - 1; ++i) {
+    long pair[2] = {-1, -1};
+    require(vfs::syscall::do_pipe(&reader, pair) == 0 && pair[0] == next && pair[1] == next + 1);
+    next += 2;
+  }
+  for (; next < vfs::MAX_FDS; ++next) {
+    require(vfs::syscall::do_open(&reader, "/fixture.bin", vfs::O_RDONLY, 0) == next);
+  }
+  // Two independent opens must overlap for the second pipe endpoint to run out of Files.
+  const long first = static_cast<long>(vfs::MAX_FILES) - vfs::file_pool_usage() - 3;
+  require(first > 0 && first + 1 < vfs::MAX_FDS);
+  for (long fd = 0; fd < first; ++fd) {
+    require(vfs::syscall::do_open(&pressure, "/fixture.bin", vfs::O_RDONLY, 0) == fd);
+  }
+  auto *anchor = pressure.get_file(0);
+  require(anchor && anchor->inode && anchor->dentry);
+  const auto inode_refs = anchor->inode->ref_count, dentry_refs = anchor->dentry->ref_count;
   const auto populated = vfs::pool_usage();
+  require(populated.files == vfs::MAX_FILES - 3);
+  auto peak = populated;
+  peak.files += 2;
+  auto recovered = peak;
+  ++recovered.inodes;
   for (u32 cycle = 0; cycle < cycles; ++cycle) {
     const u32 start = 2 * cycle + 1;
     __atomic_store_n(&phase, start, __ATOMIC_RELEASE);
     auto *copy = writers[0].clone();
-    wait_for_phase(arrived, start + 1);
+    require(wait_for_pressure(arrived, start + 1));
     // Two original tables plus two clones each hold 'copies' writer refs;
     // after both clones close, only the two original tables remain.
     require_refs(file, 4 * copies, cycle);
+    require(copy && writers[0].opened != writers[1].opened);
+    for (auto &writer : writers) {
+      require(writer.opened && writer.opened->inode == anchor->inode && writer.opened->dentry == anchor->dentry);
+      require_refs(writer.opened, 1, cycle);
+      writer.opened = nullptr;
+    }
+    require(anchor->inode->ref_count == inode_refs + 2 && anchor->dentry->ref_count == dentry_refs + 2);
+    require(vfs::pool_usage() == peak);
+    long pair[2] = {-37, -73};
+    require(vfs::syscall::do_pipe(&pressure, pair) == -static_cast<long>(vfs::VfsError::NoMemory));
+    require(pair[0] == -37 && pair[1] == -73 && vfs::pool_usage() == peak);
+    require(!pressure.get_file(first) && !pressure.get_file(first + 1));
     __atomic_store_n(&phase, start + 1, __ATOMIC_RELEASE);
     copy->close_all();
     delete copy;
-    wait_for_phase(arrived, start + 2);
+    require(wait_for_pressure(arrived, start + 2));
     require_refs(file, 2 * copies, cycle);
+    require(anchor->inode->ref_count == inode_refs && anchor->dentry->ref_count == dentry_refs);
+    require(vfs::pool_usage() == populated);
+    require(vfs::syscall::do_pipe(&pressure, pair) == 0 && pair[0] == first && pair[1] == first + 1);
+    require(vfs::pool_usage() == recovered);
+    auto *read_end = pressure.get_file(first);
+    auto *write_end = pressure.get_file(first + 1);
+    require(read_end && write_end && read_end != write_end && read_end->inode == write_end->inode);
+    require_refs(read_end, 1, cycle);
+    require_refs(write_end, 1, cycle);
+    require(read_end->inode && read_end->inode->ref_count == 2);
+    require(pressure.close_fd(first + 1) == 0 && read_end->inode->ref_count == 1);
+    require(pressure.close_fd(first) == 0);
     const u8 sent = static_cast<u8>(cycle);
     u8 received = 0;
-    require(vfs::syscall::do_write(&writers[0], 0, vfs::InputBuffer::kernel(&sent, 1)) == 1);
+    require(vfs::syscall::do_write(&writers[0].table, 0, vfs::InputBuffer::kernel(&sent, 1)) == 1);
     require(vfs::syscall::do_read(&reader, ends[0], vfs::OutputBuffer::kernel(&received, 1)) == 1 && received == sent);
     require(vfs::pool_usage() == populated && mm::RuntimeHeapAllocator::get_heap_stats().allocated_bytes == heap);
   }
+  // Leave enough Files for both pairs so only the last PipeState is contested.
+  require(pressure.close_fd(first - 1) == 0);
+  last_pipe_state(file);
   __atomic_store_n(&phase, 2 * cycles + 1, __ATOMIC_RELEASE);
   writers[0].close_all();
-  wait_for_phase(arrived, 2 * cycles + 2);
+  require(wait_for_pressure(arrived, 2 * cycles + 2));
   u8 byte = 0;
   require(vfs::syscall::do_read(&reader, ends[0], vfs::OutputBuffer::kernel(&byte, 1)) == 0);
+  pressure.close_all();
   reader.close_all();
+}
+
+void FileReferences::owner() {
+  wait_for_phase(arrived, 1);
+  require(peer_cpu == 1 && affinity_valid());
+  const auto heap = mm::RuntimeHeapAllocator::get_heap_stats().allocated_bytes;
+  shared_reads();
+  const auto baseline = vfs::pool_usage();
+  require(baseline == before_fork && mm::RuntimeHeapAllocator::get_heap_stats().allocated_bytes == heap);
+  pool_pressure();
   require(vfs::pool_usage() == baseline && mm::RuntimeHeapAllocator::get_heap_stats().allocated_bytes == heap);
   logging::klog::info("File references: CPU0/CPU{}, {} clone/close cycles, EOF and pools restored", peer_cpu, cycles);
 
   // A blocked I/O must retain its endpoint after another CPU closes and
   // reuses that descriptor in the very same table.
+  long ends[2] = {-1, -1};
+  u8 byte = 0;
   require(vfs::syscall::do_pipe(&reader, ends) == 0);
   shared_read_fd = ends[0];
   __atomic_store_n(&phase, 2 * cycles + 2, __ATOMIC_RELEASE);
@@ -255,6 +446,8 @@ void FileReferences::owner() {
   require(vfs::pool_usage() == baseline && mm::RuntimeHeapAllocator::get_heap_stats().allocated_bytes == heap);
   __atomic_store_n(&phase, 2 * cycles + 14, __ATOMIC_RELEASE);
 
+  flagged_pipe();
+  require(vfs::pool_usage() == baseline && mm::RuntimeHeapAllocator::get_heap_stats().allocated_bytes == heap);
   wait_for_phase(arrived, 2 * cycles + 15);
   require(native_table != nullptr);
   const long anchor = vfs::syscall::do_open(native_table, "/dev/null", vfs::O_RDWR, 0);

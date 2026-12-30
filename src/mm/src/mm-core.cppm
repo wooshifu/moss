@@ -1,12 +1,13 @@
 // MOSS Memory Management Module - Core partition
 // Contains: Global constants, basic enums, NUMA base types,
-//           PageFrameAllocator, BuddyAllocatorV2, RuntimeHeapAllocator
+//           PageFrameAllocator, BuddyAllocatorV2, RuntimeHeapAllocator, SharedPages
 
 export module moss.mm:core;
 
 import moss.std;
 import moss.types;
 import moss.result;
+import moss.smart_ptr;
 import moss.fdt;
 import moss.containers;
 import moss.arch;
@@ -465,6 +466,40 @@ private:
   static void merge_free_blocks() noexcept;
   static void add_to_free_list(FreeBlock *block) noexcept;
   static void remove_from_free_list(FreeBlock *block) noexcept;
+};
+
+// Mutable file bytes are captured once, then retained by lazy mappings or an executable image.
+struct FileImage {
+  u8 *data = nullptr;
+  usize size = 0;
+  FileImage() = default;
+  FileImage(const FileImage &) = delete;
+  FileImage &operator=(const FileImage &) = delete;
+  ~FileImage() noexcept {
+    if (data) {
+      (void)RuntimeHeapAllocator::deallocate(data, size);
+    }
+  }
+};
+
+class SharedPages final {
+  friend shared_ptr<SharedPages>;
+  // Only create() may use try_make to construct an unpopulated owner.
+  struct CreateKey {};
+  SharedPages(CreateKey /*key*/, usize capacity) noexcept : capacity_(capacity) {}
+
+  PhysAddr *pages_{nullptr};
+  usize count_{0};
+  const usize capacity_;
+
+public:
+  SharedPages(const SharedPages &) = delete;
+  SharedPages &operator=(const SharedPages &) = delete;
+  ~SharedPages() noexcept;
+
+  [[nodiscard]] static shared_ptr<SharedPages> create(usize bytes, const u8 *source = nullptr) noexcept;
+  [[nodiscard]] const PhysAddr *pages() const noexcept { return pages_; }
+  [[nodiscard]] usize count() const noexcept { return count_; }
 };
 
 } // namespace moss::kernel::mm

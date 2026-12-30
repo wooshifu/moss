@@ -164,7 +164,7 @@ struct PageTableEntry {
 #elif defined(MOSS_ARCH_X64)
     raw |= page_attr::WRITABLE; // Set R/W bit -> read-write
 #elif defined(MOSS_ARCH_RISCV64)
-    raw |= page_attr::WRITE; // Set W bit -> read-write
+    raw |= page_attr::WRITE | page_attr::DIRTY; // A formerly read-only leaf may lack D on the first store.
 #endif
   }
 };
@@ -309,9 +309,17 @@ public:
   // Used by the COW fault handler to modify PTE in-place.
   [[nodiscard]] static PageTableEntry *get_user_pte(PhysAddr pgd_phys, VirtAddr va);
 
-  // Count mapped user pages, including shared/COW leaves once per mapping.
+  // Change a resident user leaf under the caller's VM transaction. Absent pages
+  // stay lazy. PROT_NONE keeps the frame owned until unmap or teardown.
+  static void protect_user_page(PhysAddr pgd_phys, VirtAddr va, bool accessible, bool writable) noexcept;
+
+  // Count resident user pages, including PROT_NONE and shared/COW leaves once per mapping.
   // Caller retains the root and holds its AddressSpace VM transaction.
   [[nodiscard]] static usize resident_user_pages(PhysAddr pgd_phys) noexcept;
+
+  // First resident 4 KiB page in aligned [start, end), including PROT_NONE, or end.
+  // Keep the root and VM transaction held across the search and any leaf change.
+  [[nodiscard]] static VirtAddr next_resident_user_page(PhysAddr pgd_phys, VirtAddr start, VirtAddr end) noexcept;
 
   // Unmap a single user page: clear PTE, invalidate TLB, free physical page
   // when refcount drops to 0 (COW-aware), and reclaim empty private tables.

@@ -397,6 +397,14 @@ unsigned long ipc_domain_spawn(void) {
   page.code = (unsigned long)approved;
   page.code_page_index = last_page;
 
+  const unsigned long guard = layout.stack_top - layout.stack_size - layout.page_size;
+  struct moss_domain_page pages[] = {page,
+                                     {.address = guard, .flags = MOSS_DOMAIN_PAGE_READ},
+                                     {.address = layout.stack_top, .flags = MOSS_DOMAIN_PAGE_READ}};
+  image.pages = (unsigned long)pages;
+  image.page_count = 3;
+  errors |= (unsigned long)!ipc_expect_spawn_error(factory, &image, -IPC_EINVAL) << 28;
+  pages[1].address -= layout.page_size;
   long domain = syscall2(SYS_DOMAIN_SPAWN, factory, (long)&image);
   (void)syscall1(SYS_CAP_CLOSE, factory);
   (void)syscall1(SYS_CAP_CLOSE, authority);
@@ -1204,7 +1212,11 @@ unsigned long ipc_nested_roundtrip(void) {
   return errors;
 }
 
-static unsigned long ipc_reply_handoff_case(int drop) {
+enum ipc_handoff { IPC_HANDOFF_REPLY, IPC_HANDOFF_DROP, IPC_HANDOFF_QUEUED_EXIT };
+
+static unsigned long ipc_reply_handoff_case(enum ipc_handoff mode) {
+  const int queued_exit = mode == IPC_HANDOFF_QUEUED_EXIT;
+  const int drop = mode != IPC_HANDOFF_REPLY;
   struct moss_ipc_endpoints front = {0, 0}, back = {0, 0};
   if (syscall1(SYS_IPC_CREATE, (long)&front) != 0 || syscall1(SYS_IPC_CREATE, (long)&back) != 0 ||
       syscall2(SYS_CAP_SET_INHERIT, (long)front.receive, 1) != 0 ||
@@ -1214,6 +1226,11 @@ static unsigned long ipc_reply_handoff_case(int drop) {
   }
   long backend = fork();
   if (backend == 0) {
+    if (queued_exit) {
+      // Observe enqueue without receiving the request or installing its delegated Reply.
+      long deadline = deadline_after(ipc_call_timeout_ns);
+      _exit(deadline > 0 && syscall6(SYS_OBJECT_WAIT, (long)&back.receive, 1, 0, deadline, 0, 0) == 0 ? 37 : 98);
+    }
     struct moss_ipc_message request = {0};
     unsigned long nested_reply = 0;
     if (ipc_receive(back.receive, &request, &nested_reply) != 1 || request.payload[0] != 'b' ||
@@ -1239,7 +1256,8 @@ static unsigned long ipc_reply_handoff_case(int drop) {
     struct moss_ipc_message request = {0}, response = {0};
     unsigned long original_reply = 0;
     if (ipc_receive(front.receive, &request, &original_reply) != 1 || request.payload[0] != 'a' ||
-        syscall2(SYS_CAP_DUPLICATE, (long)original_reply, MOSS_CAP_SEND) != -IPC_EACCES) {
+        syscall2(SYS_CAP_DUPLICATE, (long)original_reply, MOSS_CAP_SEND) != -IPC_EACCES ||
+        (queued_exit && syscall1(SYS_CAP_CLOSE, (long)back.receive) != 0)) {
       _exit(94);
     }
     const struct moss_ipc_message self = {
@@ -1258,7 +1276,8 @@ static unsigned long ipc_reply_handoff_case(int drop) {
       }
     }
     long deadline = deadline_after(ipc_call_timeout_ns);
-    if (deadline <= 0 || ipc_call(back.send, &nested, &response, deadline) != 1 || response.payload[0] != 'c' ||
+    long result = deadline > 0 ? ipc_call(back.send, &nested, &response, deadline) : -1;
+    if (result != (queued_exit ? -IPC_EPIPE : 1) || (!queued_exit && response.payload[0] != 'c') ||
         syscall1(SYS_CAP_CLOSE, (long)original_reply) != -IPC_EBADF || ipc_reply(original_reply, &self) != -IPC_EBADF) {
       _exit(96);
     }
@@ -1290,9 +1309,11 @@ static unsigned long ipc_reply_handoff_case(int drop) {
   return errors;
 }
 
-unsigned long ipc_reply_handoff(void) { return ipc_reply_handoff_case(0); }
+unsigned long ipc_reply_handoff(void) { return ipc_reply_handoff_case(IPC_HANDOFF_REPLY); }
 
-unsigned long ipc_reply_handoff_drop(void) { return ipc_reply_handoff_case(1); }
+unsigned long ipc_reply_handoff_drop(void) { return ipc_reply_handoff_case(IPC_HANDOFF_DROP); }
+
+unsigned long ipc_queued_reply_exit(void) { return ipc_reply_handoff_case(IPC_HANDOFF_QUEUED_EXIT); }
 
 static unsigned long ipc_priority_latency_case(int handoff) {
   // All participants share the validation worker's CPU. A low-priority
@@ -1447,7 +1468,10 @@ static unsigned long ipc_priority_latency_case(int handoff) {
     }
     close(worker_ready[0]);
     worker_ready[0] = -1;
-    if (syscall1(SYS_CAP_CLOSE, (long)worker_endpoint.receive) != 0 ||
+    // Readiness precedes the worker's IPC call. Start contention only once the server can claim it.
+    long deadline = deadline_after(ipc_call_timeout_ns);
+    if (deadline <= 0 || syscall6(SYS_OBJECT_WAIT, (long)&worker_endpoint.receive, 1, 0, deadline, 0, 0) != 0 ||
+        syscall1(SYS_CAP_CLOSE, (long)worker_endpoint.receive) != 0 ||
         syscall1(SYS_CAP_CLOSE, (long)worker_endpoint.send) != 0) {
       errors |= 1UL << 17;
       goto cleanup;
@@ -1907,7 +1931,9 @@ unsigned long ipc_delivery_rollback(void) {
 }
 
 unsigned long ipc_memory_object(void) {
-  const long memory_bytes = 3 * MOSS_MEM_OBJECT_BYTES;
+  enum { PROT_NONE = 0, PROT_READ = 1, PROT_WRITE = 2 };
+  const long page = MOSS_MEM_OBJECT_BYTES;
+  const long memory_bytes = 3 * page;
   if (syscall1(SYS_MEM_CREATE, 0) != -IPC_EINVAL ||
       syscall1(SYS_MEM_CREATE, MOSS_MEM_OBJECT_BYTES + 1) != -IPC_EINVAL) {
     return 1;
@@ -1937,6 +1963,24 @@ unsigned long ipc_memory_object(void) {
   errors |= (unsigned long)(readable[0] != 'm' || readable[MOSS_MEM_OBJECT_BYTES] != 'b' ||
                             readable[memory_bytes - 1] != 'z' || readable[MOSS_MEM_OBJECT_BYTES - 1] != 0)
             << 1;
+
+  errors |= (unsigned long)(syscall3(SYS_MEM_MAP_EXACT, read_only, MOSS_CAP_MAP_WRITE, memory_bytes) != -IPC_EACCES)
+            << 16;
+  const long bad_sizes[] = {-page, 0, page, memory_bytes - 1, memory_bytes + page};
+  for (unsigned long i = 0; i < sizeof(bad_sizes) / sizeof(bad_sizes[0]); ++i) {
+    errors |= (unsigned long)(syscall3(SYS_MEM_MAP_EXACT, read_only, MOSS_CAP_MAP_READ, bad_sizes[i]) != -IPC_EINVAL)
+              << 17;
+  }
+  // Rejected mappings must leave the cursor at the end of the last whole-object mapping.
+  const long exact_addr = syscall3(SYS_MEM_MAP_EXACT, read_only, MOSS_CAP_MAP_READ, memory_bytes);
+  errors |= (unsigned long)(exact_addr != readable_addr + memory_bytes) << 18;
+  if (exact_addr > 0) {
+    volatile const unsigned char *const exact = (volatile const unsigned char *)exact_addr;
+    errors |= (unsigned long)(exact[0] != 'm' || exact[page] != 'b' || exact[memory_bytes - 1] != 'z') << 19;
+    errors |= (unsigned long)(syscall3(SYS_MPROTECT, exact_addr, memory_bytes, PROT_READ | PROT_WRITE) != -IPC_EACCES)
+              << 21;
+    errors |= (unsigned long)(syscall2(SYS_MUNMAP, exact_addr, memory_bytes) != 0) << 20;
+  }
 
   struct moss_ipc_endpoints control = {0, 0};
   if (syscall1(SYS_IPC_CREATE, (long)&control) != 0 || syscall2(SYS_CAP_SET_INHERIT, (long)control.receive, 1) != 0) {
@@ -1995,12 +2039,61 @@ unsigned long ipc_memory_object(void) {
   errors |= (unsigned long)(readable[0] != 's' || readable[MOSS_MEM_OBJECT_BYTES] != 't' ||
                             readable[MOSS_MEM_OBJECT_BYTES + 1] != 'f' || readable[memory_bytes - 1] != 'x')
             << 6;
-  errors |= (unsigned long)(syscall1(SYS_CAP_CLOSE, memory) != 0 || syscall1(SYS_CAP_CLOSE, read_only) != 0 ||
-                            writable[0] != 's')
-            << 7;
-  errors |= (unsigned long)(syscall2(SYS_MUNMAP, writable_addr, memory_bytes) != 0 ||
-                            syscall2(SYS_MUNMAP, readable_addr, memory_bytes) != 0)
-            << 8;
+
+  // Even a writable handle grants this alias only the requested read access.
+  const long limited = syscall2(SYS_MEM_MAP, memory, MOSS_CAP_MAP_READ);
+  errors |= (unsigned long)(limited <= 0 || syscall2(SYS_MUNMAP, limited + page, page) != 0) << 22;
+  // Both original aliases are resident. Fault the fresh alias only after the split and both handle closes.
+  const long split_addr = syscall2(SYS_MEM_MAP, memory, MOSS_CAP_MAP_READ | MOSS_CAP_MAP_WRITE);
+  const int split = split_addr > 0 && syscall2(SYS_MUNMAP, split_addr + page, page) == 0;
+  errors |= (unsigned long)(syscall1(SYS_CAP_CLOSE, memory) != 0) << 7;
+  errors |= (unsigned long)(syscall1(SYS_CAP_CLOSE, read_only) != 0 || writable[0] != 's') << 7;
+  if (limited > 0) {
+    errors |= (unsigned long)(syscall3(SYS_MPROTECT, limited + 2 * page, page, PROT_WRITE) != -IPC_EACCES ||
+                              *(volatile const unsigned char *)(limited + memory_bytes - 1) != 'x')
+              << 23;
+    errors |= (unsigned long)(syscall2(SYS_MUNMAP, limited, memory_bytes) != 0) << 28;
+  }
+  if (split) {
+    volatile unsigned char *const fragments = (volatile unsigned char *)split_addr;
+    errors |= (unsigned long)(syscall2(SYS_MUNMAP, split_addr + page, page) != 0) << 11;
+    writable[2 * page] = 'r';
+    errors |= (unsigned long)(fragments[0] != 's' || fragments[2 * page] != 'r' || fragments[memory_bytes - 1] != 'x')
+              << 12;
+    fragments[0] = 'L';
+    fragments[2 * page] = 'R';
+    errors |= (unsigned long)(readable[0] != 'L' || readable[page] != 't' || readable[2 * page] != 'R') << 13;
+    errors |= (unsigned long)(syscall2(SYS_MUNMAP, split_addr, page) != 0) << 14;
+    errors |= (unsigned long)(syscall2(SYS_MUNMAP, split_addr + 2 * page, page) != 0) << 15;
+  } else {
+    errors |= 1UL << 10;
+    if (split_addr > 0) {
+      errors |= (unsigned long)(syscall2(SYS_MUNMAP, split_addr, memory_bytes) != 0) << 14;
+    }
+  }
+  const long middle = readable_addr + page;
+  errors |= (unsigned long)(syscall3(SYS_MPROTECT, middle, page, PROT_NONE) != 0) << 24;
+  const long probe = fork();
+  if (probe == 0) {
+    if (syscall3(SYS_MPROTECT, middle, page, PROT_WRITE) != -IPC_EACCES) {
+      _exit(97);
+    }
+    (void)readable[page];
+    _exit(98);
+  }
+  errors |= (unsigned long)!wait_signal(probe, SIGSEGV) << 25;
+  errors |= (unsigned long)(syscall3(SYS_MPROTECT, middle, page, PROT_READ) != 0 || readable[page] != 't' ||
+                            readable[page + 1] != 'f')
+            << 26;
+  errors |= (unsigned long)(syscall3(SYS_MPROTECT, middle, page, PROT_WRITE) != -IPC_EACCES) << 27;
+  const long writer = fork();
+  if (writer == 0) {
+    *(volatile unsigned char *)middle = '!';
+    _exit(99);
+  }
+  errors |= (unsigned long)!wait_signal(writer, SIGSEGV) << 29;
+  errors |= (unsigned long)(syscall2(SYS_MUNMAP, writable_addr, memory_bytes) != 0) << 8;
+  errors |= (unsigned long)(syscall2(SYS_MUNMAP, readable_addr, memory_bytes) != 0) << 8;
   errors |= (unsigned long)(syscall1(SYS_CAP_CLOSE, (long)control.send) != 0) << 9;
   return errors;
 }

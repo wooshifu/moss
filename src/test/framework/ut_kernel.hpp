@@ -586,9 +586,8 @@ inline bool valid_id(const char *id) {
 struct Registry {
   // Fixed static budgets keep registration available before heap initialization.
   // These are harness capacity choices; exhaustion is a registration error.
-  // The ARM64 catalog registers 387 cases. Budget 400 slots: 13 spare
-  // registrations; this capacity does not set IPC call-chain depth.
-  static constexpr unsigned case_capacity = 400;
+  // Registration includes architecture-specific cases and suites outside the default run.
+  static constexpr unsigned case_capacity = 512;
   // The ARM64 catalog registers 44 suites; x64 adds its arch-specific suites.
   // Budget 48 slots: at least three spare registrations and only 384 bytes of
   // pointers per Registry on supported 64-bit targets. Keep exhaustion fail-closed.

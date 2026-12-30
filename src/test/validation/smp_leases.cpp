@@ -39,9 +39,9 @@ struct UserPageLeases {
   using Tables = mm::PageTableManager;
   using Pfa = mm::PageFrameAllocator;
   static constexpr VirtAddr address = process::user_layout::CODE_BASE;
-  // Read versus unmap, then write versus fork. Each round publishes three
+  // Read and cross-page write versus unmap, then write versus fork. Each round publishes three
   // milestones: ready/borrowed, contending, and mutation/cleanup completed.
-  static constexpr u32 scenarios = 2, milestones = 3;
+  static constexpr u32 scenarios = 3, milestones = 3;
   // Distinct arbitrary patterns identify original bytes and copied output.
   static constexpr u8 original_byte = 0x5a, payload_byte = 0x3c;
   shared_ptr<process::AddressSpace> target, clone;
@@ -49,7 +49,7 @@ struct UserPageLeases {
   PhysAddr original = 0;
   u64 expected = 0, cloned_contents = 0;
   u32 phase = 0, arrived = 0, round_base = 0, borrows = 0, contentions = 0;
-  bool write = false, armed = false, peer_ok = false;
+  bool write = false, fork = false, armed = false, peer_ok = false;
 
   void borrowed(PhysAddr root, VirtAddr cursor, PhysAddr page, bool writing) {
     if (!armed || !target || root != target->pgd_phys || cursor != address) {
@@ -85,7 +85,7 @@ struct UserPageLeases {
       wait_for_phase(phase, base + 1);
       {
         auto transaction = target->lock_vm();
-        if (write) {
+        if (fork) {
           peer_ok = static_cast<bool>(Tables::clone_user_page_tables(target->pgd_phys, clone->pgd_phys)) && peer_ok;
           const auto *pte = Tables::get_user_pte(clone->pgd_phys, address);
           peer_ok = pte && pte->is_valid() && peer_ok;
@@ -95,6 +95,12 @@ struct UserPageLeases {
             cloned_contents = memory_hash(phys_to_virt(pte->get_phys_addr()), page_size);
           }
         } else {
+          if (write) {
+            // Observe the second byte under the VM lock before unmap releases its frame.
+            const auto *pte = Tables::get_user_pte(target->pgd_phys, address);
+            peer_ok = pte && pte->is_valid() && pte->get_phys_addr() == original &&
+                      *reinterpret_cast<const u8 *>(phys_to_virt(original)) == payload_byte && peer_ok;
+          }
           Tables::unmap_user_page(target->pgd_phys, address);
           peer_ok = target->remove_vma(address, address + page_size) && peer_ok;
         }
@@ -112,9 +118,10 @@ struct UserPageLeases {
       wait_for_phase(arrived, round * milestones + 1);
       round_base = round * milestones;
       write = round != 0;
+      fork = round == 2;
       borrows = 0;
       contentions = 0;
-      if (write) {
+      if (fork) {
         end_case();
         start_case("copy_fork");
       }
@@ -131,11 +138,13 @@ struct UserPageLeases {
     target = moss::move(*created);
     constexpr u32 flags = process::vma_flags::READ | process::vma_flags::WRITE;
     smp_require(target->add_vma(address, address + page_size, flags));
-    if (write) {
+    if (fork) {
       auto child = process::user_space::create_user_address_space();
       smp_require(child.has_value());
       clone = moss::move(*child);
       smp_require(clone->add_vma(address, address + page_size, flags));
+    } else if (write) {
+      smp_require(target->add_vma(address - page_size, address, flags));
     }
     auto allocated = mm::allocate_pages(0);
     smp_require(allocated.has_value());
@@ -148,12 +157,25 @@ struct UserPageLeases {
     expected = memory_hash(write ? reinterpret_cast<VirtAddr>(buffer) : phys_to_virt(original), page_size);
     smp_require(Tables::map_user_page(target->pgd_phys, address, original, mm::page_perms::USER_RW));
     armed = true;
-    const auto remaining =
-        write ? target->copy_to_user(address, buffer, page_size) : target->copy_from_user(buffer, address, page_size);
+    usize remaining = 0;
+    if (!write) {
+      remaining = target->copy_from_user(buffer, address, page_size);
+    } else if (fork) {
+      remaining = target->copy_to_user(address, buffer, page_size);
+    } else {
+      // The peer starts contending on the second page, after the first VMA's last byte was written.
+      constexpr u8 crossing[] = {original_byte, payload_byte};
+      remaining = target->copy_to_user(address - 1, crossing, sizeof(crossing));
+    }
+    smp_require(!armed);
     wait_for_phase(arrived, round_base + 3);
     ut::expect(remaining == 0 && peer_ok && affinity_valid());
     ut::expect(borrows == 1 && contentions == 1);
-    if (write) {
+    if (!fork) {
+      const auto *pte = Tables::get_user_pte(target->pgd_phys, address);
+      ut::expect((!pte || !pte->is_valid()) && !target->find_vma(address) && Pfa::page_ref_get(original) == 0);
+    }
+    if (fork) {
       const auto *parent_pte = Tables::get_user_pte(target->pgd_phys, address);
       const auto *child_pte = Tables::get_user_pte(clone->pgd_phys, address);
       const bool shared = parent_pte && child_pte && parent_pte->get_phys_addr() == original &&
@@ -172,9 +194,20 @@ struct UserPageLeases {
       ut::expect(parent_pte->is_writable() && !parent_pte->is_cow());
       ut::expect(*reinterpret_cast<const u8 *>(phys_to_virt(private_page)) == private_byte);
       ut::expect(memory_hash(phys_to_virt(original), page_size) == expected);
+    } else if (write) {
+      // Admission must reject the missing suffix before changing the surviving prefix.
+      constexpr u8 retry[] = {payload_byte, original_byte};
+      u8 observed[sizeof(retry)]{};
+      ut::expect(target->copy_to_user(address - 1, retry, sizeof(retry)) == sizeof(retry));
+      ut::expect(target->copy_from_user(observed, address - 1, 1) == 0 && observed[0] == original_byte);
+      smp_require(target->add_vma(address, address + page_size, flags));
+      ut::expect(target->copy_to_user(address - 1, retry, sizeof(retry)) == 0);
+      const auto *restored = Tables::get_user_pte(target->pgd_phys, address);
+      ut::expect(restored && restored->is_valid() && restored->is_writable() &&
+                 Pfa::page_ref_get(restored->get_phys_addr()) == 1);
+      ut::expect(target->copy_from_user(observed, address - 1, sizeof(observed)) == 0 && observed[0] == retry[0] &&
+                 observed[1] == retry[1]);
     } else {
-      const auto *pte = Tables::get_user_pte(target->pgd_phys, address);
-      ut::expect((!pte || !pte->is_valid()) && !target->find_vma(address) && Pfa::page_ref_get(original) == 0);
       ut::expect(memory_hash(reinterpret_cast<VirtAddr>(buffer), page_size) == expected);
       ut::expect(target->copy_from_user(buffer, address, page_size) == page_size);
       bool zeroed = true;
@@ -237,6 +270,8 @@ long control_leases_smp(long op, long arg1, [[maybe_unused]] long arg2) {
 extern "C" void moss_validation_user_page(PhysAddr root, VirtAddr address, PhysAddr page, bool write) noexcept {
   if (user_page_leases) {
     user_page_leases->borrowed(root, address, page, write);
+  } else if (arch::get_current_cpu_id() == 0) {
+    observe_io_page(root, address, write);
   }
 }
 

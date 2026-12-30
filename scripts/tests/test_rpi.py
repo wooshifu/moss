@@ -233,7 +233,30 @@ with uart(sys.argv[1]) as fd:
         os.close(slave)
 
 
-def validation_stream(workload, *, failed=False):
+@pytest.mark.parametrize(
+    "workload",
+    [
+        "mm.concurrent",
+        "mm.permissions",
+        "mm.transactions",
+        "storage",
+        "users",
+        "users.busybox",
+        "users.exec",
+        "users.libc",
+        "users.sysinfo",
+        "users.timers",
+    ],
+)
+def test_validate_selects_noninteractive_suite(monkeypatch, workload):
+    selected = []
+    monkeypatch.setattr(sys, "argv", ["rpi.py", "validate", "--dtb", "firmware.dtb", "--workload", workload])
+    monkeypatch.setattr(rpi, "validate", lambda args: selected.append(args.workload))
+    assert rpi.main() == 0
+    assert selected == [workload]
+
+
+def validation_stream(workload, scenario):
     records = []
 
     def emit(event, **fields):
@@ -242,19 +265,22 @@ def validation_stream(workload, *, failed=False):
     # Four physical A53 cores and 948 MiB match the recorded Pi firmware DTB;
     # page count stays below that allocation, as required by Protocol.
     emit("ready", detected_cpus=4, online_mask=15, work_mask=15, ram_bytes=948 * 2**20, managed_pages=200000)
-    for name in CATALOG[workload]:
+    cases = CATALOG[workload]
+    for name in cases:
         emit("catalog", case=name)
     emit("worker", cpu=0, affinity=1)
-    for name in CATALOG[workload]:
+    failed = scenario == "assertion"
+    executed = cases[:1] if failed else cases
+    if scenario == "missing_last":
+        executed = cases[:-1]
+    for name in executed:
         emit("case_start", case=name)
         emit("case_end", case=name, passed=int(not failed), failed=int(failed))
-        if failed:
-            break
-    emit("end", completed=1 if failed else len(CATALOG[workload]), selected=len(CATALOG[workload]), failed=int(failed))
+    emit("end", completed=len(executed), selected=len(cases), failed=int(failed))
     return b"".join(b"@@MOSS " + json.dumps(record).encode() + b"\r\n" for record in records)
 
 
-@pytest.mark.parametrize("workload", ["users.frame", "scheduler", "vfs", "users.vm"])
+@pytest.mark.parametrize("workload", rpi.VALIDATION_WORKLOADS)
 @pytest.mark.parametrize(
     "scenario,status,observed",
     [
@@ -262,6 +288,7 @@ def validation_stream(workload, *, failed=False):
         ("assertion", "failed", "assertion"),
         ("text", "error", "startup_timeout"),
         ("incomplete", "error", "guest_timeout"),
+        ("missing_last", "error", "infrastructure: missing cases"),
         ("panic", "error", "unexpected_kernel_panic"),
         ("wrong_workload", "error", "infrastructure:"),
         ("after_end", "error", "infrastructure:"),
@@ -270,7 +297,7 @@ def validation_stream(workload, *, failed=False):
 )
 def test_hardware_collector_requires_complete_protocol(tmp_path, workload, scenario, status, observed):
     master, slave = pty.openpty()
-    serial = validation_stream(workload, failed=scenario == "assertion")
+    serial = validation_stream(workload, scenario)
     if scenario == "text":
         serial = b"PASS all tests passed\r\n"
     elif scenario == "incomplete":
@@ -280,7 +307,7 @@ def test_hardware_collector_requires_complete_protocol(tmp_path, workload, scena
     elif scenario == "wrong_workload":
         # Rejection is immediate at ready. Do not leave a PTY writer blocked
         # on a full catalog after the collector has correctly stopped reading.
-        serial = serial.splitlines(keepends=True)[0].replace(workload.encode(), b"users.ipc")
+        serial = serial.splitlines(keepends=True)[0].replace(workload.encode(), b"users.signals")
     elif scenario == "after_end":
         serial += serial.splitlines(keepends=True)[0]
     elif scenario == "partial_after_end":
@@ -307,12 +334,14 @@ def test_hardware_collector_requires_complete_protocol(tmp_path, workload, scena
             assert serial.startswith(log.read_bytes()) and log.stat().st_size > 0
         else:
             assert log.read_bytes() == serial
-        if scenario == "assertion":
-            assert [case["status"] for case in result["cases"]] == ["failed"] + ["not_run"] * (
-                len(CATALOG[workload]) - 1
-            )
+        assert [case["name"] for case in result["cases"]] == CATALOG[workload]
+        statuses = [case["status"] for case in result["cases"]]
+        if scenario == "missing_last":
+            assert statuses == ["passed"] * (len(CATALOG[workload]) - 1) + ["not_run"]
+        elif scenario == "assertion":
+            assert statuses == ["failed"] + ["not_run"] * (len(CATALOG[workload]) - 1)
         elif scenario in ("text", "panic"):
-            assert all(case["status"] == "not_run" for case in result["cases"])
+            assert statuses == ["not_run"] * len(CATALOG[workload])
     finally:
         os.close(master)
         os.close(slave)
@@ -346,14 +375,15 @@ def artifact_manifest(tmp_path):
     return manifest
 
 
-def test_validation_deploys_only_matched_snapshot_and_preserves_failure(tmp_path, monkeypatch):
+@pytest.mark.parametrize("workload", rpi.VALIDATION_WORKLOADS)
+def test_validation_deploys_only_matched_snapshot_and_preserves_failure(tmp_path, monkeypatch, workload):
     manifest = artifact_manifest(tmp_path)
     original = manifest.read_bytes()
     args = argparse.Namespace(
         manifest=manifest,
         output=tmp_path / "run",
         dtb=tmp_path / "firmware.dtb",
-        workload="users.frame",
+        workload=workload,
         startup_timeout=30,
         case_timeout=30,
         timeout=60,
@@ -370,7 +400,7 @@ def test_validation_deploys_only_matched_snapshot_and_preserves_failure(tmp_path
         assert snapshot.validation_provenance() == dict(
             Artifacts.load(manifest).validation_provenance(), schema_version=1
         )
-        assert "moss.validation=users.frame" in bootargs and "moss.memory=948" in bootargs
+        assert f"moss.validation={workload}" in bootargs.split() and "moss.memory=948" in bootargs
         assert state.cpus == 4
         # A transfer failure must leave finalized evidence and no passing cases.
         raise RuntimeError("readback differs")
@@ -378,12 +408,17 @@ def test_validation_deploys_only_matched_snapshot_and_preserves_failure(tmp_path
     monkeypatch.setattr(rpi, "deploy", deploy)
     with pytest.raises(RuntimeError, match="readback differs"):
         rpi.validate(args)
-    report = json.loads((args.output / "validation-result.json").read_text())
+    result = args.output / "validation-result.json"
+    saved = result.read_bytes()
+    report = json.loads(saved)
     assert report["finalized"] and report["status"] == "error"
+    assert report["observed"] == "deployment: readback differs"
+    assert [case["name"] for case in report["cases"]] == CATALOG[workload]
     assert all(case["status"] == "not_run" for case in report["cases"])
     assert manifest.read_bytes() == original
     with pytest.raises(FileExistsError):
         rpi.validate(args)
+    assert result.read_bytes() == saved
 
 
 @pytest.mark.parametrize("bootargs", ["", "moss.validation=users.frame moss.cpus=4 moss.memory=948"])

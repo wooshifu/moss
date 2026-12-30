@@ -418,23 +418,40 @@ long signal_control(long op, long arg1, long arg2) {
     return __atomic_load_n(&console_reader_at_gap, __ATOMIC_ACQUIRE) == 1 ? 1 : 0;
   }
 #endif
-  if (op == 39 && ut::same_id(selection, "users.signals") &&
-      (ut::same_id(active_case, "pipe_interrupted") || ut::same_id(active_case, "pipe_restarted") ||
-       ut::same_id(active_case, "pipe_noninterrupting_signals") || ut::same_id(active_case, "console_interrupted") ||
-       ut::same_id(active_case, "console_partial_interrupt") || ut::same_id(active_case, "console_restarted"))) {
+  if (op == 39) {
+    const bool readers = ut::same_id(active_case, "pipe_multi_reader");
+    const bool child_wait = readers || ut::same_id(active_case, "pipe_atomic_write");
+    const bool pipe_wait =
+        ut::same_id(selection, "users") && (child_wait || ut::same_id(active_case, "pipe_waits_for_writer") ||
+                                            ut::same_id(active_case, "pipe_waits_for_reader"));
+    const bool signal_wait =
+        ut::same_id(selection, "users.signals") &&
+        (ut::same_id(active_case, "pipe_sigpipe") || ut::same_id(active_case, "pipe_interrupted") ||
+         ut::same_id(active_case, "pipe_restarted") || ut::same_id(active_case, "pipe_noninterrupting_signals") ||
+         ut::same_id(active_case, "console_interrupted") || ut::same_id(active_case, "console_partial_interrupt") ||
+         ut::same_id(active_case, "console_restarted"));
+    if (!pipe_wait && !signal_wait) {
+      invalid_control();
+    }
     if (arg1 == 0 && arg2 == 0) {
       return 1; // The production image's weak hook still returns ENOSYS.
     }
     auto caller = process::current_process();
-    if (!caller || arg1 != static_cast<long>(caller->parent_pid()) || arg2 < 0 || arg2 >= vfs::MAX_FDS) {
+    if (!caller || arg1 <= 0 || arg1 > MAX_PROCESS_ID || arg2 < 0 || arg2 >= vfs::MAX_FDS) {
       return -1;
     }
-    auto parent = process::g_process_manager->find_process(caller->parent_pid());
-    auto *thread = parent ? parent->get_main_thread() : nullptr;
+    auto peer = process::g_process_manager->find_process(static_cast<ProcessId>(arg1));
+    if (!peer || (child_wait ? peer->parent_pid() != caller->pid() : peer->pid() != caller->parent_pid())) {
+      return -1;
+    }
+    auto *thread = peer->get_main_thread();
     if (!thread) {
       return -1;
     }
     containers::LockGuard<containers::IrqSpinLock> guard(thread->sleep_lock);
+    if (thread->state == process::ProcessState::Terminated || thread->state == process::ProcessState::Zombie) {
+      return -1;
+    }
     bool require_sleep = true;
 #if defined(MOSS_ARCH_RISCV64)
     // RV64 still polls console RX; its active read frame is the readiness boundary.
@@ -447,8 +464,14 @@ long signal_control(long op, long arg1, long arg2) {
     }
     // Do not mistake the parent's preparation nanosleep for the intended I/O.
     auto *frame = thread->trap_frame;
-    return frame && (frame->syscall_number() == 32 || frame->syscall_number() == 33) &&
-           frame->argument(0) == static_cast<u64>(arg2);
+    if (!frame || frame->argument(0) != static_cast<u64>(arg2)) {
+      return 0;
+    }
+    const auto number = frame->syscall_number();
+    if (pipe_wait) {
+      return number == ((readers || ut::same_id(active_case, "pipe_waits_for_writer")) ? 32U : 33U);
+    }
+    return number == 32 || number == 33;
   }
   invalid_control();
 }

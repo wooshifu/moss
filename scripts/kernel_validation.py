@@ -49,6 +49,8 @@ CATALOG = {
         "surface_edges",
     ],
     "resources": ["cpu_memory"],
+    "storage": ["sdhost"],
+    "storage.virtio": ["sector_io"],
     "mm": [
         "runtime_memory_ranges",
         "initialization_publication",
@@ -159,7 +161,15 @@ CATALOG = {
     "vfs.smp": ["shared_references"],
     "interrupts.smp": ["irq_context_retirement"],
     "mm.lifetime": ["held_readers", "hardware_root", "kernel_root"],
-    "mm.concurrent": ["cow_fault", "demand_fault", "fault_unmap", "fault_fork", "fork_unmap"],
+    "mm.concurrent": [
+        "cow_fault",
+        "demand_fault",
+        "fault_unmap",
+        "fault_fork",
+        "fork_unmap",
+        "active_fork_unmap",
+        "cow_oom_retry",
+    ],
     "mm.uaccess": ["copy_unmap", "copy_fork"],
     "mm.tlb_broadcast": [
         "local_remap",
@@ -225,6 +235,7 @@ CATALOG = {
         "wake_and_migrate_edges",
         "scheduler_state_matrix",
         "cfs_tree_internal_edges",
+        "runqueue_ownership",
     ],
     "process": ["heap_rollback", "edges"],
     "users": [
@@ -242,6 +253,8 @@ CATALOG = {
         "mmap_heap_rollback",
         "fork_process_allocation_rollback",
         "fork_metadata_allocation_rollback",
+        "pipe_atomic_write",
+        "pipe_multi_reader",
     ],
     "users.vm": [
         "private_cow",
@@ -249,6 +262,9 @@ CATALOG = {
         "access_permissions",
         "brk_lifecycle",
         "instruction_publication",
+        "fork_inheritance",
+        "partial_unmap",
+        "shared_anonymous",
         "kernel_text",
         "kernel_rodata",
         "kernel_data",
@@ -368,6 +384,7 @@ CATALOG = {
         "code_revocation",
         "code_service_survival",
         "sched_profile",
+        "queued_reply_exit",
     ],
     "users.signals": [
         "basic_handler",
@@ -405,6 +422,7 @@ CATALOG = {
         "console_partial_interrupt",
         "console_restarted",
         "console_multi_reader",
+        "group_signal_wait",
     ],
     "users.console_irq": ["irq_before_registration"],
     "users.simd_fault": ["isolation"],  # Explicit x86 acceptance; TCG may not deliver #XM.
@@ -417,6 +435,7 @@ CATALOG = {
         "cow_clone_permissions",
         "fault_backing_and_cow_contents",
         "vma_boundaries",
+        "stale_cow_vma_permissions",
     ],
     "mm.transactions": [
         "user_copy_version",
@@ -431,6 +450,7 @@ CATALOG = {
         "vma_heap_rollback",
         "asid_leases",
         "unmap_reclaims_tables",
+        "pte_ppn_roundtrip",
     ],
     "self": ["accounting_registration", "registry_limits", "cleanup_guards", "heap_bounds"],
     "self.fail": ["intentional_assertion", "not_run"],
@@ -456,15 +476,14 @@ CATALOG = {
         )
     },
 }
-# Global periodic scanning now checks CPU0 ownership;
-# older catalogs do not prove this contract and are not matching baselines.
-CATALOG_VERSION = 93
+# Use elapsed time for virtio block polling and retain flush failure diagnostics.
+CATALOG_VERSION = 119
 FUNCTIONAL = [
     "drivers",
+    "storage",
     "resources",
     "fdt",
     "internals",
-    "irqchip",
     "page_table",
     "syscall_contracts",
     "mm",
@@ -501,12 +520,14 @@ BENCHMARKS = [name for name in CATALOG if name.startswith("bench.")]
 TLB_JOIN = ["mm.tlb_join.request_first", "mm.tlb_join.cpu_first"]
 
 
-def functional_workloads(arch: str) -> list[str]:
-    """Select only workloads supported by each architecture's interrupt path."""
+def functional_workloads(arch: str, machine: str | None = None) -> list[str]:
+    """Select workloads supported by the architecture and QEMU machine."""
     return [
         *FUNCTIONAL,
+        *(["irqchip"] if arch == "ARM64" else []),
         *(["users.console_irq"] if arch in ("ARM64", "X64") else []),
         *(TLB_JOIN if arch in ("X64", "RISCV64") else []),
+        *(["storage.virtio"] if supports_virtio_disks(arch, machine) else []),
     ]
 
 
@@ -592,6 +613,12 @@ class Protocol:
     ):
         self.workload = workload
         self.expected = CATALOG[workload]
+        self.expected_outcome = {
+            "self.fail": "assertion",
+            "self.panic": "panic",
+            "self.fault": "fault",
+            "self.timeout": "timeout",
+        }.get(workload, "pass")
         self.cpus, self.memory_mib = cpus, memory_mib
         self.warmup, self.samples = warmup, samples
         self.stability = stability
@@ -790,12 +817,7 @@ class Protocol:
     def outcome(self, termination: str | None, reason: str | None, serial: bytes) -> tuple[str, str]:
         if reason == "cancelled":
             return "error", "cancelled"
-        expected = {
-            "self.fail": "assertion",
-            "self.panic": "panic",
-            "self.fault": "fault",
-            "self.timeout": "timeout",
-        }.get(self.workload, "pass")
+        expected = self.expected_outcome
         panic_lines = [line for line in serial.splitlines() if b"[P]" in line or b"KERNEL PANIC:" in line]
         if expected != "fault" and any(b"validation intentional panic" not in line for line in panic_lines):
             return "error", "unexpected_kernel_panic"
@@ -868,6 +890,33 @@ def pin_vcpus(path: Path, process: subprocess.Popen, host_cpus: list[int], deadl
             bindings.append(dict(cpu=index, thread_id=tid, host_cpu=host_cpus[index]))
         command("cont")
         return bindings
+
+
+def supports_virtio_disks(arch: str, machine: str | None) -> bool:
+    return arch in ("ARM64", "RISCV64") and (machine or "virt").split(",")[0] == "virt"
+
+
+def virtio_disks(directory: Path, args: list[str]) -> dict[Path, bytes]:
+    def sector(seed: int) -> bytes:
+        return bytes((seed + offset) & 255 for offset in range(512))
+
+    args += ["-global", "virtio-mmio.force-legacy=false"]
+    expected = {}
+    for name, seed, readonly in (("writable", 0x20, "off"), ("protected", 0x40, "on")):
+        path = directory / f"{name}.raw"
+        sectors = [sector(seed + i) for i in range(8)]
+        with path.open("xb") as disk:
+            disk.write(b"".join(sectors))
+        if readonly == "off":
+            sectors[3] = sector(0x90)
+        expected[path] = b"".join(sectors)
+        args += [
+            "-drive",
+            f"if=none,id={name},format=raw,readonly={readonly},file={str(path).replace(',', ',,')}",
+            "-device",
+            f"virtio-blk-device,drive={name}",
+        ]
+    return expected
 
 
 def run_guest(cfg: Artifacts, workload: str, directory: Path, settings: dict, iterations: int) -> dict:
@@ -966,6 +1015,7 @@ def run_guest(cfg: Artifacts, workload: str, directory: Path, settings: dict, it
             process.stdin.flush()
 
     try:
+        disks = virtio_disks(directory, args) if workload == "storage.virtio" else {}
         # Keep control endpoints private to this guest, including diagnostics.
         qmp_directory = tempfile.TemporaryDirectory(prefix="moss-qmp-")
         sockets = Path(qmp_directory.name)
@@ -1188,6 +1238,14 @@ def run_guest(cfg: Artifacts, workload: str, directory: Path, settings: dict, it
         if not reason and settings.get("stability") and not state.failed and stability_release_seconds is None:
             reason = "infrastructure: stability guest completed without host release"
     status, observed = state.outcome(termination, reason, serial)
+    if status == "passed" and workload == "storage.virtio":
+        try:
+            for path, expected in disks.items():
+                if path.read_bytes() != expected:
+                    status, observed = "failed", f"unexpected disk contents in {path.name}"
+                    break
+        except OSError as error:
+            status, observed = "error", f"infrastructure: {error}"
     cases = list(state.cases)
     for name in state.expected[len(cases) :]:
         cases.append({"name": name, "status": "error" if name == state.active else "not_run", "reason": observed})
@@ -1198,7 +1256,7 @@ def run_guest(cfg: Artifacts, workload: str, directory: Path, settings: dict, it
         "version": 1,
         "status": status,
         "observed": observed,
-        "expected": {"self.fail": "assertion", "self.panic": "panic", "self.timeout": "timeout"}.get(workload, "pass"),
+        "expected": state.expected_outcome,
         "cases": cases,
         "ready": state.ready,
         "worker": state.worker,
@@ -1495,7 +1553,11 @@ def run(
         raise typer.BadParameter("deadlines must be positive")
     cfg = Artifacts.load(manifest)
     if workload is None and not (benchmark or selftest or stability):
-        selected = functional_workloads(cfg.arch)
+        selected = functional_workloads(cfg.arch, machine)
+    if "storage.virtio" in selected and not supports_virtio_disks(cfg.arch, machine):
+        raise typer.BadParameter("storage.virtio requires an ARM64 or RISCV64 virt machine")
+    if "irqchip" in selected and cfg.arch != "ARM64":
+        raise typer.BadParameter("irqchip requires ARM64 interrupt controllers")
     if "users.console_irq" in selected and cfg.arch not in ("ARM64", "X64"):
         raise typer.BadParameter("users.console_irq requires ARM64 or x64 interrupt-driven console")
     if any(name in TLB_JOIN for name in selected):

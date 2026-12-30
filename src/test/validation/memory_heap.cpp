@@ -254,8 +254,7 @@ void heap_reuse() {
   ut::expect(Heap::get_heap_stats().allocated_bytes == before);
 }
 void heap_exhaustion() {
-  // 128 pointers track up to 8 MiB in 64 KiB chunks, then the fixture tests
-  // smaller remainder allocations. These bound bookkeeping and stack usage.
+  // 128 pointers cover the 8 MiB arena in 64 KiB chunks without allocating bookkeeping.
   using Heap = mm::RuntimeHeapAllocator;
   constexpr usize chunk_size = static_cast<const usize>(64 * 1024);
   void *owned[128]{};
@@ -314,16 +313,31 @@ void heap_exhaustion() {
       bytes[i] = static_cast<u8>(count);
     }
   }
-  ut::expect(exhausted && count > 0);
   ut::expect(Heap::get_heap_end() == moss::abi::linker::heap_end());
   ut::expect(!Heap::expand_heap(page_size));
   layout.verify();
-  while (count) {
+  auto release_last = [&] {
     auto *bytes = static_cast<volatile u8 *>(owned[count - 1]);
     for (usize i = 0; i < chunk_size; ++i) {
       valid = valid && bytes[i] == static_cast<u8>(count);
     }
-    ut::expect(static_cast<bool>(Heap::deallocate(owned[--count], chunk_size)));
+    return ut::expect(Heap::deallocate(owned[--count], chunk_size).has_value());
+  };
+  // Retry the failed request with only one chunk released and all other patterns still live.
+  const auto full = Heap::get_heap_stats().allocated_bytes;
+  if (ut::expect(exhausted && count > 1) && release_last()) {
+    auto retry = Heap::allocate(chunk_size);
+    if (ut::expect(retry.has_value())) {
+      auto *bytes = static_cast<volatile u8 *>(*retry);
+      bytes[0] = 0xa5;
+      bytes[chunk_size - 1] = 0x5a;
+      ut::expect(Heap::get_heap_stats().allocated_bytes == full);
+      ut::expect(bytes[0] == 0xa5 && bytes[chunk_size - 1] == 0x5a);
+      ut::expect(Heap::deallocate(*retry, chunk_size).has_value());
+    }
+  }
+  while (count) {
+    release_last();
   }
   for (usize i = 0; i < page_size / sizeof(u64); ++i) {
     valid = valid && page[i] == (0x123456789abcdef0ULL ^ i);

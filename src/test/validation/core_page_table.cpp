@@ -36,14 +36,6 @@ auto new_table() -> mm::PageTable * {
   return table;
 }
 
-auto new_page() -> PhysAddr {
-  auto page = mm::allocate_pages(0);
-  if (!ut::expect(static_cast<bool>(page))) {
-    return 0;
-  }
-  return *page;
-}
-
 struct UserTree {
   PhysAddr root_pa = 0;
   PhysAddr leaf_pa = 0;
@@ -57,30 +49,28 @@ auto build_tree(VirtAddr va, bool with_block) -> UserTree {
     return tree;
   }
   tree.root_pa = Tables::get_physical_address(root);
-  auto *pud = new_table();
-  auto *pmd = new_table();
-  if (!pud || !pmd) {
-    return tree;
-  }
-  root->entries[0].set_table(Tables::get_physical_address(pud), true);
-  const auto pud_index = (va >> 30) & 511;
-  const auto pmd_index = (va >> 21) & 511;
-  const auto pte_index = (va >> 12) & 511;
   if (with_block) {
-    pud->entries[pud_index].set_block(0x100000, mm::page_perms::USER_RW);
+    // Only the unsupported intermediate block needs a hand-built path.
+    auto *pud = new_table();
+    if (!pud) {
+      Tables::free_user_page_tables(tree.root_pa);
+      return {};
+    }
+    const auto indices = mm::break_virtual_address(va);
+    root->entries[indices.pgd_index].set_table(Tables::get_physical_address(pud), true);
+    pud->entries[indices.pud_index].set_block(1ULL << 30, mm::page_perms::USER_RW);
     return tree;
   }
-  pud->entries[pud_index].set_table(Tables::get_physical_address(pmd), true);
-  auto *pte = new_table();
-  if (!pte) {
-    return tree;
+  auto page = mm::allocate_pages(0);
+  if (!ut::expect(page.has_value()) ||
+      !ut::expect(Tables::map_user_page(tree.root_pa, va, *page, mm::page_perms::USER_RW).has_value())) {
+    if (page) {
+      ut::expect(mm::free_pages(*page, 0).has_value());
+    }
+    Tables::free_user_page_tables(tree.root_pa);
+    return {};
   }
-  pmd->entries[pmd_index].set_table(Tables::get_physical_address(pte), true);
-  tree.leaf_pa = new_page();
-  if (!tree.leaf_pa) {
-    return tree;
-  }
-  pte->entries[pte_index].set_page(tree.leaf_pa, mm::page_perms::USER_RW);
+  tree.leaf_pa = *page;
   return tree;
 }
 
@@ -127,11 +117,13 @@ void invalid_paths() {
 }
 
 void free_tree_paths() {
+  const auto before = mm::PageFrameAllocator::get_memory_stats().free_pages;
   const auto tree = build_tree(process::user_layout::CODE_BASE, false);
   if (!ut::expect(tree.root_pa != 0 && tree.leaf_pa != 0)) {
     return;
   }
-  ut::expect(Tables::get_user_pte(tree.root_pa, tree.va) != nullptr);
+  const auto *entry = Tables::get_user_pte(tree.root_pa, tree.va);
+  ut::expect(entry && entry->is_valid() && entry->get_phys_addr() == tree.leaf_pa);
   ut::expect(Tables::resident_user_pages(tree.root_pa) == 1);
   Tables::free_user_page_tables(tree.root_pa);
 
@@ -139,7 +131,9 @@ void free_tree_paths() {
   if (!ut::expect(blocked.root_pa != 0)) {
     return;
   }
+  ut::expect(Tables::resident_user_pages(blocked.root_pa) > 1);
   Tables::free_user_page_tables(blocked.root_pa);
+  ut::expect(mm::PageFrameAllocator::get_memory_stats().free_pages == before);
 }
 
 void clone_paths() {
@@ -213,12 +207,6 @@ void fault_paths() {
   ut::expect(!mm::resolve_user_demand_fault(context, fault + moss::kernel::PAGE_SIZE, mm::UserFaultAccess::Read));
   context.flags = vma_read;
   ut::expect(!mm::resolve_user_demand_fault(context, fault + moss::kernel::PAGE_SIZE, mm::UserFaultAccess::Read));
-  {
-    PagePressure pressure;
-    if (ut::expect(pressure.acquire(0))) {
-      ut::expect(!mm::resolve_user_demand_fault(context, fault + moss::kernel::PAGE_SIZE, mm::UserFaultAccess::Read));
-    }
-  }
   Tables::free_user_page_tables(root_pa);
 
   auto cow_root = build_tree(fault, false);
@@ -267,7 +255,8 @@ void mapping_edges() {
   if (!ut::expect(static_cast<bool>(spare) && static_cast<bool>(spare_two))) {
     return;
   }
-  const VirtAddr spare_va = KERNEL_BASE + (100ULL << 39) + (7ULL << 30) + (9ULL << 21) + (11ULL << 12);
+  // Keep each probe in a distinct canonical root slot beyond the 4 GiB direct map, including on Sv39.
+  const VirtAddr spare_va = KERNEL_BASE + (8ULL << KernelPermissions{}.root_shift) + (9ULL << 21) + (11ULL << 12);
   ut::expect(!Tables::map_page(spare_va, *spare, mm::page_perms::USER_RW));
   ut::expect(Tables::map_page(spare_va, *spare, mm::page_perms::KERNEL_RW).has_value());
   const auto mapped = Tables::query_page(spare_va);
@@ -278,7 +267,8 @@ void mapping_edges() {
   ut::expect(!Tables::unmap_page(spare_va).has_value());
 
   ut::expect(Tables::map_region(spare_va + moss::kernel::PAGE_SIZE * 2, 0, 0, mm::page_perms::KERNEL_RW).has_value());
-  ut::expect(Tables::map_region(spare_va + moss::kernel::PAGE_SIZE * 2, *spare_two, moss::kernel::PAGE_SIZE * 2, mm::page_perms::KERNEL_RW)
+  ut::expect(Tables::map_region(spare_va + moss::kernel::PAGE_SIZE * 2, *spare_two, moss::kernel::PAGE_SIZE * 2,
+                                mm::page_perms::KERNEL_RW)
                  .has_value());
   ut::expect(Tables::query_page(spare_va + moss::kernel::PAGE_SIZE * 2).mapped);
   ut::expect(Tables::query_page(spare_va + moss::kernel::PAGE_SIZE * 3).mapped);
@@ -290,7 +280,7 @@ void mapping_edges() {
   // Low physical addresses are live kernel mappings on x64, so probe the
   // unmapped spare range instead of unmapping boot identity pages.
   const auto block_unmap = Tables::unmap_page(spare_va + (1ULL << 30));
-  const auto absent_unmap = Tables::unmap_page(spare_va + (1ULL << 39));
+  const auto absent_unmap = Tables::unmap_page(spare_va + (2ULL << KernelPermissions{}.root_shift));
   ut::expect(!block_unmap.has_value() && !absent_unmap.has_value());
   ut::expect(true);
 }
@@ -316,7 +306,13 @@ void allocation_failures() {
     Tables::free_user_page_tables(destination_pa);
     return;
   }
-  const VirtAddr spare_va = KERNEL_BASE + (200ULL << 39) + (3ULL << 30) + (5ULL << 21) + (7ULL << 12);
+  const VirtAddr spare_va = KERNEL_BASE + (16ULL << KernelPermissions{}.root_shift) + (5ULL << 21) + (7ULL << 12);
+  // The adjacent private page needs a frame but shares the existing leaf table.
+  mm::UserFaultContext context{};
+  context.root = source.root_pa;
+  context.flags = process::vma_flags::READ;
+  context.start = source.va + page_size;
+  const auto free_before = mm::PageFrameAllocator::get_memory_stats().free_pages;
   {
     PagePressure pressure;
     if (ut::expect(pressure.acquire(0))) {
@@ -325,8 +321,17 @@ void allocation_failures() {
       ut::expect(!Tables::map_page(spare_va, *spare, mm::page_perms::KERNEL_RW));
       ut::expect(!Tables::map_user_page(source.root_pa, process::user_layout::CODE_BASE + (1ULL << 30), *spare,
                                         mm::page_perms::USER_RW));
+      ut::expect(!mm::resolve_user_demand_fault(context, context.start, mm::UserFaultAccess::Read));
+      const auto *pte = Tables::get_user_pte(context.root, context.start);
+      ut::expect(pte && !pte->is_valid());
+      ut::expect(mm::PageFrameAllocator::get_memory_stats().free_pages == 0);
     }
   }
+  ut::expect(mm::PageFrameAllocator::get_memory_stats().free_pages == free_before);
+  ut::expect(mm::resolve_user_demand_fault(context, context.start, mm::UserFaultAccess::Read));
+  const auto *pte = Tables::get_user_pte(context.root, context.start);
+  ut::expect(pte && pte->is_valid() && !pte->is_shared() && !pte->is_writable());
+  ut::expect(mm::PageFrameAllocator::get_memory_stats().free_pages + 1 == free_before);
   ut::expect(Tables::map_page(spare_va, *spare, mm::page_perms::KERNEL_RW).has_value());
   ut::expect(Tables::unmap_page(spare_va).has_value());
   ut::expect(mm::free_pages(*spare, 0).has_value());
@@ -339,7 +344,7 @@ void allocation_edges() {
   if (!ut::expect(static_cast<bool>(page))) {
     return;
   }
-  const VirtAddr base = KERNEL_BASE + (300ULL << 39) + (7ULL << 30) + (11ULL << 21);
+  const VirtAddr base = KERNEL_BASE + (24ULL << KernelPermissions{}.root_shift) + (11ULL << 21);
   const auto mapped = Tables::map_page(base, *page, mm::page_perms::KERNEL_RW);
   ut::expect(static_cast<bool>(mapped));
   if (mapped) {
@@ -359,27 +364,70 @@ void allocation_edges() {
 }
 
 void block_mapping_paths() {
-  const VirtAddr addresses[] = {0,
-                                0x1000,
-                                0x200000,
-                                0x40000000,
-                                0x80000000,
-                                0xC0000000,
-                                KERNEL_BASE + (1ULL << 39),
-                                KERNEL_BASE + (1ULL << 39) + (1ULL << 30)};
-  for (const auto address : addresses) {
-    const auto info = Tables::query_page(address);
-    (void)info;
+#if defined(MOSS_ARCH_RISCV64)
+  // Detached descriptors exercise PPN[43:0] in PTE[53:10] even above installed RAM.
+  constexpr PhysAddr block_size = 1ULL << 21;
+  constexpr PhysAddr blocks[] = {0, (1ULL << 32) - block_size, 1ULL << 32, (1ULL << 56) - block_size};
+  for (const auto block : blocks) {
+    mm::PageTableEntry entry;
+    entry.set_block(block, mm::page_perms::USER_RX);
+    ut::expect(entry.raw == ((mm::addr_to_page(block) << 10) | mm::page_perms::USER_RX));
+    ut::expect(entry.is_block() && entry.get_phys_addr() == block);
+
+    const auto last_page = block + block_size - page_size;
+    const auto ppn = mm::addr_to_page(last_page) << 10;
+    entry.set_table(last_page, true);
+    ut::expect(entry.raw == (ppn | mm::page_attr::VALID));
+    ut::expect(entry.is_table() && entry.get_phys_addr() == last_page);
+    entry.set_page(last_page, mm::page_perms::USER_RO | mm::page_attr::SW_COW);
+    ut::expect(entry.raw == (ppn | mm::page_perms::USER_RO | mm::page_attr::SW_COW));
+    ut::expect(entry.is_cow() && !entry.is_writable() && entry.get_phys_addr() == last_page);
   }
-  (void)Tables::unmap_page(0x200000);
-  (void)Tables::unmap_page(0x100000000ULL);
+#endif
+  // ARM64's high direct map lives in a separate root. Probe only a confirmed block.
+  const VirtAddr base = arch::is_arm64 ? 0 : KERNEL_DIRECT_MAP_BASE;
+  constexpr VirtAddr offsets[] = {0, 0x1000, 0x200000, 0x40000000, 0x80000000, 0xC0000000};
+  bool checked_block = false;
+  for (const auto offset : offsets) {
+    const auto address = base + offset;
+    const auto block = Tables::query_page(address);
+    if (!block.mapped || block.phys_addr != offset || (block.level != 1 && block.level != 2)) {
+      continue;
+    }
+    const auto rejected = Tables::unmap_page(address);
+    ut::expect(!rejected && rejected.error() == ErrorCode::NotSupported);
+    const auto after = Tables::query_page(address);
+    ut::expect(after.mapped && after.level == block.level && after.phys_addr == offset);
+    checked_block = true;
+    break;
+  }
+  ut::expect(checked_block);
+
+  if (ut::expect(!Tables::query_page(Tables::KERNEL_IDENTITY_END).mapped)) {
+    const auto absent = Tables::unmap_page(Tables::KERNEL_IDENTITY_END);
+    ut::expect(!absent && absent.error() == ErrorCode::NotFound);
+  }
+  const auto root_span = 1ULL << KernelPermissions{}.root_shift;
   const auto blocked = build_tree(process::user_layout::CODE_BASE, true);
   if (ut::expect(blocked.root_pa != 0)) {
-    ut::expect(Tables::get_user_pte(blocked.root_pa, process::user_layout::CODE_BASE) == nullptr);
-    Tables::unmap_user_page(blocked.root_pa, process::user_layout::CODE_BASE);
+    ut::expect(Tables::get_user_pte(blocked.root_pa, blocked.va) == nullptr);
+    Tables::unmap_user_page(blocked.root_pa, blocked.va);
+    const auto block_pages = root_span / mm::PageTable::ENTRIES_PER_TABLE / page_size;
+    ut::expect(Tables::resident_user_pages(blocked.root_pa) == block_pages);
     Tables::free_user_page_tables(blocked.root_pa);
   }
-  ut::expect(true);
+
+  // Even 0x200000 can be a live 4 KiB kernel text page when permissions split a block.
+  for (const auto offset : offsets) {
+    const auto info = Tables::query_page(offset);
+    ut::expect(info.mapped && info.phys_addr == offset);
+  }
+  const VirtAddr high_offsets[] = {root_span, root_span + (1ULL << 30)};
+  for (const auto offset : high_offsets) {
+    const auto info = Tables::query_page(KERNEL_BASE + offset);
+    // Only Sv39's next two root slots still fall within the 4 GiB direct map.
+    ut::expect(offset < Tables::KERNEL_IDENTITY_END ? info.mapped && info.phys_addr == offset : !info.mapped);
+  }
 }
 
 } // namespace

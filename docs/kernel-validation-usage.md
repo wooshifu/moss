@@ -3,9 +3,23 @@
 The validation executable links the same production object modules and follows the same boot, memory, VFS, scheduler, userspace entry and exec paths as `moss.elf`. Its initramfs contains deterministic fixtures and real userspace validation programs. The framework is `ut_kernel`, from `unit_kenel`, not Unity.
 
 `users.ipc` and `moss-production-boot` exercise capability-backed control IPC and Memory Objects used by production. The production file-descriptor probe opens a file with close-on-exec, duplicates and replaces descriptors, queries open status, checks minimum-descriptor allocation and descriptor flags, distinguishes missing paths and bad descriptors, and imports a transferable File Object Capability while rejecting a send-only one. It compares descriptor metadata with a namespace path query, checks a missing and an invalid path, and lists the native flat root with a shared directory cursor across duplication. It then forks and executes a new managed image: a constructor sees the original closed, the new image retains the replacement, and the parent retains its original descriptor. Finally, it fills its descriptor table and verifies that a rejected `O_TRUNC` open leaves the file contents intact.
-`users.ipc/memory_object` maps a three-page object with writable and read-only aliases, checks page boundaries and zero fill, then verifies shared writes across fork and capability transfer. It also rejects unaligned sizes and checks that closing handles preserves mappings until whole-region unmap.
-The same validation denies raw boot-archive access outside the initial supervisor. Production boot passes its read-only archive capability to the file service, seeds the Loader probe through that service, and reads `/busybox.elf` through the managed descriptor path beyond the 64 KiB mutable-file budget. It rejects writable opens and truncation of that boot file before allocating a descriptor.
-The native descriptor probe also seeks near the volatile file-service content limit, rejects a one-byte write with `NO_SPACE`, and checks that the existing file bytes and shared offset remain usable.
+
+`users.ipc/memory_object` checks [mapping lifetime](#vm-and-memory-object-regressions)
+and denies raw boot-archive access outside the initial supervisor. At production
+boot the supervisor passes its read-only archive capability to the File Service
+and seeds the Loader probe through that service.
+
+The [File Service protocol](../src/userspace/moss_file_protocol.h) allows
+16 volatile objects sharing a **16 MiB** content budget
+(`MOSS_FILE_CONTENT_BUDGET_BYTES`) and up to 64 read-only boot entries.
+The [service](../src/userspace/moss_file_service.c) charges allocated capacity
+in 4 KiB pages. Boot archive mappings consume none of that budget.
+The [descriptor probe](../src/userspace/moss_process.c) reads four bytes from
+`/busybox.elf` at offsets 0 and 4096 and checks that writable opens and truncation
+fail. With other files already consuming space, a one-byte write at offset
+`MOSS_FILE_CONTENT_BUDGET_BYTES - 1` must return `NO_SPACE` and preserve the
+volatile file's length, contents and shared offset.
+
 `users.ipc/badged_sender` checks that the receiver gets the sender capability's badge, user-supplied badges are rejected, and attenuated or minted sender handles cannot mint new identities. Production boot exercises `/scratch` and a second native file with distinct badges, rejects an escaping path, checks a write across the shared-page boundary followed by a shorter replacement and zero-filled extension, rejects an over-budget resize without changing content, and checks that namespace restart preserves file contents while file-service restart discards the volatile second file. Ordinary shell file paths still use the kernel VFS.
 `users.ipc/domain_control` checks that `SYS_DOMAIN_SELF` returns a capability for the caller, `SYS_FORK_DOMAIN` returns a child capability only to the creator, native children have no POSIX parent/wait status, unrelated PID-based signals are rejected, and even an ordinary fork child cannot change its native parent's CPU affinity by PID. Inspection, observation, signaling and forced termination use distinct capability bits; signaling includes SIGKILL, while `DOMAIN_TERMINATE` does not authorize other signals. A signal-only domain capability can probe and signal that exact running domain without using its diagnostic PID, but cannot inspect, observe or call the separate termination operation. `SYS_DOMAIN_SAME` compares the domain incarnation behind two inspection capabilities, including distinct self handles and an exited child, without relying on diagnostic PID values; wrong type, missing rights and closed handles are rejected. `SYS_DOMAIN_STATUS` retains a native exit result after the diagnostic PID is retired. Production `moss-init` uses domain capabilities to terminate and wait for services and shells; `waitpid` reaps only orphaned POSIX descendants. Production recovery checks use termination capabilities explicitly delegated to the management shell.
 `users.ipc/domain_selection` checks that the empty native fork omits even parent handles opted into inheritance, while `SYS_FORK_DOMAIN_INHERIT` creates a native child with only those opted-in handles, preserves them through exec, and gives it no POSIX parent or wait status. Explicit native selection copies only listed handles at stable numbers with reduced rights and rejects duplicate or unauthorized selections. A selected handle survives a real exec; only handles marked for later fork inheritance reach ordinary fork children. It also checks that ordinary fork inheritance and exec retention can be changed independently, including rejecting retention without `DUPLICATE` authority. A scoped child delegates factory authority to spawn another native domain; the scope must count and terminate the child, its forked child and the spawned domain. Production `moss-init` selects each service's and shell's handles and rights.
@@ -14,7 +28,7 @@ Production boot starts a userspace process service, registers init as compatibil
 
 The process-service restart probe also holds a real `FD_WAIT` call across receiver death: init checks that the console service has accepted the transferred Reply, observes the unscoped caller still blocked after the process service exits, then requires `EPIPE` when the console service holding that Reply exits. The shell itself still uses kernel stdio; the root-only console waiter count is empty before this native probe starts.
 
-Managed `setpgid` does not yet reject a parent changing a child after `execve`. The unmanaged kernel path exposes only `setpgrp(0, 0)`; mlibc returns `ENOSYS` for other `setpgid` arguments instead of reporting a change the kernel did not make.
+[Managed `setpgid`](adr/0057-observe-committed-exec-through-domain-inspection.md) uses domain inspection to reject a parent moving a child after successful exec. The production group probe checks both exec outcomes and the child's own group change. The ordinary kernel path supports [two-argument `setpgid`](adr/0056-control-ordinary-process-groups-in-the-kernel.md). `users.libc/static_runtime` checks the parent's right to move a child before and after exec. `users.signals/group_signal_wait` checks a group after its leader leaves and is reaped.
 
 The unbadged process registration is a one-use bootstrap for init. The production probe confirms that a second root registration is rejected and that the same native child can register through its parent's badged session.
 
@@ -94,6 +108,50 @@ capture and reaps the guest; exited guests have no live snapshot. Each guest use
 private Unix sockets, so concurrent presets do not share debugger ports.
 
 `--cpus`, `--memory-mib`, `--warmup`, `--samples`, `--iterations`, and `--order` are explicit overrides. `--machine`, `--cpu`, `--qemu` and `--dtb` select the runtime environment. `--expected-ram-mib` explicitly checks firmware-visible RAM when firmware reserves part of the installed RAM; it defaults to `--memory-mib` and is recorded separately. Ordinary host deadlines remain 30 s for startup, 60 s per guest, and 5 s per case except `pfa`, `users.signals`, `users.lifecycle` and the event benchmarks (30 s). The distinct `users.applications` workload has the progress-based budget below. An explicit `--case-timeout` overrides the case default, including a shorter value; `--guest-timeout` overrides the total guest budget, subject to the existing stability minimum. Reports retain `case_timeout_seconds`, its `case_timeout_kind` (`total` or `no_progress`), `guest_timeout_seconds` and each case's host-observed `elapsed_seconds`; these are not kernel microbenchmarks. Routine CTest entries use a 5 s deadline and a 2 s expected-fatal selftest case deadline. Ctrl-C or SIGTERM finalizes partial reports and terminates/reaps QEMU; workloads not started are recorded as such.
+
+## Storage and Platform Selection
+
+The manifest selects the architecture and `--machine` selects the QEMU board.
+For a functional run without `--workload`, the [runner](../scripts/kernel_validation.py)
+selects suites for that combination. Repeat `--workload` to run only the named
+suites. Each command uses the matching Debug manifest.
+
+```sh
+uv run scripts/kernel_validation.py run --manifest build/arm64-debug/moss-artifacts.json \
+  --machine virt --workload storage --workload storage.virtio --workload fdt
+uv run scripts/kernel_validation.py run --manifest build/riscv64-debug/moss-artifacts.json \
+  --machine virt --workload storage.virtio
+uv run scripts/kernel_validation.py run --manifest build/x64-debug/moss-artifacts.json \
+  --machine q35 --workload storage --workload fdt
+```
+
+Both the default functional run and [short CTest selection](../CMakeLists.txt)
+include `storage.virtio` on ARM64 and RISC-V 64 with their default machine,
+`virt`. The runner omits it on x64 and on non-`virt` machines such as
+`--machine raspi3b`. An explicit request there fails before launch.
+
+For [`storage.virtio/sector_io`](../src/test/validation/core_virtio_blk.cpp)
+the runner creates two disposable raw disks under `<run>/storage.virtio/`.
+Use only these fixtures. The [virtio-MMIO driver](../src/drivers/virtio_blk/src/virtio_blk.cppm)
+assumes coherent, identity-mapped DMA. On each disk the guest verifies all
+eight patterned 512-byte sectors before attempting writes. It checks rejection
+of out-of-range reads, short writes and writes to the read-only disk. It writes
+and flushes LBA 3 on `writable.raw` and checks LBA 3 on each disk after reset
+and reinitialization.
+
+After QEMU exits, the host compares both complete images. LBA 3 on
+`writable.raw` must contain the new pattern. Every other byte, including all
+of `protected.raw`, must match the original. A mismatch fails the guest even
+if the case passed. Check the guest's `status` and `observed` in `results.json`.
+
+All three architectures include [`storage/sdhost`](../src/test/validation/core_sdhost.cpp).
+It exercises the BCM2835 SDHOST driver with simulated registers and a simulated
+clock, including card selection, programmed I/O, timeouts and unsupported flush.
+[`fdt/interrupt_sources`](../src/test/validation/core_fdt.cpp) checks SDHOST and
+virtio-MMIO discovery using synthetic device trees. Even on a physical Pi 3B+,
+`storage` performs no card I/O. Board clocks, pins, real media transfers and
+power-loss recovery need separate verification under
+[ADR-0042](adr/0042-keep-storage-requests-bounded-and-owned.md).
 
 ## Pipe Regression
 
@@ -254,9 +312,8 @@ The former 10-cycle CTest passed `--iterations 10`, so its 30 s **no-progress**
 watchdog observed the baseline and completion checkpoint and its total budget was
 90 s, with another 60 s for CTest cleanup/reporting. Direct invocation keeps the
 1,000-cycle default unless `--iterations` supplies another checkpoint-aligned
-count. A short explicit total budget still terminates a progressing guest. Direct CLI invocation without
-`--workload` runs the original functional catalog; use the application selector
-below or the full CTest preset to include repeated applications.
+count. A short explicit total budget still terminates a progressing guest.
+Select `--workload users.applications` explicitly to include repeated applications.
 
 The pinned ash profile enables upstream `ASH_BASH_COMPAT`, which contains
 pipefail. Scripts must successfully enable it; the text-pipeline probe additionally
@@ -282,15 +339,17 @@ and checks exact root references, pool occupancy and heap recovery. Paths remain
 bounded by the kernel's 1024-byte buffer. Symlinks, dirfd-relative APIs and dynamic
 mount behavior are not established by these checks.
 
-`users.libc/filesystem_permissions` uses the validation-only control hook to
-drop a child to UID/GID 99. It checks denied file open/truncate, path search,
+`users.libc/filesystem_permissions` uses mlibc to change effective IDs, restore
+them and then drop a child to UID/GID 99. It checks invalid IDs, denied privilege
+restoration, signal permission, denied file open/truncate, path search,
 create/delete/rename and exec through the real static-libc syscall path, unchanged
 data and stat output after rejection, allowed namespace changes in a writable
 directory, creation ownership, inherited descriptors, and fork/exec credentials.
 `vfs/access_permissions` repeats owner/group/other precedence and rejected
-namespace mutations for 64 lifecycles with exact pool/heap recovery. These checks
-do not add a production identity-management API, supplementary groups or set-ID
-executables, nor establish complete POSIX permissions.
+namespace mutations for 64 lifecycles with exact pool/heap recovery.
+[ADR-0038](adr/0038-keep-posix-credentials-in-process.md) covers the kernel
+credential path. Supplementary groups, set-ID executables and complete POSIX
+permissions still need separate work.
 
 The `users.timers/cancel_in_flight` fixture waits until its CPU 1/CPU 2 actors
 have masked local IRQs before arming the real periodic timer. The callback
@@ -402,15 +461,7 @@ removed by a non-page-aligned shrink faults, and regrowth supplies a zero page.
 It then places an anonymous mapping beyond a guard page and requires conflicting
 heap growth to preserve the old break, mapping contents, and inaccessible gap.
 Shrinking to the base and regrowing checks the first page again. A sub-page
-shrink intentionally retains its containing hardware page; partial `munmap`
-remains unsupported and must be rejected rather than partially committed.
-
-Run the focused policy and lifecycle set with:
-
-```sh
-uv run scripts/kernel_validation.py run --manifest build/arm64-debug/moss-artifacts.json \
-  --workload users.vm --workload mm.permissions --workload mm.transactions
-```
+shrink intentionally retains its containing hardware page.
 
 This is structural U/S and W^X evidence for the present 0-4 GiB mapping contract,
 not complete malicious-user fault containment or physical-hardware acceptance.
@@ -428,6 +479,119 @@ clock_gettime writes one u64 nanosecond value; zero-count read/write return EINV
 These are policy checks, not recoverable CPU-fault tests: copy helpers and VFS
 buffer accesses still need fault fixups and VM lifetime protection (MOSS-002).
 The subsequent users case covers fork/exec/reaping; containers.smp covers CPU1.
+
+## VM and Memory Object Regressions
+
+Run the kernel checks and their userspace consumers together. Repeat with the
+`x64-debug` and `riscv64-debug` manifests. Routine short CTest omits
+`syscall_contracts` and `users.ipc`.
+
+```sh
+uv run scripts/kernel_validation.py run --manifest build/arm64-debug/moss-artifacts.json \
+  --workload mm.permissions --workload mm.transactions --workload syscall_contracts \
+  --workload users --workload users.vm --workload users.ipc --workload users.libc --workload users.exec
+```
+
+- For [partial unmap](adr/0039-unmap-mmap-ranges-in-the-address-space.md),
+  `syscall_contracts/edge_paths` checks page rounding, cuts across adjacent
+  mappings, surviving PTEs and frame references. Both this case and
+  `users/mmap_heap_rollback` force a middle split to fail with `ENOMEM`,
+  check the original mapping and cursor, then retry. `users.vm/partial_unmap`
+  checks that removed pages fault and private writes leave the parent's bytes
+  intact. `users.vm/fork_inheritance` checks that the child inherits the heap
+  break and the mapping cursor even when the last mapping has been removed.
+- For [shared anonymous memory](adr/0041-share-anonymous-memory-through-memory-objects.md),
+  `syscall_contracts/memory_allocation_matrix` checks frame reservation, lazy
+  page-table installation and rollback on allocation or VMA admission failure.
+  `users.vm/shared_anonymous` and `users.libc/static_runtime` check that the
+  parent sees writes to both resident and previously untouched pages after
+  the child unmaps the middle page.
+- For [stack guards](adr/0043-preserve-stack-guard-gaps.md),
+  `mm.permissions/vma_boundaries` and `mm.transactions/map_preserves_existing`
+  check the unmapped page below adjacent stack fragments, stack growth and
+  rejection of stack removal. `users.exec/boundary_load_plan` and
+  `users.ipc/domain_spawn` check the guard during ELF and native domain setup.
+- [`users.ipc/memory_object`](../src/userspace/validation/ipc.c) maps a three-page
+  object through writable and read-only aliases. It checks size and rights
+  errors, zero fill and shared writes across fork and capability transfer.
+  It splits a fresh alias, closes both handles, then faults in the surviving
+  fragments and checks that the right fragment still addresses the third page.
+
+### Named shared memory and shared ramfs mappings
+
+For [ADR-0054](adr/0054-share-ramfs-pages-with-mappings.md), run these workloads and check the named cases.
+
+- `vfs/writable_lifecycle` checks ownership in the sticky `/dev/shm` directory and cross-device rename.
+- `users.libc/static_runtime` checks names, exclusive creation, close-on-exec, descriptor permissions,
+  coherence, unlink, name reuse and [live resize within the final page](adr/0059-resize-the-final-shared-ramfs-page-in-place.md).
+  A mapped store past the shortened EOF must read as zero after regrowth. Page count changes still return `EBUSY`.
+- `users.vm/partial_unmap` checks nonzero offsets, fork, split views and resize after the last unmap.
+- `syscall_contracts/memory_allocation_matrix` verifies allocation rollback and final frame recovery.
+  `mm.permissions/vma_boundaries` checks that each view lies inside the retained page list.
+- `users.exec/mutable_snapshot_rollback` checks executable snapshots after page promotion.
+- `users.uaccess/partial_write` checks that short and failed overwrites leave unrelated bytes intact.
+- `vfs/devfs_edges` checks that `getdents` exposes `dev` and `shm` once in their respective
+  parents, including copyout retry through a duplicated descriptor. `users.libc/static_runtime`
+  enumerates `/dev` through `readdir`.
+
+For [private ramfs snapshots](adr/0055-snapshot-private-ramfs-mappings.md), repeat the VFS,
+libc, VM, syscall and exec workloads. A later file change must leave even unfaulted bytes
+at their original values. Check that private writes stay private and that the snapshot
+does not block truncation.
+
+For [EOF faults](adr/0058-fault-on-whole-pages-past-end-of-file.md), `users.libc/static_runtime` checks
+default, caught, ignored and blocked `SIGBUS`. Ignoring or blocking this synchronous fault terminates
+the faulting child with `SIGBUS`. `users.vm/private_cow` and `partial_unmap` exercise fork, split
+views and `PROT_NONE` precedence. `syscall_contracts/memory_allocation_matrix` checks short copies
+and verifies that whole pages past EOF retain no PTE. `vfs/ramfs_errors` checks empty captures.
+
+### Sparse unmap and bounded transfers
+
+- Follow [ADR-0047](adr/0047-ignore-holes-when-unmapping-anonymous-memory.md).
+  In `syscall_contracts/edge_paths`, `users.vm/partial_unmap`,
+  `users/mmap_heap_rollback`, `users.ipc/memory_object` and `users.libc/static_runtime`,
+  verify that repeated `munmap` succeeds and that requests spanning holes
+  remove only the mapped portions of the requested range. Invalid ranges and
+  attempts to remove protected VMAs must still fail without partial changes.
+- Follow [ADR-0048](adr/0048-bound-native-service-mappings-to-one-page.md).
+  In `users.ipc/memory_object`, verify that `SYS_MEM_MAP_EXACT` rejects invalid
+  or mismatched lengths with `EINVAL` and insufficient rights with `EACCES`.
+  The exact three-page mapping must succeed at the unchanged cursor. Verify
+  that the production File, Pipe and Console services accept only one-page
+  transfer objects and that `SYS_MEM_MAP` still maps the entire boot archive.
+
+Check the named cases and suite completion in current-image reports. The
+[focused Debug reports](../moss-todo.md#3121-sparse-unmap-and-exact-object-length-2026-12-30)
+cover the syscalls. Both changes still require [physical Pi 3B+ checks](rpi3b.md#physical-kernel-suite-validation)
+required by [ADR-0036](adr/0036-develop-a-general-purpose-hybrid-kernel.md).
+
+### Synchronous file operations
+
+Run `syscall_contracts/filesystem_syscall_paths`, `vfs/syscall_error_paths`, `mm.uaccess`
+and `users.uaccess` for the [one-image I/O contract](adr/0044-bind-io-to-one-address-space.md).
+Verify both bytes of a wrapped pipe transfer stay with the original image, the replacement
+image remains unchanged, and VFS pools and free pages return to their prior counts.
+
+For [mutable ramfs resizing](adr/0053-resize-mutable-ramfs-files.md), run
+`vfs/writable_lifecycle`, `users.libc/static_runtime` and `users.busybox/file_redirection`.
+Check failed growth, zeroed regrowth, access checks, unchanged positions across independent
+descriptions and descriptor use after unlink. The BusyBox case exercises `O_TRUNC`.
+
+### Private page discard
+
+Check [ADR-0051](adr/0051-discard-private-anonymous-pages.md) with `mm.transactions/unmap_reclaims_tables`,
+`users.vm/private_cow`, `users.vm/partial_unmap`, `users.vm/access_permissions` and
+`users.libc/static_runtime`. Require exact frame recovery, preserved allocation cursor,
+unchanged parent bytes, zero-filled refaults and no partial discard across a gap.
+Run `users.libc` with both `--cpus 1` and `--cpus 4` to cover filesystem peer selection.
+
+### Private archive mappings
+
+Check [ADR-0052](adr/0052-map-private-initramfs-files.md) in `vfs/ramfs_errors`,
+`syscall_contracts/memory_allocation_matrix`, `users.vm/private_cow` and `users.libc/static_runtime`.
+Require no position change or retained descriptor reference, rollback under heap pressure,
+lazy page reads after close and reuse, correct split offsets and zeroes after the last file byte.
+Verify that parent, child and original archive bytes remain independent across writes.
 
 ## Static Runtime and Exec
 
@@ -514,7 +678,7 @@ Only CPU0 records assertions; the peer publishes results with acquire/release
 handshakes. The parent reaps the child before destroying the fixture. A stuck
 handshake fails the host case deadline; there are no timed sleeps or mock workers.
 
-Both suites are in the default functional selection (nine suites, twenty-seven cases).
+Both suites are in the default functional selection.
 Run either alone with `--workload containers` or `--workload containers.smp`.
 The SMP suite requires at least two CPUs; for `--cpus 1`, explicitly select
 single-worker workloads. This is bounded container/SMP boot coverage, not full
@@ -651,4 +815,7 @@ five-scenario results do not cover the expanded thirteen-scenario catalog.
 Current collection settings, raw evidence and acceptance outcomes are recorded
 in the [expanded performance acceptance record](kernel-validation.md#expanded-performance-acceptance-on-2026-09-15).
 
-Host-tool regression tests use `uv run pytest scripts/tests`; the default marker expression excludes `slow` isolated runtime builds. Run the expensive integration tier explicitly with `uv run pytest scripts/tests -m slow -o addopts=`. Those tests validate orchestration and parsing only; real kernel acceptance is the QEMU matrix above.
+Host-tool regression tests use `uv run pytest scripts/tests`. The default marker
+expression excludes `slow` isolated runtime builds. Run the expensive integration
+tier explicitly with `uv run pytest scripts/tests -m slow -o addopts=`. Report
+host checks, QEMU results and physical Pi 3B+ acceptance separately.

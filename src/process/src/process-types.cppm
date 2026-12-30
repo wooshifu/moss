@@ -258,7 +258,9 @@ namespace vma_flags {
 inline constexpr u32 READ = 1U << 0;
 inline constexpr u32 WRITE = 1U << 1;
 inline constexpr u32 EXEC = 1U << 2;
-inline constexpr u32 DEMAND_ZERO = 1U << 3; // allocate zero page on first access
+inline constexpr u32 DEMAND_ZERO = 1U << 3;     // allocate zero page on first access
+inline constexpr u32 READ_ONLY_ALIAS = 1U << 4; // The mapping cannot gain write authority.
+inline constexpr u32 FILE_MAPPING = 1U << 5;    // Whole pages beyond the backing fault with SIGBUS.
 } // namespace vma_flags
 
 // VMA region types (what is this VMA for?)
@@ -272,24 +274,21 @@ enum class VmaType : u32 {
   SIGRETURN = 6,
 };
 
-// Virtual Memory Area (VMA) — describes a contiguous region in a process's
-// virtual address space.  Backing data (if any) comes from an ELF segment
-// held in kernel memory; pages without backing are demand-zeroed.
+// Private pages fault from an ELF image, an immutable archive file or zeroes.
 struct VmaRegion {
   moss::kernel::VirtAddr start_addr;
   moss::kernel::VirtAddr end_addr;
   moss::kernel::u32 flags;
   VmaType type;
 
-  // Lazy backing: ELF segment data source (nullptr = demand-zero only)
-  const moss::kernel::u8 *backing_data; // pointer to ELF data in kernel memory
+  const moss::kernel::u8 *backing_data; // borrowed from the image or reserved archive
   moss::kernel::usize backing_offset;   // offset into backing_data for this VMA
   moss::kernel::usize backing_size;     // valid backing data length (rest is zero)
-  // The VMA retains the Memory Object while borrowing its immutable page list;
-  // resident PTEs hold separate frame references until unmap or teardown.
-  shared_ptr<capability::Object> memory_object;
+  // The VMA retains the owner of its page list view. Resident PTEs hold separate frame references.
+  shared_ptr<mm::SharedPages> memory_object;
   const PhysAddr *shared_pages;
   usize shared_page_count;
+  shared_ptr<mm::FileImage> private_image;
 
   VmaRegion() noexcept
       : start_addr(0), end_addr(0), flags(0), type(VmaType::DATA), backing_data(nullptr), backing_offset(0),
@@ -297,17 +296,50 @@ struct VmaRegion {
 
   VmaRegion(moss::kernel::VirtAddr start, moss::kernel::VirtAddr end, moss::kernel::u32 region_flags,
             VmaType vma_type = VmaType::DATA, const moss::kernel::u8 *backing = nullptr,
-            moss::kernel::usize b_offset = 0, moss::kernel::usize b_size = 0,
-            shared_ptr<capability::Object> memory = {}, const PhysAddr *pages = nullptr, usize page_count = 0) noexcept
+            moss::kernel::usize b_offset = 0, moss::kernel::usize b_size = 0, shared_ptr<mm::SharedPages> memory = {},
+            const PhysAddr *pages = nullptr, usize page_count = 0, shared_ptr<mm::FileImage> image = {}) noexcept
       : start_addr(start), end_addr(end), flags(region_flags), type(vma_type), backing_data(backing),
         backing_offset(b_offset), backing_size(b_size), memory_object(moss::move(memory)), shared_pages(pages),
-        shared_page_count(page_count) {}
+        shared_page_count(page_count), private_image(moss::move(image)) {}
 
   [[nodiscard]] bool is_demand_zero() const noexcept { return (flags & vma_flags::DEMAND_ZERO) != 0; }
 
   [[nodiscard]] bool has_backing() const noexcept { return backing_data != nullptr && backing_size > 0; }
 
   [[nodiscard]] bool contains(VirtAddr addr) const noexcept { return addr >= start_addr && addr < end_addr; }
+
+  [[nodiscard]] bool past_file_end(VirtAddr address) const noexcept {
+    if (!(flags & vma_flags::FILE_MAPPING)) {
+      return false;
+    }
+    const auto page = (address - start_addr) / PAGE_SIZE;
+    return memory_object ? page >= shared_page_count : page * PAGE_SIZE >= backing_size;
+  }
+
+  // Retain the original backing owner, shifting its borrowed view with the new base.
+  void trim(VirtAddr start, VirtAddr end) noexcept {
+    const auto skipped = start - start_addr;
+    if (shared_pages) {
+      const auto consumed = moss::min<usize>(skipped / PAGE_SIZE, shared_page_count);
+      shared_page_count = moss::min<usize>(shared_page_count - consumed, (end - start) / PAGE_SIZE);
+      shared_pages = shared_page_count ? shared_pages + consumed : nullptr;
+    }
+    if (has_backing()) {
+      const auto consumed = skipped < backing_size ? skipped : backing_size;
+      backing_offset += consumed;
+      backing_size -= consumed;
+      if (!backing_size && private_image) {
+        backing_data = nullptr;
+        backing_offset = 0;
+        private_image.reset();
+      }
+      if (backing_size > end - start) {
+        backing_size = end - start;
+      }
+    }
+    start_addr = start;
+    end_addr = end;
+  }
 
   bool operator==(const VmaRegion &other) const noexcept {
     return start_addr == other.start_addr && end_addr == other.end_addr;
@@ -319,16 +351,6 @@ void release_asid(u16 tag) noexcept;
 }
 
 // Virtual memory address space — per-process PGD + VMA list
-struct ExecutableImage {
-  u8 *data = nullptr;
-  usize size = 0;
-  ~ExecutableImage() noexcept {
-    if (data) {
-      (void)mm::RuntimeHeapAllocator::deallocate(data, size);
-    }
-  }
-};
-
 struct AddressSpace {
 private:
   containers::IrqSpinLock vm_lock_;
@@ -354,8 +376,8 @@ public:
   PhysAddr pgd_phys; // physical address of the L0 (PGD) page table
   u16 asid;          // Address Space ID (0 = kernel, 1-255 = user)
 
-  shared_ptr<ExecutableImage> executable_image; // Shared by fork; outlives lazy VMA backing.
-  containers::LockedList<VmaRegion> vmas;       // dynamic VMA list (was: fixed array)
+  shared_ptr<mm::FileImage> executable_image; // Shared by fork; outlives lazy ELF segments.
+  containers::LockedList<VmaRegion> vmas;     // dynamic VMA list (was: fixed array)
 
   containers::AtomicSize total_pages;
   containers::AtomicSize resident_pages;
@@ -393,7 +415,7 @@ public:
   // Retain this AddressSpace for the whole call. Fault resolution consumes one
   // VMA/root/image context; it never returns a borrowed backing pointer.
   [[nodiscard]] bool resolve_fault(VirtAddr address, mm::UserFaultAccess access, bool cow_only,
-                                   VirtAddr *grown_stack = nullptr) noexcept;
+                                   VirtAddr *grown_stack = nullptr, bool *past_eof = nullptr) noexcept;
 
   // Bind copies to this owned version, independently of the CPU's active root.
   // A short VM transaction keeps each resolved page mapped through its copy;
@@ -404,9 +426,30 @@ public:
 
 private:
   [[nodiscard]] bool resolve_fault_locked(VirtAddr address, mm::UserFaultAccess access, bool cow_only,
-                                          VirtAddr *grown_stack) noexcept;
+                                          VirtAddr *grown_stack, bool *past_eof = nullptr) noexcept;
   [[nodiscard]] usize transfer_user_pages(VirtAddr address, void *kernel_output, const void *kernel_input, usize size,
                                           mm::UserFaultAccess access) noexcept;
+
+  // A caller may supply an unrelated array, so compare addresses before computing the byte offset.
+  [[nodiscard]] static constexpr bool valid_page_view(VirtAddr base, usize owner_count, VirtAddr view,
+                                                      usize page_count) noexcept {
+    if (base == 0 || view < base || page_count == 0 || page_count > owner_count) {
+      return false;
+    }
+    const auto offset = view - base;
+    return offset % sizeof(PhysAddr) == 0 && offset / sizeof(PhysAddr) <= owner_count - page_count;
+  }
+
+  [[nodiscard]] static bool vma_conflicts(VirtAddr start, VirtAddr end, VmaType type, const VmaRegion &v) noexcept {
+    if (start < v.end_addr && end > v.start_addr) {
+      return true;
+    }
+    if (type == v.type) {
+      return type == VmaType::HEAP; // The empty heap sentinel must also be unique.
+    }
+    // With page-aligned bounds, only a non-stack VMA touching a stack from below can fill its guard.
+    return (type == VmaType::STACK && start == v.end_addr) || (v.type == VmaType::STACK && end == v.start_addr);
+  }
 
 public:
   [[nodiscard]] static bool valid_vma_range(VirtAddr start, VirtAddr end, VmaType type) noexcept {
@@ -427,6 +470,13 @@ public:
       return type == VmaType::HEAP && mm::PageTableManager::is_user_range(start, address_probe_bytes) &&
              (start < stub || start >= stub + PAGE_SIZE);
     }
+    // The guard itself must fit in user space and stay clear of the signal trampoline.
+    if (type == VmaType::STACK) {
+      if (start < PAGE_SIZE) {
+        return false;
+      }
+      start -= PAGE_SIZE;
+    }
     if (!mm::PageTableManager::is_user_range(start, end - start)) {
       return false;
     }
@@ -440,28 +490,40 @@ public:
   // Mutators require a VM transaction, or an unpublished/exclusively owned
   // space. The list lock alone cannot serialize metadata with PTE changes.
   bool add_vma(VirtAddr start, VirtAddr end, u32 flags, VmaType type = VmaType::DATA, const u8 *backing = nullptr,
-               usize b_offset = 0, usize b_size = 0, shared_ptr<capability::Object> memory = {},
-               const PhysAddr *pages = nullptr, usize page_count = 0) noexcept {
-    constexpr u32 allowed = vma_flags::READ | vma_flags::WRITE | vma_flags::EXEC | vma_flags::DEMAND_ZERO;
+               usize b_offset = 0, usize b_size = 0, shared_ptr<mm::SharedPages> memory = {},
+               const PhysAddr *pages = nullptr, usize page_count = 0, shared_ptr<mm::FileImage> image = {}) noexcept {
+    constexpr VirtAddr base = 0x1000;
+    static_assert(valid_page_view(base, 3, base + sizeof(PhysAddr), 2));
+    static_assert(!valid_page_view(base, 3, base + sizeof(PhysAddr), 3));
+    static_assert(!valid_page_view(base, 3, base, 4));
+    static_assert(!valid_page_view(base, 3, base + 1, 1));
+    static_assert(!valid_page_view(base, 3, base - sizeof(PhysAddr), 1));
+
+    constexpr u32 allowed = vma_flags::READ | vma_flags::WRITE | vma_flags::EXEC | vma_flags::DEMAND_ZERO |
+                            vma_flags::READ_ONLY_ALIAS | vma_flags::FILE_MAPPING;
+    const bool file = (flags & vma_flags::FILE_MAPPING) != 0;
     // Bootstrap image mappings also use this path; no caller may publish a
-    // VMA that is writable and executable at the same time. A shared VMA must
-    // cover exactly the retained object's page list before faults index it.
+    // VMA that is writable and executable at the same time.
     if (!valid_vma_range(start, end, type) || (flags & ~allowed) != 0 ||
+        ((flags & vma_flags::READ_ONLY_ALIAS) && (!memory || (flags & vma_flags::WRITE))) ||
         (flags & (vma_flags::WRITE | vma_flags::EXEC)) == (vma_flags::WRITE | vma_flags::EXEC) ||
         (type == VmaType::SIGRETURN && flags != (vma_flags::READ | vma_flags::EXEC)) ||
-        (static_cast<bool>(memory) != (pages != nullptr)) || (!memory && page_count != 0) ||
-        (memory &&
-         (memory->type() != capability::ObjectType::Memory || type != VmaType::MMAP || page_count == 0 ||
-          (end - start) / PAGE_SIZE != page_count || (flags & (vma_flags::EXEC | vma_flags::DEMAND_ZERO)) != 0))) {
+        (file && (type != VmaType::MMAP || (flags & (vma_flags::EXEC | vma_flags::DEMAND_ZERO)) ||
+                  b_size > end - start || (b_size && !backing) || (memory && (backing || b_size)))) ||
+        ((pages != nullptr) != (page_count != 0)) || (!memory && page_count != 0) ||
+        (image && (type != VmaType::MMAP || memory || !backing || backing != image->data || b_offset > image->size ||
+                   !b_size || b_size > image->size - b_offset || b_size > end - start ||
+                   (flags & (vma_flags::DEMAND_ZERO | vma_flags::EXEC)) != 0)) ||
+        (memory && (type != VmaType::MMAP || page_count > (end - start) / PAGE_SIZE ||
+                    (!file && page_count != (end - start) / PAGE_SIZE) ||
+                    (flags & (vma_flags::EXEC | vma_flags::DEMAND_ZERO)) != 0 ||
+                    (page_count && !valid_page_view(reinterpret_cast<VirtAddr>(memory->pages()), memory->count(),
+                                                    reinterpret_cast<VirtAddr>(pages), page_count))))) {
       return false;
     }
-    return vmas.push_front_unless(
-        [start, end, type](const VmaRegion &v) {
-          // Empty heap sentinels do not overlap by interval arithmetic, so
-          // reject a second HEAP explicitly to keep one authoritative break.
-          return (type == VmaType::HEAP && v.type == VmaType::HEAP) || (start < v.end_addr && end > v.start_addr);
-        },
-        start, end, flags, type, backing, b_offset, b_size, moss::move(memory), pages, page_count);
+    return vmas.push_front_unless([start, end, type](const VmaRegion &v) { return vma_conflicts(start, end, type, v); },
+                                  start, end, flags, type, backing, b_offset, b_size, moss::move(memory), pages,
+                                  page_count, moss::move(image));
   }
 
   // Resize one exact VMA without a check/update race. before_update runs while
@@ -476,7 +538,7 @@ public:
         [start, old_end, type](const VmaRegion &v) {
           return v.start_addr == start && v.end_addr == old_end && v.type == type;
         },
-        [start, new_end](const VmaRegion &v) { return start < v.end_addr && new_end > v.start_addr; },
+        [start, new_end, type](const VmaRegion &v) { return vma_conflicts(start, new_end, type, v); },
         [&](VmaRegion &v) {
           before_update(static_cast<const VmaRegion &>(v));
           v.end_addr = new_end;
@@ -511,11 +573,15 @@ public:
     return true;
   }
 
-  // Remove a VMA by exact start/end match (used by munmap).
-  // Returns true if the VMA was found and removed.
+  [[nodiscard]] VoidResult unmap_range(VirtAddr start, VirtAddr end) noexcept;
+  [[nodiscard]] VoidResult protect_range(VirtAddr start, VirtAddr end, u32 access) noexcept;
+  [[nodiscard]] VoidResult discard_range(VirtAddr start, VirtAddr end) noexcept;
+
+  // Only address-space teardown releases the stack and its guard.
   bool remove_vma(VirtAddr start, VirtAddr end) noexcept {
-    // LockedList::remove uses VmaRegion::operator== which compares start_addr and end_addr
-    return vmas.remove(VmaRegion(start, end, 0));
+    return vmas.remove_if([start, end](const VmaRegion &v) {
+      return v.type != VmaType::STACK && v.start_addr == start && v.end_addr == end;
+    });
   }
 };
 
@@ -883,11 +949,29 @@ struct SignalState {
   Sigaction actions[32]{}; // standard signals 1..31; slot 0 is unused
 };
 
+struct SupplementaryGroups {
+  static constexpr u32 capacity = 8; // NGROUPS_MAX in the static mlibc profile.
+  u32 ids[capacity]{};
+  u32 count{};
+};
+
+struct Credentials {
+  u32 uid{};
+  u32 gid{};
+  u32 euid{};
+  u32 egid{};
+  u32 saved_uid{};
+  u32 saved_gid{};
+  SupplementaryGroups groups{};
+};
+
+enum class CredentialId : u8 { User, Group, EffectiveUser, EffectiveGroup };
+
 // Process control block
 class Process {
 private:
   ProcessId pid_;
-  ProcessId parent_pid_;
+  moss::atomic<ProcessId> parent_pid_;
   // Fork fixes membership before publication. Exec and orphaning do not
   // change it, so a failed service cannot lose an unregistered descendant.
   shared_ptr<capability::Object> domain_scope_;
@@ -948,31 +1032,26 @@ private:
   char command_[sizeof(moss::abi::DomainInfo::command)]{};
   char name_[16]{}; // Linux-style comm: up to 15 bytes plus a terminating NUL.
 
-  // Process group and session IDs (POSIX job control).
-  // Default: pgid = pid (each process is its own group leader),
-  //          sid  = parent's sid (inherited on fork, set by setsid).
-  // A child may change groups on another CPU while its parent scans waitpid.
+  // Wait and signal readers can run concurrently with group changes.
+  friend class ProcessManager;
   moss::atomic<ProcessId> pgid_;
-  ProcessId sid_;
+  moss::atomic<ProcessId> sid_;
+  // The manager serializes commit against group changes. Domain inspectors read independently.
+  moss::atomic<bool> exec_committed_{false};
 
   // Children tracking for wait()/waitpid()
   containers::LockedList<ProcessId> children_;
   containers::WaitQueue child_exit_wq_;
 
-  // POSIX process credentials.
-  // Init defaults to root. Fork copies all four IDs; this static exec profile
-  // preserves them and does not implement set-user-ID/set-group-ID binaries.
-  u32 uid_{0};
-  u32 gid_{0};
-  u32 euid_{0};
-  u32 egid_{0};
+  // Publish a complete identity to VFS, fork and monitoring readers under monitor_lock_.
+  Credentials credentials_{};
 
 public:
   Process(ProcessId pid, ProcessId parent = INVALID_PROCESS_ID,
           shared_ptr<capability::Object> domain_scope = {}) noexcept
       : pid_(pid), parent_pid_(parent), domain_scope_(moss::move(domain_scope)), address_space_(nullptr),
         thread_count_(0), main_thread_id_(INVALID_THREAD_ID), state_(ProcessState::Created), exit_code_(0),
-        domain_exit_wq_{}, limits_{}, stats_{}, pgid_(pid), sid_(0), children_{}, child_exit_wq_{} {}
+        domain_exit_wq_{}, limits_{}, stats_{}, pgid_(pid), sid_(pid), children_{}, child_exit_wq_{} {}
 
   ~Process() noexcept {
     cleanup_threads();
@@ -997,7 +1076,7 @@ public:
   [[nodiscard]] bool is_domain_factory_source() const noexcept { return domain_factory_source_; }
   [[nodiscard]] capability::Table &capabilities() noexcept { return capabilities_; }
   [[nodiscard]] const capability::Table &capabilities() const noexcept { return capabilities_; }
-  [[nodiscard]] ProcessId parent_pid() const noexcept { return parent_pid_; }
+  [[nodiscard]] ProcessId parent_pid() const noexcept { return parent_pid_.load(); }
   [[nodiscard]] const shared_ptr<capability::Object> &domain_scope() const noexcept { return domain_scope_; }
   [[nodiscard]] ProcessState state() const noexcept { return state_; }
   containers::WaitQueue &domain_exit_wait_queue() noexcept { return domain_exit_wq_; }
@@ -1016,28 +1095,34 @@ public:
 
   // Process group / session accessors (POSIX job control)
   [[nodiscard]] ProcessId pgid() const noexcept { return pgid_.load(); }
-  [[nodiscard]] ProcessId sid() const noexcept { return sid_; }
+  [[nodiscard]] ProcessId sid() const noexcept { return sid_.load(); }
+  [[nodiscard]] bool has_executed() const noexcept { return exec_committed_.load(); }
   void set_pgid(ProcessId pgid) noexcept { pgid_.store(pgid); }
-  void set_sid(ProcessId sid) noexcept { sid_ = sid; }
+  void set_sid(ProcessId sid) noexcept { sid_.store(sid); }
 
   // POSIX credentials
-  [[nodiscard]] u32 uid() const noexcept { return uid_; }
-  [[nodiscard]] u32 gid() const noexcept { return gid_; }
-  [[nodiscard]] u32 euid() const noexcept { return euid_; }
-  [[nodiscard]] u32 egid() const noexcept { return egid_; }
-  void set_uid(u32 uid) noexcept {
-    uid_ = uid;
-    euid_ = uid;
+  [[nodiscard]] Credentials credentials() const noexcept {
+    containers::LockGuard<containers::IrqSpinLock> guard(monitor_lock_);
+    return credentials_;
   }
-  void set_gid(u32 gid) noexcept {
-    gid_ = gid;
-    egid_ = gid;
+  [[nodiscard]] bool change_id(CredentialId kind, u32 id) noexcept;
+  [[nodiscard]] bool replace_groups(const SupplementaryGroups &groups) noexcept {
+    containers::LockGuard<containers::IrqSpinLock> guard(monitor_lock_);
+    if (credentials_.euid != 0 || groups.count > SupplementaryGroups::capacity) {
+      return false;
+    }
+    credentials_.groups = groups;
+    return true;
   }
   void inherit_credentials(const Process &parent) noexcept {
-    uid_ = parent.uid_;
-    gid_ = parent.gid_;
-    euid_ = parent.euid_;
-    egid_ = parent.egid_;
+    const auto inherited = parent.credentials();
+    containers::LockGuard<containers::IrqSpinLock> guard(monitor_lock_);
+    credentials_ = inherited;
+  }
+  void save_exec_credentials() noexcept {
+    containers::LockGuard<containers::IrqSpinLock> guard(monitor_lock_);
+    credentials_.saved_uid = credentials_.euid;
+    credentials_.saved_gid = credentials_.egid;
   }
 
   // Process name (set by execve, inherited by fork)
@@ -1148,7 +1233,7 @@ public:
   template <typename Func> void for_each_child_locked(Func func) const { children_.for_each(func); }
 
   // Parent PID setter (for reparenting)
-  void set_parent_pid(ProcessId pid) noexcept { parent_pid_ = pid; }
+  void set_parent_pid(ProcessId pid) noexcept { parent_pid_.store(pid); }
 
   // VFS file descriptor table access (void* to avoid circular dependency)
   [[nodiscard]] void *fd_table() const noexcept { return fd_table_; }
@@ -1164,6 +1249,8 @@ private:
 class ProcessManager {
 private:
   containers::LockedHashMap<ProcessId, shared_ptr<Process>> processes_;
+  containers::IrqSpinLock job_control_lock_;
+  [[nodiscard]] bool group_exists_locked(ProcessId pgid, ProcessId sid) const noexcept;
   containers::AtomicCounter<ProcessId> next_pid_;
 
   containers::PerCpuAtomicCounter<u64> total_context_switches_;
@@ -1174,8 +1261,13 @@ public:
   // PID zero is reserved for kernel/idle ownership; the first process is init (1).
   ProcessManager() noexcept : next_pid_(1) {}
 
-  [[nodiscard]] KernelResult<shared_ptr<Process>>
-  create_process(ProcessId parent_pid = INVALID_PROCESS_ID, shared_ptr<capability::Object> domain_scope = {}) noexcept;
+  [[nodiscard]] KernelResult<shared_ptr<Process>> create_process(ProcessId parent_pid = INVALID_PROCESS_ID,
+                                                                 shared_ptr<capability::Object> domain_scope = {},
+                                                                 const Process *credential_source = nullptr,
+                                                                 bool inherit_group = false) noexcept;
+  void mark_exec_committed(Process &process) noexcept;
+  [[nodiscard]] KernelResult<bool> set_process_group(const Process &caller, Process &target, ProcessId pgid) noexcept;
+  [[nodiscard]] bool create_session(Process &caller) noexcept;
   [[nodiscard]] VoidResult terminate_process(ProcessId pid, i32 exit_code) noexcept;
 
   [[nodiscard]] shared_ptr<Process> find_process(ProcessId pid) const noexcept;

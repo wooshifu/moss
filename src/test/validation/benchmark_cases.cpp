@@ -47,6 +47,64 @@ namespace ut = boost::ut;
 namespace bench = moss::bench;
 
 namespace moss::test::validation {
+#if defined(MOSS_ARCH_X64)
+constexpr u16 pit_min_ticks = 16'384;
+constexpr u16 pit_max_ticks = 60'000;
+
+const char *calibrate_benchmark_pit(bench::Clock &clock) {
+  constexpr u64 pit_hz = 1'193'182;
+  clock.frequency = 0;
+  clock.uncertainty_ppm = 0;
+  u64 frequencies[3]{};
+  for (unsigned i = 0; i < 3; ++i) {
+    if (clock.reference_ticks[i] < pit_min_ticks || clock.reference_ticks[i] > pit_max_ticks) {
+      return "pit_interval";
+    }
+    if (clock.calibration_ticks[i] > ~u64{0} / pit_hz) {
+      return "tsc_overflow";
+    }
+    frequencies[i] = clock.calibration_ticks[i] * pit_hz / clock.reference_ticks[i];
+  }
+  u64 low = frequencies[0], high = frequencies[0];
+  for (u64 frequency : frequencies) {
+    if (frequency < low) {
+      low = frequency;
+    }
+    if (frequency > high) {
+      high = frequency;
+    }
+  }
+  if (!low) {
+    return "pit_zero_frequency";
+  }
+  // The minimum PIT interval bounds each rate below 2^50, so the percentage products fit.
+  const u64 spread = high - low;
+  if (spread * 100 > low * 5) {
+    return "pit_spread";
+  }
+  if (spread > ~u64{0} / 1'000'000) {
+    return "pit_ppm_overflow";
+  }
+  clock.frequency = frequencies[0] + frequencies[1] + frequencies[2] - low - high;
+  // Scale relative spread by 10^6 for ppm and add a policy margin of 1000 ppm
+  // (0.1%); the margin has no recorded measurement-based derivation.
+  clock.uncertainty_ppm = static_cast<unsigned>(spread * 1'000'000 / low) + 1000;
+  return nullptr;
+}
+
+static void log_clock_rejection(const bench::Clock &clock, const char *reason) {
+  // The host rejects the zero-frequency clock event before it can accept calibration events.
+  logging::klog::error("Benchmark clock rejected reason={} source={} frequency={}", reason, clock.source,
+                       clock.frequency);
+  for (unsigned i = 0; i < 3; ++i) {
+    if (clock.reference_ticks[i]) {
+      logging::klog::error("PIT sample={} ticks={} reference_ticks={}", i, clock.calibration_ticks[i],
+                           clock.reference_ticks[i]);
+    }
+  }
+}
+#endif
+
 bench::Clock discover_clock() {
   bench::Clock result;
 #if defined(MOSS_ARCH_ARM64)
@@ -81,9 +139,9 @@ bench::Clock discover_clock() {
       u16 low = in(0x40);
       return static_cast<u16>(low | (static_cast<u16>(in(0x40)) << 8));
     };
-    u64 frequencies[3]{};
+    result.source = "pit.channel0";
     // Three independent samples let the median reject one outlier. The 5%
-    // maximum spread below is a calibration acceptance policy, not precision proof.
+    // maximum spread is a calibration acceptance policy, not precision proof.
     for (unsigned sample = 0; sample < 3; ++sample) {
       // 0x30 selects channel 0, low/high access, binary mode 0. Reload 0xffff
       // provides a finite countdown; an observed wrap invalidates the sample.
@@ -96,36 +154,22 @@ bench::Clock discover_clock() {
       // One million port-read attempts bounds a stalled PIT. Require at least
       // 16384 reference ticks (~13.7 ms); the 60000-tick ceiling stays below a
       // full 16-bit countdown. Exact retry/window tuning evidence is not recorded.
-      for (u32 retry = 0; retry < 1000000 && first - last < 16384; ++retry) {
+      for (u32 retry = 0; retry < 1000000 && first - last < pit_min_ticks; ++retry) {
         last = count();
       }
       u64 end = bench::read_counter();
-      if (last > first || first - last < 16384 || first - last > 60000 || end <= start) {
+      if (last > first || first - last < pit_min_ticks || first - last > pit_max_ticks || end <= start) {
+        log_clock_rejection(result, end <= start ? "tsc_not_advancing" : "pit_interval");
+        logging::klog::error("PIT sample={} first={} last={} tsc_start={} tsc_end={}", sample, first, last, start, end);
         return {};
       }
       result.calibration_ticks[sample] = end - start;
       result.reference_ticks[sample] = static_cast<u64>(first - last);
-      // Convert using the PC PIT's 1,193,182 Hz reference, also QEMU's PIT_FREQ:
-      // https://github.com/qemu/qemu/blob/master/include/hw/timer/i8254.h
-      frequencies[sample] = (end - start) * 1193182ULL / result.reference_ticks[sample];
     }
-    u64 low = frequencies[0], high = frequencies[0];
-    for (u64 frequency : frequencies) {
-      if (frequency < low) {
-        low = frequency;
-      }
-      if (frequency > high) {
-        high = frequency;
-      }
-    }
-    if (!low || (high - low) * 100 > low * 5) {
+    if (const char *reason = calibrate_benchmark_pit(result)) {
+      log_clock_rejection(result, reason);
       return {};
     }
-    result.frequency = frequencies[0] + frequencies[1] + frequencies[2] - low - high;
-    // Scale relative spread by 10^6 for ppm and add a policy margin of 1000 ppm
-    // (0.1%); the margin has no recorded measurement-based derivation.
-    result.uncertainty_ppm = static_cast<unsigned>((high - low) * 1000000 / low) + 1000;
-    result.source = "pit.channel0";
   }
 #endif
   u64 begin = bench::read_counter();
@@ -135,11 +179,19 @@ bench::Clock discover_clock() {
   for (unsigned i = 0; i < 4096; ++i) {
     u64 current = bench::read_counter();
     if (current < previous) {
+#if defined(MOSS_ARCH_X64)
+      log_clock_rejection(result, "tsc_regressed");
+      logging::klog::error("TSC probe={} previous={} current={}", i, previous, current);
+#endif
       return {};
     }
     previous = current;
   }
   if (previous <= begin || result.frequency < 1000 || result.frequency > 100000000000ULL) {
+#if defined(MOSS_ARCH_X64)
+    log_clock_rejection(result, previous <= begin ? "tsc_stalled" : "frequency_range");
+    logging::klog::error("TSC begin={} end={}", begin, previous);
+#endif
     return {};
   }
   return result;

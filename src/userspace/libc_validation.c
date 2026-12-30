@@ -2,6 +2,8 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
+#include <limits.h>
 #include <sched.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -119,31 +121,59 @@ static int system_affinity_runtime(void) {
   return 37;
 }
 
-static int system_memory_runtime(void) {
-  const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+// Both passes must execute the same instructions so a cold code page cannot skew the measured release.
+__attribute__((noinline)) static int system_memory_pass(int warmup) {
+  enum { pages = 16 };
+  const long page_size = sysconf(_SC_PAGESIZE);
+  if (page_size <= 0 || (size_t)page_size > SIZE_MAX / pages) {
+    return 1;
+  }
   // Sixteen touched pages make the change visible without stressing small guests.
-  const size_t length = page * 16;
+  const size_t page = (size_t)page_size;
+  const size_t length = page * pages;
   volatile char *area = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   struct sysinfo before, during, after;
-  if ((void *)area == MAP_FAILED || sysinfo(&before)) {
+  if ((void *)area == MAP_FAILED) {
+    return 1;
+  }
+  const long available_before = sysconf(_SC_AVPHYS_PAGES);
+  if (sysinfo(&before)) {
+    munmap((void *)area, length);
     return 1;
   }
   for (size_t i = 0; i < length; i += page) {
     area[i] = 1; // Force lazy anonymous pages to become real physical allocations.
   }
-  if (sysinfo(&during) || during.totalram != before.totalram || before.freeram < during.freeram ||
+  // Keep other libc calls outside the interval measuring release of the sixteen pages.
+  const long available = sysconf(_SC_AVPHYS_PAGES);
+  int during_status = sysinfo(&during);
+  int released = munmap((void *)area, length);
+  int snapshot = sysinfo(&after);
+  if (during_status || during.totalram != before.totalram || before.freeram < during.freeram ||
       (before.freeram - during.freeram) * before.mem_unit < length) {
     return 2;
   }
-  long available = sysconf(_SC_AVPHYS_PAGES);
-  if (available <= 0 || (unsigned long)available * page > before.freeram * before.mem_unit ||
-      munmap((void *)area, length) || sysinfo(&after) || after.totalram != before.totalram ||
-      after.freeram < during.freeram || (after.freeram - during.freeram) * after.mem_unit < length) {
+  if (available_before <= 0 || available <= 0 || available_before - available < pages ||
+      (unsigned long)available > before.freeram * before.mem_unit / page || released || snapshot ||
+      after.totalram != before.totalram ||
+      (!warmup && (after.freeram < during.freeram || (after.freeram - during.freeram) * after.mem_unit < length))) {
+    printf("SYSTEM_MEMORY_FAIL unmap=%d sysinfo=%d available=%ld before=%lu during=%lu after=%lu unit=%u "
+           "available_before=%ld warmup=%d\n",
+           released, snapshot, available, before.freeram, during.freeram, snapshot ? 0UL : after.freeram,
+           before.mem_unit, available_before, warmup);
     return 3;
+  }
+  if (warmup) {
+    return 0;
   }
   printf("SYSTEM_MEMORY before=%lu allocated=%lu released=%lu bytes=%lu\n", before.freeram * before.mem_unit,
          during.freeram * during.mem_unit, after.freeram * after.mem_unit, (unsigned long)length);
   return 37;
+}
+
+static int system_memory_runtime(void) {
+  int status = system_memory_pass(1);
+  return status ? status : system_memory_pass(0);
 }
 
 static int capture_system_command(const char *script, char *output, size_t capacity) {
@@ -326,11 +356,51 @@ static int uname_runtime(void) {
   return uname(&native) == 0 && !memcmp(&native, &result.identity, sizeof(native)) ? 0 : 11;
 }
 
+// Only the last group grants read access. Preserve the duplicate and the order across fork and exec.
+static const gid_t permission_groups[] = {94, 94, 93};
+
+static int permission_groups_match(void) {
+  gid_t actual[3] = {0};
+  return getgroups(0, NULL) == 3 && getgroups(3, actual) == 3 && !memcmp(actual, permission_groups, sizeof(actual));
+}
+
+static int saved_ids_after_exec(void) {
+  if (getuid() != 0 || geteuid() != 98 || getgid() != 0 || getegid() != 97) {
+    return 36;
+  }
+  // Real UID 0 cannot clear the inherited list while the effective UID is unprivileged.
+  if (!permission_groups_match() || setgroups(0, NULL) != -1 || errno != EPERM || !permission_groups_match()) {
+    return 44;
+  }
+  // Make both saved IDs distinct from the real and effective IDs before fork.
+  if (seteuid(0) || setegid(95) || seteuid(96)) {
+    return 38;
+  }
+  pid_t child = fork();
+  if (!child) {
+    if (getuid() != 0 || geteuid() != 96 || getgid() != 0 || getegid() != 95 || !permission_groups_match()) {
+      _exit(40);
+    }
+    // Real UID 0 alone must not authorize an arbitrary change.
+    if (setegid(98) != -1 || errno != EPERM || seteuid(97) != -1 || errno != EPERM) {
+      _exit(41);
+    }
+    if (setegid(97) || seteuid(98) || getegid() != 97 || geteuid() != 98 || getgid() != 0 || getuid() != 0) {
+      _exit(42);
+    }
+    _exit(37);
+  }
+  int status;
+  if (child < 0 || waitpid(child, &status, 0) != child || !WIFEXITED(status)) {
+    return 43;
+  }
+  return WEXITSTATUS(status);
+}
+
 static int filesystem_permissions_runtime(void) {
   // Directory modes 0555/0777/0700 distinguish search-only, public mutation
   // and owner-only search; file modes 0600/0000 separate owner access from
-  // the initial create-open exception. Control 511/38 drops this child to UID/GID
-  // 99, a non-root identity distinct from the parent-owned fixture (UID/GID 0).
+  // the initial create-open exception. The child drops to UID/GID 99.
   if (mkdir("/permission-lock", 0555) || mkdir("/permission-open", 0777) || mkdir("/permission-hidden", 0700) ||
       mkdir("/permission-lock/sub", 0777)) {
     return 1;
@@ -355,11 +425,57 @@ static int filesystem_permissions_runtime(void) {
   if (count < 0 || close(source) || close(program)) {
     return 8;
   }
+  if (getgroups(0, NULL) != 0 || setegid(93)) {
+    return 45;
+  }
+  // Group members can read, but must not fall back to the write bit for others.
+  const char *group_path = "/permission-lock/group";
+  int group_fd = open(group_path, O_CREAT | O_EXCL | O_WRONLY, 0042);
+  if (group_fd < 0 || close(group_fd) || setegid(0) || setgroups(3, permission_groups) || !permission_groups_match()) {
+    return 46;
+  }
+  gid_t untouched = 0;
+  if (getgroups(1, &untouched) != -1 || errno != EINVAL || untouched != 0) {
+    return 47;
+  }
+  const gid_t invalid[] = {92, (gid_t)-1};
+  errno = 0;
+  if (setgroups(2, invalid) != -1 || errno != EINVAL || !permission_groups_match()) {
+    return 48;
+  }
   pid_t child = fork();
   if (!child) {
-    // Validation-image fixture only: the production control hook returns ENOSYS.
-    if (syscall3(511, 38, 0, 0) || getuid() != 99 || geteuid() != 99 || getgid() != 99 || getegid() != 99) {
+    if (setegid(98) || seteuid(98) || getuid() != 0 || geteuid() != 98 || getgid() != 0 || getegid() != 98 ||
+        access("/permission-lock/data", R_OK) || open("/permission-lock/data", O_RDONLY) != -1 || errno != EACCES) {
+      _exit(30);
+    }
+    // Real root can write, while the effective user gets only supplementary group read access.
+    group_fd = open(group_path, O_RDONLY);
+    if (group_fd < 0 || close(group_fd) || access(group_path, W_OK) || open(group_path, O_WRONLY) != -1 ||
+        errno != EACCES) {
+      _exit(51);
+    }
+    if (faccessat(AT_FDCWD, "permission-lock/data", R_OK, 0) || seteuid(0) || setegid(0)) {
+      _exit(32);
+    }
+    if (setgid(99) || setuid(99) || getuid() != 99 || geteuid() != 99 || getgid() != 99 || getegid() != 99) {
       _exit(10);
+    }
+    if (setgroups(1, permission_groups) != -1 || errno != EPERM || !permission_groups_match()) {
+      _exit(49);
+    }
+    if (access(group_path, R_OK) || access(group_path, W_OK) != -1 || errno != EACCES) {
+      _exit(50);
+    }
+    char output[1];
+    if (capture_system_command("test -r /permission-lock/group && ! test -w /permission-lock/group", output,
+                               sizeof(output))) {
+      _exit(52);
+    }
+    if (setuid(0) != -1 || errno != EPERM || setgid(0) != -1 || errno != EPERM || seteuid(0) != -1 || errno != EPERM ||
+        setegid(0) != -1 || errno != EPERM || setuid((uid_t)-1) != -1 || errno != EINVAL || setgid((gid_t)-1) != -1 ||
+        errno != EINVAL || setuid(99) || setgid(99) || kill(getppid(), 0) != -1 || errno != EPERM) {
+      _exit(31);
     }
     char bytes[4];
     // An inherited, already authorized descriptor remains usable after the drop.
@@ -369,6 +485,10 @@ static int filesystem_permissions_runtime(void) {
     errno = 0;
     if (open("/permission-lock/data", O_RDONLY) != -1 || errno != EACCES) {
       _exit(12);
+    }
+    errno = 0;
+    if (faccessat(AT_FDCWD, "permission-lock/data", R_OK, 0) != -1 || errno != EACCES) {
+      _exit(33);
     }
     errno = 0;
     if (open("/permission-lock/data", O_WRONLY | O_TRUNC) != -1 || errno != EACCES) {
@@ -463,10 +583,24 @@ static int filesystem_permissions_runtime(void) {
   if (!child) {
     char *forbidden[] = {"libc_validation", "forbidden-exec", NULL};
     errno = 0;
-    _exit(execve("/permission-lock/program", forbidden, NULL) == -1 && errno == EACCES ? 37 : 28);
+    if (execve("/permission-lock/program", forbidden, NULL) != -1 || errno != EACCES) {
+      _exit(28);
+    }
+    if (setegid(97) || seteuid(98)) {
+      _exit(34);
+    }
+    char *args[] = {"libc_validation", "saved-ids-after-exec", NULL};
+    execve("/libc_validation.elf", args, NULL);
+    _exit(35);
   }
-  if (child < 0 || waitpid(child, &status, 0) != child || status != (37 << 8)) {
+  if (child < 0 || waitpid(child, &status, 0) != child || !WIFEXITED(status)) {
     return 28;
+  }
+  if (WEXITSTATUS(status) != 37) {
+    return WEXITSTATUS(status);
+  }
+  if (!permission_groups_match() || setgroups(0, NULL) || getgroups(0, NULL) != 0 || unlink(group_path)) {
+    return 52;
   }
   char bytes[4];
   struct stat metadata;
@@ -483,6 +617,11 @@ static int filesystem_permissions_runtime(void) {
 }
 
 static int terminal_runtime(void) {
+  int input = open("/dev/console", O_RDONLY | O_NONBLOCK);
+  char byte;
+  if (input < 0 || read(input, &byte, 1) != -1 || errno != EAGAIN || close(input)) {
+    return 12;
+  }
   int console = open("/dev/console", O_WRONLY);
   if (console < 0) {
     return 1;
@@ -568,6 +707,24 @@ static int access_runtime(void) {
   return access("/access-file", F_OK) == -1 && errno == ENOENT ? 0 : 7;
 }
 
+// The parent stays on CPU 0. Exercise a second CPU whenever one is online.
+static int filesystem_peer_cpu(void) {
+  const long online = sysconf(_SC_NPROCESSORS_ONLN);
+  if (online < 1) {
+    return -1;
+  }
+  return online > 1;
+}
+
+static int pin_filesystem_peer(void) {
+  const int cpu = filesystem_peer_cpu();
+  if (cpu < 0) {
+    return -1;
+  }
+  const unsigned mask = 1U << cpu;
+  return syscall3(SYS_SCHED_SETAFFINITY, 0, sizeof(mask), (long)&mask) ? -1 : cpu;
+}
+
 static int working_directory_runtime(void) {
   char cwd[256];
   if (getcwd(cwd, sizeof(cwd)) != cwd || strcmp(cwd, "/")) {
@@ -635,11 +792,11 @@ static int working_directory_runtime(void) {
   }
   pid_t child = fork();
   if (!child) {
-    unsigned mask = 2;
+    const int peer = pin_filesystem_peer();
     unsigned long pause = 1000000;
     char byte;
-    if (syscall3(20, 0, sizeof(mask), (long)&mask) || syscall2(SYS_NANOSLEEP, (long)&pause, 0) || current_cpu() != 1 ||
-        close(go[1]) || close(ready[0]) || !getcwd(cwd, sizeof(cwd)) || strcmp(cwd, "/cwd-sandbox/child") ||
+    if (peer < 0 || syscall2(SYS_NANOSLEEP, (long)&pause, 0) || current_cpu() != peer || close(go[1]) ||
+        close(ready[0]) || !getcwd(cwd, sizeof(cwd)) || strcmp(cwd, "/cwd-sandbox/child") ||
         write(ready[1], "R", 1) != 1 || read(go[0], &byte, 1) != 1 || byte != 'G' || !getcwd(cwd, sizeof(cwd)) ||
         strcmp(cwd, "/cwd-moved/child") || chdir("..") || close(go[0]) || close(ready[1])) {
       _exit(98);
@@ -670,6 +827,57 @@ static int working_directory_runtime(void) {
     return 14;
   }
   return 0;
+}
+
+static int process_group_runtime(void) {
+  const pid_t group = getpgrp();
+  int ready[2], go[2];
+  if (group <= 0 || pipe(ready)) {
+    return 0;
+  }
+  if (pipe(go)) {
+    close(ready[0]);
+    close(ready[1]);
+    return 0;
+  }
+  char byte;
+  const pid_t child = fork();
+  if (!child) {
+    char *args[] = {"libc_validation", "group-after-exec", NULL};
+    if (close(ready[0]) || close(go[1]) || dup2(go[0], STDIN_FILENO) < 0 || dup2(ready[1], STDOUT_FILENO) < 0 ||
+        close(go[0]) || close(ready[1]) || getpgrp() != group) {
+      _exit(98);
+    }
+    errno = 0;
+    if (execve("/missing-exec", args, NULL) != -1 || errno != ENOENT || write(STDOUT_FILENO, "F", 1) != 1 ||
+        read(STDIN_FILENO, &byte, 1) != 1 || byte != 'G' || getpgrp() != getpid()) {
+      _exit(98);
+    }
+    execve("/libc_validation.elf", args, NULL);
+    _exit(99);
+  }
+  int cleanup = close(ready[1]);
+  cleanup |= close(go[0]);
+  // Repeat the same join on either side of successful exec while the child waits for us.
+  int ok = child > 0 && !cleanup && read(ready[0], &byte, 1) == 1 && byte == 'F' && getpgid(child) == group &&
+           !setpgid(child, 0) && getpgid(child) == child && !setpgid(child, group) && getpgid(child) == group &&
+           !setpgid(child, child) && write(go[1], "G", 1) == 1 && read(ready[0], &byte, 1) == 1 && byte == 'E';
+  if (ok) {
+    errno = 0;
+    ok = setpgid(child, group) == -1 && errno == EACCES && getpgid(child) == child && getpgrp() == group;
+  }
+  // EOF releases the child on both success and failure.
+  cleanup |= close(go[1]);
+  cleanup |= close(ready[0]);
+  if (child < 0) {
+    return 0;
+  }
+  int status;
+  pid_t waited;
+  do {
+    waited = waitpid(child, &status, 0);
+  } while (waited < 0 && errno == EINTR);
+  return ok && !cleanup && waited == child && status == (39 << 8);
 }
 
 static void handle_usr1(int signo) {
@@ -737,13 +945,55 @@ static int signal_runtime(void) {
   return sigaction(33, NULL, &observed) == -1 && errno == EINVAL;
 }
 
+// Both libc entry points use SYS_PIPE2's two ints. Catch a legacy two-long copy.
+struct pipe_pair {
+  int fds[2];
+  unsigned long guard;
+};
+
+static int pipe_copyout_runtime(void) {
+  int slots[2] = {-1, -1};
+  char byte;
+  if (pipe2(slots, O_NONBLOCK) || fcntl(slots[0], F_GETFD) != 0 || fcntl(slots[1], F_GETFD) != 0 ||
+      fcntl(slots[0], F_GETFL) != (O_RDONLY | O_NONBLOCK) || fcntl(slots[1], F_GETFL) != (O_WRONLY | O_NONBLOCK) ||
+      read(slots[0], &byte, 1) != -1 || errno != EAGAIN || close(slots[0]) || close(slots[1])) {
+    return 1;
+  }
+  if (syscall2(SYS_PIPE2, -1, O_CLOEXEC | O_NONBLOCK) != -EFAULT) {
+    return 2;
+  }
+  const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+  int *readonly = mmap(NULL, page, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (readonly == MAP_FAILED || syscall2(SYS_PIPE2, (long)readonly, O_CLOEXEC) != -EFAULT) {
+    return 3;
+  }
+  // Both reservations must be available again, even after a late copyout fault.
+  struct pipe_pair next = {{-1, -1}, 0x12345678};
+  if (syscall2(SYS_PIPE2, (long)next.fds, 0) || next.guard != 0x12345678 || next.fds[0] != slots[0] ||
+      next.fds[1] != slots[1] || close(next.fds[0]) || close(next.fds[1])) {
+    return 4;
+  }
+  errno = 0;
+  if (pipe(readonly) != -1 || errno != EFAULT) {
+    return 5;
+  }
+  errno = 0;
+  if (pipe2(readonly, O_CLOEXEC | O_NONBLOCK) != -1 || errno != EFAULT || munmap(readonly, page)) {
+    return 6;
+  }
+  int fds[2] = {-1, -1};
+  if (pipe(fds) || fds[0] != slots[0] || fds[1] != slots[1] || fcntl(fds[0], F_GETFD) != 0 ||
+      fcntl(fds[1], F_GETFD) != 0 || fcntl(fds[0], F_GETFL) != O_RDONLY || fcntl(fds[1], F_GETFL) != O_WRONLY) {
+    return 7;
+  }
+  if (write(fds[1], "p", 1) != 1 || read(fds[0], &byte, 1) != 1 || byte != 'p' || close(fds[1]) || close(fds[0])) {
+    return 8;
+  }
+  return 0;
+}
+
 static int pipe_runtime(void) {
-  struct {
-    int fds[2];
-    unsigned long guard;
-    // libc expects two 32-bit ints; native pipe copies two 64-bit longs into
-    // adapter storage. The adjacent nonzero guard catches copying them here directly.
-  } pipe_result = {{-1, -1}, 0x12345678};
+  struct pipe_pair pipe_result = {{-1, -1}, 0x12345678};
   if (pipe(pipe_result.fds) || pipe_result.guard != 0x12345678) {
     return 0;
   }
@@ -760,8 +1010,20 @@ static int pipe_runtime(void) {
   if (fcntl(-1, F_GETFL) != -1 || errno != EBADF) {
     return 0;
   }
-  errno = 0;
-  if (fcntl(input, F_SETFL, O_NONBLOCK) != -1 || errno != ENOSYS || fcntl(input, F_GETFL) != O_RDONLY) {
+  char byte = 0;
+  if (fcntl(input, F_SETFL, O_NONBLOCK) || fcntl(duplicate, F_GETFL) != (O_RDONLY | O_NONBLOCK) ||
+      fcntl(output, F_GETFL) != O_WRONLY || read(duplicate, &byte, 1) != -1 || errno != EAGAIN) {
+    return 0;
+  }
+  if (syscall3(SYS_FCNTL, input, F_SETFL, 1L << 32) != -EINVAL || fcntl(input, F_GETFL) != (O_RDONLY | O_NONBLOCK) ||
+      fcntl(duplicate, F_SETFL, 0) || fcntl(input, F_GETFL) != O_RDONLY) {
+    return 0;
+  }
+  // One queued byte leaves the pipe just short of room for an atomic write.
+  static const char record[4096] = {0};
+  if (fcntl(output, F_SETFL, O_NONBLOCK) || fcntl(output, F_GETFL) != (O_WRONLY | O_NONBLOCK) ||
+      write(output, "!", 1) != 1 || write(output, record, sizeof(record)) != -1 || errno != EAGAIN ||
+      read(input, &byte, 1) != 1 || byte != '!') {
     return 0;
   }
   if (syscall2(SYS_FCNTL, input, 3 + (1UL << 32)) != -ENOSYS) {
@@ -775,13 +1037,36 @@ static int pipe_runtime(void) {
   if (isatty(-1) != 0 || errno != EBADF) {
     return 0;
   }
-  char byte = 0;
   if (write(output, "m", 1) != 1 || read(duplicate, &byte, 1) != 1 || byte != 'm' || close(output) ||
       read(input, &byte, 1) != 0 || close(duplicate) || close(input)) {
     return 0;
   }
   errno = 0;
-  return pipe2(pipe_result.fds, O_CLOEXEC) == -1 && errno == ENOSYS && pipe_result.guard == 0x12345678;
+  if (pipe2(pipe_result.fds, O_APPEND) != -1 || errno != EINVAL || pipe2(pipe_result.fds, O_CLOEXEC | O_NONBLOCK) ||
+      pipe_result.guard != 0x12345678) {
+    return 0;
+  }
+  input = pipe_result.fds[0];
+  output = pipe_result.fds[1];
+  if (fcntl(input, F_GETFL) != (O_RDONLY | O_NONBLOCK) || fcntl(output, F_GETFL) != (O_WRONLY | O_NONBLOCK) ||
+      read(input, &byte, 1) != -1 || errno != EAGAIN) {
+    return 0;
+  }
+  pid_t child = fork();
+  if (child == 0) {
+    _exit(fcntl(input, F_GETFD) == FD_CLOEXEC && fcntl(output, F_GETFD) == FD_CLOEXEC && !fcntl(input, F_SETFD, 0) &&
+                  !fcntl(input, F_SETFL, 0)
+              ? 0
+              : 1);
+  }
+  int status = -1;
+  return child > 0 && waitpid(child, &status, 0) == child && status == 0 && fcntl(input, F_GETFD) == FD_CLOEXEC &&
+         fcntl(input, F_GETFL) == O_RDONLY && !close(output) && !read(input, &byte, 1) && !close(input);
+}
+
+static int closed_on_exec(int fd) {
+  errno = 0;
+  return fcntl(fd, F_GETFD) == -1 && errno == EBADF;
 }
 
 static int descriptor_runtime(void) {
@@ -808,9 +1093,23 @@ static int descriptor_runtime(void) {
       return 11;
     }
   }
-  char original[2];
-  if (read(boundary_fd, original, sizeof(original)) != sizeof(original) || memcmp(original, "fd", sizeof(original)) ||
-      close(boundary_fd) || unlink("/descriptor-width")) {
+  // Creation flags must neither truncate the existing data nor change the access mode.
+  if (fcntl(boundary_fd, F_SETFL, O_CREAT | O_TRUNC) || fcntl(boundary_fd, F_GETFL) != O_RDWR) {
+    return 13;
+  }
+  const int both = O_APPEND | O_NONBLOCK;
+  if (fcntl(boundary_fd, F_SETFL, both) || fcntl(boundary_fd, F_GETFL) != (O_RDWR | both) ||
+      fcntl(boundary_fd, F_SETFL, O_APPEND) || fcntl(boundary_fd, F_GETFL) != (O_RDWR | O_APPEND)) {
+    return 14;
+  }
+  if (write(boundary_fd, "!", 1) != 1 || fcntl(boundary_fd, F_SETFL, both) ||
+      fcntl(boundary_fd, F_GETFL) != (O_RDWR | both) || fcntl(boundary_fd, F_SETFL, 0) ||
+      fcntl(boundary_fd, F_GETFL) != O_RDWR) {
+    return 15;
+  }
+  char original[3];
+  if (lseek(boundary_fd, 0, SEEK_SET) != 0 || read(boundary_fd, original, sizeof(original)) != sizeof(original) ||
+      memcmp(original, "fd!", sizeof(original)) || close(boundary_fd) || unlink("/descriptor-width")) {
     return 12;
   }
   const long ignored_modes[] = {-1, 1L << 32};
@@ -844,21 +1143,38 @@ static int descriptor_runtime(void) {
       fcntl(fd, F_GETFD) != 0 || fcntl(fd, F_SETFD, FD_CLOEXEC)) {
     return 3;
   }
+  int pair[2] = {-1, -1};
+  if (pipe2(pair, O_CLOEXEC) || fcntl(pair[0], F_GETFD) != FD_CLOEXEC || fcntl(pair[1], F_GETFD) != FD_CLOEXEC ||
+      fcntl(pair[0], F_GETFL) != O_RDONLY || fcntl(pair[1], F_GETFL) != O_WRONLY) {
+    return 30;
+  }
   pid_t child = fork();
   if (!child) {
-    char *args[] = {"libc_validation", "fd-after-exec", NULL};
+    char endpoints[sizeof("255 255")];
+    snprintf(endpoints, sizeof(endpoints), "%d %d", pair[0], pair[1]);
+    char *args[] = {"libc_validation", "fd-after-exec", endpoints, NULL};
     errno = 0;
     if (fcntl(200, F_GETFD) != FD_CLOEXEC || execve("/missing-exec", args, NULL) != -1 || errno != ENOENT ||
-        fcntl(200, F_GETFD) != FD_CLOEXEC) {
+        fcntl(200, F_GETFD) != FD_CLOEXEC || fcntl(pair[0], F_GETFD) != FD_CLOEXEC ||
+        fcntl(pair[1], F_GETFD) != FD_CLOEXEC) {
       _exit(98);
     }
     execve("/libc_validation.elf", args, NULL);
     _exit(99);
   }
   int status;
-  if (child < 0 || waitpid(child, &status, 0) != child || status != (39 << 8) || fcntl(200, F_GETFD) != FD_CLOEXEC ||
-      close(200) || close(201) || close(fd)) {
+  if (child < 0 || waitpid(child, &status, 0) != child || !WIFEXITED(status)) {
     return 4;
+  }
+  if (WEXITSTATUS(status) == 141) {
+    return 31;
+  }
+  if (WEXITSTATUS(status) != 39 || fcntl(200, F_GETFD) != FD_CLOEXEC || close(200) || close(201) || close(fd)) {
+    return 4;
+  }
+  if (fcntl(pair[0], F_GETFD) != FD_CLOEXEC || fcntl(pair[1], F_GETFD) != FD_CLOEXEC || close(pair[0]) ||
+      close(pair[1])) {
+    return 32;
   }
   return 0;
 }
@@ -991,16 +1307,17 @@ static int rename_runtime(void) {
   }
   pid_t child = fork();
   if (!child) {
-    unsigned mask = 2; // CPU 1; the validation parent is pinned to CPU 0.
     char byte, bytes[3];
-    if (syscall3(20, 0, sizeof(mask), (long)&mask) || close(source) || close(go[1]) || close(reply[0]) ||
-        write(reply[1], "R", 1) != 1 || read(go[0], &byte, 1) != 1 || byte != 'G') {
+    const int peer = pin_filesystem_peer();
+    if (peer < 0 || close(source) || close(go[1]) || close(reply[0]) || write(reply[1], "R", 1) != 1 ||
+        read(go[0], &byte, 1) != 1 || byte != 'G') {
       _exit(161);
     }
     // Parent has closed its old-target descriptor and atomically replaced the
     // pathname. This child is the sole remaining owner of the removed file.
-    if (fstat(target, &current) || current.st_ino != replaced.st_ino || current.st_nlink != 0 ||
-        lseek(target, 0, SEEK_SET) != 0 || read(target, bytes, 3) != 3 || memcmp(bytes, "old", 3)) {
+    if (current_cpu() != peer || fstat(target, &current) || current.st_ino != replaced.st_ino ||
+        current.st_nlink != 0 || lseek(target, 0, SEEK_SET) != 0 || read(target, bytes, 3) != 3 ||
+        memcmp(bytes, "old", 3)) {
       _exit(162);
     }
     int moved = open("/libc-rename-target", O_RDONLY);
@@ -1023,6 +1340,52 @@ static int rename_runtime(void) {
   }
   errno = 0;
   return stat("/libc-rename-source", &current) == -1 && errno == ENOENT ? 0 : 6;
+}
+
+static int truncate_runtime(void) {
+  const char *dir = "/libc-truncate", *path = "/libc-truncate/data", *moved = "/libc-truncate/moved";
+  if (mkdir(dir, 0700)) {
+    return 1;
+  }
+  int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+  int reader = open(path, O_RDONLY);
+  struct stat st;
+  char bytes[6];
+  int error = 0;
+  // Both independent offsets lie beyond the shortened file.
+  if (fd < 0 || reader < 0 || chdir(dir) || write(fd, "abcdef", 6) != 6 || lseek(reader, 4, SEEK_SET) != 4) {
+    error = 2;
+  } else if (truncate("data", 2) || fstat(fd, &st) || st.st_size != 2 || lseek(fd, 0, SEEK_CUR) != 6 ||
+             lseek(reader, 0, SEEK_CUR) != 4) {
+    error = 3;
+  } else if (rename(path, moved) || ftruncate(fd, 5) || stat(moved, &st) || st.st_size != 5 ||
+             lseek(fd, 0, SEEK_CUR) != 6 || lseek(reader, 0, SEEK_CUR) != 4) {
+    error = 4;
+  } else if (ftruncate(-1, 0) != -1 || errno != EBADF || ftruncate(reader, 0) != -1 || errno != EINVAL ||
+             truncate(dir, 0) != -1 || errno != EISDIR || ftruncate(fd, -1) != -1 || errno != EINVAL ||
+             truncate(path, 0) != -1 || errno != ENOENT || truncate(moved, -1) != -1 || errno != EINVAL ||
+             truncate("/libc_validation.elf", 0) != -1 || errno != EACCES || truncate("/dev/null", 0) != -1 ||
+             errno != EINVAL) {
+    error = 5;
+  } else if (lseek(reader, 0, SEEK_SET) != 0 || read(reader, bytes, sizeof(bytes)) != 5 ||
+             memcmp(bytes, "ab\0\0\0", 5)) {
+    error = 6;
+  } else if (unlink(moved) || truncate(moved, 0) != -1 || errno != ENOENT || ftruncate(fd, 0) || fstat(reader, &st) ||
+             st.st_nlink || st.st_size || lseek(fd, 0, SEEK_CUR) != 6 || lseek(reader, 0, SEEK_CUR) != 5) {
+    error = 7;
+  }
+  if (error && fd >= 0) {
+    unlink(path);
+    unlink(moved);
+  }
+  int cleanup = chdir("/");
+  cleanup |= reader >= 0 && close(reader);
+  cleanup |= fd >= 0 && close(fd);
+  cleanup |= rmdir(dir);
+  if (error) {
+    return error;
+  }
+  return cleanup ? 8 : 0;
 }
 
 static int directory_runtime(void) {
@@ -1129,6 +1492,7 @@ static int directory_entries_runtime(void) {
     return 8;
   }
   unsigned seen = 0;
+  unsigned mounts = 0;
   errno = 0;
   for (;;) {
     struct dirent *next = readdir(stream);
@@ -1137,9 +1501,269 @@ static int directory_entries_runtime(void) {
     }
     if (!strcmp(next->d_name, "null")) {
       seen += next->d_type == DT_CHR ? 1 : 100;
+    } else if (!strcmp(next->d_name, "shm")) {
+      mounts += next->d_type == DT_DIR ? 1 : 100;
     }
   }
-  return errno || seen != 1 || closedir(stream) ? 9 : 0;
+  const int read_error = errno;
+  return closedir(stream) || read_error || seen != 1 || mounts != 1 ? 9 : 0;
+}
+
+enum { caught_sigbus_exit = 47 };
+
+static void handle_sigbus(int signo) { _exit(signo == SIGBUS ? caught_sigbus_exit : 1); }
+
+static int expect_sigbus(const volatile unsigned char *address, void (*handler)(int), int blocked) {
+  const pid_t child = fork();
+  if (child < 0) {
+    return 0;
+  }
+  if (!child) {
+    struct sigaction action = {0};
+    action.sa_handler = handler;
+    if (sigemptyset(&action.sa_mask) || sigaction(SIGBUS, &action, NULL)) {
+      _exit(1);
+    }
+    if (blocked && (sigaddset(&action.sa_mask, SIGBUS) || sigprocmask(SIG_BLOCK, &action.sa_mask, NULL))) {
+      _exit(1);
+    }
+    (void)*address;
+    _exit(2);
+  }
+  int status;
+  pid_t waited;
+  do {
+    waited = waitpid(child, &status, 0);
+  } while (waited < 0 && errno == EINTR);
+  if (waited != child) {
+    return 0;
+  }
+  if (handler == handle_sigbus && !blocked) {
+    return WIFEXITED(status) && WEXITSTATUS(status) == caught_sigbus_exit;
+  }
+  return WIFSIGNALED(status) && WTERMSIG(status) == SIGBUS;
+}
+
+static int file_mapping_runtime(size_t page) {
+  const char *path = "/boundary_load.elf";
+  int fd = open(path, O_RDONLY), writer = open(path, O_WRONLY), device = open("/dev/null", O_RDONLY);
+  int scratch = open("/libc-mmap", O_CREAT | O_EXCL | O_RDWR, 0600);
+  struct stat st;
+  if (fd < 0 || writer < 0 || device < 0 || scratch < 0 || write(scratch, "x", 1) != 1 || fstat(fd, &st) || !page ||
+      st.st_size <= (off_t)page || st.st_size % (off_t)page == 0) {
+    return 1;
+  }
+  errno = 0;
+  if (mmap(NULL, page, PROT_READ, MAP_PRIVATE, device, 0) != MAP_FAILED || errno != ENODEV ||
+      mmap(NULL, page, PROT_READ, MAP_SHARED, fd, 0) != MAP_FAILED || errno != ENODEV) {
+    return 2;
+  }
+  volatile char *snapshot = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE, scratch, 0);
+  // Overwrite and extend before the first fault to distinguish a snapshot from a live file.
+  if (snapshot == MAP_FAILED || lseek(scratch, 0, SEEK_CUR) != 1 || lseek(scratch, 0, SEEK_SET) != 0 ||
+      write(scratch, "yz", 2) != 2 || snapshot[0] != 'x') {
+    return 30;
+  }
+  for (size_t i = 1; i < page; ++i) {
+    if (snapshot[i]) {
+      return 31;
+    }
+  }
+  snapshot[0] = 'a';
+  snapshot[1] = 'b';
+  errno = 0;
+  if (madvise((void *)snapshot, page, MADV_DONTNEED) != -1 || errno != EINVAL) {
+    return 32;
+  }
+  char bytes[2];
+  if (lseek(scratch, 0, SEEK_SET) != 0 || read(scratch, bytes, 2) != 2 || memcmp(bytes, "yz", 2) ||
+      ftruncate(scratch, 0) || lseek(scratch, 0, SEEK_END) != 0 || snapshot[0] != 'a' || snapshot[1] != 'b' ||
+      munmap((void *)snapshot, page)) {
+    return 33;
+  }
+  if (mmap(NULL, page, PROT_READ, MAP_PRIVATE, writer, 0) != MAP_FAILED || errno != EACCES ||
+      mmap(NULL, page, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0) != MAP_FAILED || errno != EACCES || close(writer) ||
+      close(device) || close(scratch) || unlink("/libc-mmap")) {
+    return 3;
+  }
+  const size_t used = (size_t)st.st_size % page;
+  const off_t offset = st.st_size - (off_t)used;
+  if (mmap(NULL, page, PROT_READ, MAP_PRIVATE, -1, 0) != MAP_FAILED || errno != EBADF ||
+      mmap(NULL, page, PROT_READ, MAP_PRIVATE, fd, 1) != MAP_FAILED || errno != EINVAL ||
+      mmap(NULL, page, PROT_READ, MAP_PRIVATE, fd, -(off_t)page) != MAP_FAILED || errno != EINVAL) {
+    return 4;
+  }
+  unsigned char *data = mmap(NULL, 2 * page, PROT_READ, MAP_PRIVATE, fd, offset);
+  unsigned char *beyond = mmap(NULL, page, PROT_READ, MAP_PRIVATE, fd, offset + (off_t)page);
+  // A short read into a zeroed page supplies both the archive bytes and the expected tail.
+  unsigned char expected[4096] = {0};
+  const int ready = data != MAP_FAILED && beyond != MAP_FAILED && page <= sizeof(expected) &&
+                    lseek(fd, 0, SEEK_CUR) == 0 && lseek(fd, offset, SEEK_SET) == offset &&
+                    read(fd, expected, page) == (ssize_t)used;
+  int error = 0;
+  if (close(fd) || !ready) {
+    error = 5;
+  } else if (data[0] != 0xc3 || data[used - 1] != 0xd4 || memcmp(data, expected, page)) {
+    error = 6;
+  } else if (!expect_sigbus(data + page, SIG_DFL, 0)) {
+    error = 34;
+  } else if (!expect_sigbus(beyond, handle_sigbus, 0)) {
+    error = 35;
+  } else if (!expect_sigbus(beyond, SIG_IGN, 0) || !expect_sigbus(data + page, handle_sigbus, 1)) {
+    error = 36;
+  }
+  if (beyond != MAP_FAILED && munmap(beyond, page) && !error) {
+    error = 9;
+  }
+  if (error) {
+    if (data != MAP_FAILED) {
+      munmap(data, 2 * page);
+    }
+    return error;
+  }
+  errno = 0;
+  if (getcwd((char *)data, page) || errno != EFAULT || mprotect(data, page, PROT_READ | PROT_WRITE) ||
+      data[0] != 0xc3) {
+    return 7;
+  }
+  data[0] = 37;
+  data[page - 1] = 19;
+  errno = 0;
+  if (madvise(data, page, MADV_DONTNEED) != -1 || errno != EINVAL || data[0] != 37 || data[page - 1] != 19) {
+    return 8;
+  }
+  unsigned char original;
+  fd = open(path, O_RDONLY);
+  if (fd < 0 || lseek(fd, offset, SEEK_SET) != offset || read(fd, &original, 1) != 1 || original != 0xc3 || close(fd) ||
+      munmap(data, 2 * page)) {
+    return 9;
+  }
+  return 0;
+}
+
+static int shm_open_fails(const char *name, int flags, int expected) {
+  errno = 0;
+  int fd = shm_open(name, flags, 0600);
+  if (fd == -1) {
+    return errno == expected;
+  }
+  close(fd);
+  return 0;
+}
+
+static int shm_runtime(size_t page) {
+  const char *invalid[] = {"", "/", "/.", "/..", "/libc/shm"};
+  for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+    errno = 0;
+    if (shm_unlink(invalid[i]) != -1 || errno != EINVAL || !shm_open_fails(invalid[i], O_RDONLY, EINVAL)) {
+      return 1;
+    }
+  }
+  char too_long[NAME_MAX + 3];
+  memset(too_long, 'x', sizeof(too_long));
+  too_long[0] = '/';
+  too_long[sizeof(too_long) - 1] = 0;
+  if (!shm_open_fails(too_long, O_RDONLY, ENAMETOOLONG)) {
+    return 1;
+  }
+
+  const char *name = "/libc-shm";
+  const int create = O_CREAT | O_EXCL | O_RDWR;
+  int fd = shm_open(name, create, 0600);
+  if (fd < 0) {
+    return 2;
+  }
+  int reader = shm_open(name, O_RDONLY, 0);
+  struct stat st;
+  int error = 0;
+  volatile char *shared = MAP_FAILED, *readonly = MAP_FAILED;
+  if (reader < 0 || !shm_open_fails(name, create, EEXIST) || fcntl(fd, F_GETFD) != FD_CLOEXEC ||
+      fcntl(reader, F_GETFD) != FD_CLOEXEC || fstat(fd, &st) || st.st_size || ftruncate(fd, (off_t)page) ||
+      fstat(reader, &st) || st.st_size != (off_t)page || write(fd, "A", 1) != 1) {
+    error = 3;
+  } else {
+    shared = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    readonly = mmap(NULL, page, PROT_READ, MAP_SHARED, reader, 0);
+    if (shared == MAP_FAILED || readonly == MAP_FAILED || shared[0] != 'A' || readonly[0] != 'A' ||
+        readonly[page - 1] || mprotect((void *)readonly, page, PROT_READ | PROT_WRITE) != -1 || errno != EACCES ||
+        getcwd((char *)readonly, page) || errno != EFAULT) {
+      error = 4;
+    } else {
+      char byte;
+      shared[0] = 'B';
+      if (readonly[0] != 'B' || read(reader, &byte, 1) != 1 || byte != 'B' || write(fd, "C", 1) != 1 ||
+          shared[1] != 'C' || readonly[1] != 'C') {
+        error = 5;
+      } else if (ftruncate(fd, 0) != -1 || errno != EBUSY || ftruncate(fd, (off_t)page + 1) != -1 || errno != EBUSY ||
+                 lseek(fd, 0, SEEK_END) != (off_t)page || write(fd, "x", 1) != -1 || errno != EBUSY ||
+                 !shm_open_fails(name, O_RDWR | O_TRUNC, EBUSY) || fstat(fd, &st) || st.st_size != (off_t)page ||
+                 ftruncate(fd, (off_t)page) || readonly[0] != 'B' || readonly[1] != 'C') {
+        error = 6;
+      }
+    }
+  }
+
+  if (!error) {
+    char tail[2] = {'x', 'y'};
+    const size_t end = page - sizeof(tail);
+    shared[end - 1] = 'P';
+    shared[end] = 'X';
+    shared[page - 1] = 'Y';
+    if (ftruncate(fd, (off_t)end) || lseek(reader, 0, SEEK_END) != (off_t)end || readonly[end - 1] != 'P' ||
+        shared[end] || shared[page - 1] || readonly[end] || readonly[page - 1]) {
+      error = 11;
+    } else {
+      // Stores beyond EOF are shared, but must not become file data on regrowth.
+      shared[end] = 'x';
+      shared[page - 1] = 'y';
+      if (readonly[end] != 'x' || readonly[page - 1] != 'y' || read(reader, tail, sizeof(tail)) != 0 ||
+          ftruncate(fd, (off_t)page) || fstat(reader, &st) || st.st_size != (off_t)page || readonly[end - 1] != 'P' ||
+          shared[end] || shared[page - 1] || readonly[end] || readonly[page - 1] ||
+          read(reader, tail, sizeof(tail)) != sizeof(tail) || tail[0] || tail[1]) {
+        error = 12;
+      }
+    }
+  }
+
+  int cleanup = close(fd);
+  cleanup |= reader >= 0 && close(reader);
+  cleanup |= shm_unlink(name);
+  // Only the two mappings retain the old bytes when the name is reused.
+  if (!error && (cleanup || !shm_open_fails(name, O_RDONLY, ENOENT))) {
+    error = 7;
+  }
+  if (!error) {
+    fd = shm_open(name, create, 0600);
+    if (fd < 0) {
+      error = 7;
+    } else if (fstat(fd, &st) || st.st_size || ftruncate(fd, (off_t)page)) {
+      error = 8;
+    } else {
+      volatile char *fresh = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+      if (fresh == MAP_FAILED || fresh[0] || fresh[page - 1]) {
+        error = 8;
+      } else {
+        shared[page - 1] = 'D';
+        fresh[0] = 'E';
+        if (readonly[0] != 'B' || readonly[page - 1] != 'D' || fresh[0] != 'E' || fresh[page - 1] ||
+            ftruncate(fd, 0) != -1 || errno != EBUSY) {
+          error = 9;
+        }
+      }
+      cleanup |= fresh != MAP_FAILED && munmap((void *)fresh, page);
+      cleanup |= ftruncate(fd, 0);
+    }
+    if (fd >= 0) {
+      cleanup |= close(fd);
+      cleanup |= shm_unlink(name);
+    }
+  }
+  cleanup |= readonly != MAP_FAILED && munmap((void *)readonly, page);
+  cleanup |= shared != MAP_FAILED && munmap((void *)shared, page);
+  if (error) {
+    return error;
+  }
+  return cleanup ? 10 : 0;
 }
 
 // Resolve TLS afresh after fork; the compiler may otherwise reuse a TLS address
@@ -1189,6 +1813,13 @@ int main(int argc, char **argv) {
     }
     return 39;
   }
+  if (argc == 3 && !strcmp(argv[1], "fd-after-exec")) {
+    int input, output;
+    if (sscanf(argv[2], "%d %d", &input, &output) != 2 || !closed_on_exec(input) || !closed_on_exec(output)) {
+      return 141;
+    }
+    return closed_on_exec(200) && fcntl(201, F_GETFD) == 0 && fcntl(201, F_GETFL) == O_RDONLY ? 39 : 140;
+  }
   if (argc != 2) {
     return 90;
   }
@@ -1210,18 +1841,20 @@ int main(int argc, char **argv) {
   if (!strcmp(argv[1], "credentials-after-exec")) {
     return getuid() == 99 && geteuid() == 99 && getgid() == 99 && getegid() == 99 ? 37 : 29;
   }
+  if (!strcmp(argv[1], "saved-ids-after-exec")) {
+    return saved_ids_after_exec();
+  }
   if (!strcmp(argv[1], "snapshot")) {
     return executable_snapshot_child();
   }
+  if (!strcmp(argv[1], "group-after-exec")) {
+    char byte;
+    return getpgrp() == getpid() && write(STDOUT_FILENO, "E", 1) == 1 && read(STDIN_FILENO, &byte, 1) == 0 ? 39 : 98;
+  }
   if (!strcmp(argv[1], "cwd-after-exec")) {
     char cwd[256];
-    return getcwd(cwd, sizeof(cwd)) && !strcmp(cwd, "/cwd-moved") && current_cpu() == 1 ? 39 : 199;
-  }
-  if (!strcmp(argv[1], "fd-after-exec")) {
-    errno = 0;
-    return fcntl(200, F_GETFD) == -1 && errno == EBADF && fcntl(201, F_GETFD) == 0 && fcntl(201, F_GETFL) == O_RDONLY
-               ? 39
-               : 140;
+    const int peer = filesystem_peer_cpu();
+    return peer >= 0 && getcwd(cwd, sizeof(cwd)) && !strcmp(cwd, "/cwd-moved") && current_cpu() == peer ? 39 : 199;
   }
   if (!strcmp(argv[1], "after-exec")) {
     const char *value = getenv("MOSS_TEST"), *empty = getenv("MOSS_EMPTY"), *equal = getenv("MOSS_EQ");
@@ -1251,10 +1884,7 @@ int main(int argc, char **argv) {
   if (cwd_error) {
     return 170 + cwd_error;
   }
-  pid_t initial_group = getpgrp();
-  errno = 0;
-  // The native setpgrp syscall ignores arguments; libc must reject general setpgid.
-  if (initial_group <= 0 || setpgid(getpid(), getpid()) != -1 || errno != ENOSYS || getpgrp() != initial_group) {
+  if (!process_group_runtime()) {
     return 161;
   }
   if (!signal_runtime()) {
@@ -1262,6 +1892,10 @@ int main(int argc, char **argv) {
   }
   if (!pipe_runtime()) {
     return 106;
+  }
+  int copyout_error = pipe_copyout_runtime();
+  if (copyout_error) {
+    return 50 + copyout_error;
   }
   int descriptor_error = descriptor_runtime();
   if (descriptor_error) {
@@ -1278,6 +1912,10 @@ int main(int argc, char **argv) {
   int rename_error = rename_runtime();
   if (rename_error) {
     return 155 + rename_error;
+  }
+  int truncate_error = truncate_runtime();
+  if (truncate_error) {
+    return 240 + truncate_error;
   }
   int seek_fd = open("/fixture.bin", O_RDONLY);
   if (seek_fd < 0 || syscall3(SYS_LSEEK, seek_fd, 0, 1L << 32) != -EINVAL ||
@@ -1332,7 +1970,8 @@ int main(int argc, char **argv) {
   volatile double twice = 2.0;
   volatile long double wide = 4.0L;
   volatile long long integer = 7;
-  if (single * single != 2.25F || twice * single != 3.0 || twice / 4.0 != 0.5 || wide / twice != 2.0L ||
+  const float factor = single;
+  if (factor * single != 2.25F || twice * single != 3.0 || twice / 4.0 != 0.5 || wide / twice != 2.0L ||
       (long long)(wide + single) != 5 || (float)wide != 4.0F || (long double)integer != 7.0L) {
     return 96;
   }
@@ -1340,6 +1979,66 @@ int main(int argc, char **argv) {
   if (initial_break <= 0) {
     return 109;
   }
+  const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+  const int shared_flags = MAP_SHARED | MAP_ANONYMOUS;
+  errno = 0;
+  if (mmap(NULL, page, PROT_READ | PROT_EXEC, shared_flags, -1, 0) != MAP_FAILED || errno != EACCES ||
+      mmap(NULL, page, PROT_READ, shared_flags | MAP_PRIVATE, -1, 0) != MAP_FAILED || errno != EINVAL) {
+    return 60;
+  }
+  errno = 0;
+  if (mmap(NULL, page, PROT_READ, shared_flags, 0, 0) != MAP_FAILED || errno != EINVAL ||
+      mmap(NULL, page, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, (off_t)page) != MAP_FAILED || errno != EINVAL) {
+    return 65;
+  }
+  int file_error = file_mapping_runtime(page);
+  if (file_error) {
+    return 80 + file_error;
+  }
+  int shm_error = shm_runtime(page);
+  if (shm_error) {
+    return 188 + shm_error;
+  }
+  char *readonly = mmap(NULL, page, PROT_READ, shared_flags, -1, 0);
+  errno = 0;
+  if (readonly == MAP_FAILED || readonly[0] || getcwd(readonly, page) || errno != EFAULT || readonly[0] ||
+      munmap(readonly, page)) {
+    return 61;
+  }
+  if (mprotect(readonly, page, PROT_READ) != -1 || errno != ENOMEM) {
+    return 71;
+  }
+  // Leave the right page untouched until the child splits the mapping and faults it in.
+  char *mapping = mmap(NULL, 3 * page, PROT_READ | PROT_WRITE, shared_flags, -1, 0);
+  volatile char *shared = mapping;
+  if (mapping == MAP_FAILED || shared[0] || shared[page]) {
+    return 62;
+  }
+  if (mprotect(mapping + 1, page, PROT_READ) != -1 || errno != EINVAL ||
+      mprotect(mapping, page, PROT_READ | PROT_EXEC) != -1 || errno != EACCES ||
+      mprotect(mapping, 0, PROT_READ) != -1 || errno != EINVAL) {
+    return 72;
+  }
+  shared[0] = 'P';
+  errno = 0;
+  if (madvise(mapping, page, MADV_DONTNEED) != -1 || errno != EINVAL || shared[0] != 'P') {
+    return 77;
+  }
+  // Probe copyout and copyin without faulting the worker. Keep the mapping intact for the child's split.
+  errno = 0;
+  if (mprotect(mapping, 3 * page, PROT_READ) || getcwd(mapping, page) || errno != EFAULT || shared[0] != 'P') {
+    return 73;
+  }
+  errno = 0;
+  if (mprotect(mapping, 3 * page, PROT_NONE) || write(STDOUT_FILENO, mapping, 1) != -1 || errno != EFAULT) {
+    return 74;
+  }
+  errno = 0;
+  if (getcwd(mapping, page) || errno != EFAULT || mprotect(mapping, 3 * page, PROT_READ | PROT_WRITE) ||
+      shared[0] != 'P') {
+    return 75;
+  }
+  shared[page] = 'M';
   errno = E2BIG;
   pid_t child = fork();
   if (child < 0) {
@@ -1352,14 +2051,49 @@ int main(int argc, char **argv) {
     if (syscall1(SYS_BRK, 0) != initial_break) {
       _exit(109);
     }
+    if (shared[0] != 'P' || shared[page] != 'M' || munmap(mapping + page, page) || getcwd(mapping + page, page) ||
+        errno != EFAULT || shared[2 * page]) {
+      _exit(63);
+    }
+    // Restoring write access with two owners must keep the left page shared.
+    errno = 0;
+    if (mprotect(mapping, 1, PROT_READ) || getcwd(mapping, page) || errno != EFAULT ||
+        mprotect(mapping, page, PROT_READ | PROT_WRITE) || shared[0] != 'P') {
+      _exit(76);
+    }
+    // Repeating the cut must leave both shared fragments writable.
+    if (munmap(mapping + page, page)) {
+      _exit(66);
+    }
+    shared[0] = 'L';
+    shared[2 * page] = 'R';
+    if (munmap(mapping, 3 * page)) {
+      _exit(67);
+    }
+    errno = 0;
+    if (getcwd(mapping, page) || errno != EFAULT) {
+      _exit(68);
+    }
+    errno = 0;
+    if (getcwd(mapping + 2 * page, page) || errno != EFAULT) {
+      _exit(69);
+    }
     // A forked libc must be able to acquire new anonymous memory, not only
     // reuse the parent's already-mapped allocator arenas.
-    char *area = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (area == MAP_FAILED || area[0] || area[4095]) {
+    char *area = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (area == MAP_FAILED || area[0] || area[page - 1]) {
       _exit(107);
     }
     area[0] = 37;
-    if (munmap(area, 4096)) {
+    area[page - 1] = 19;
+    errno = 0;
+    if (madvise(area, page, MADV_WILLNEED) != -1 || errno != EINVAL || area[0] != 37 || area[page - 1] != 19) {
+      _exit(78);
+    }
+    if (madvise(area, 1, MADV_DONTNEED) || area[0] || area[page - 1]) {
+      _exit(79);
+    }
+    if (munmap(area, page)) {
       _exit(108);
     }
     tls_value = 101;
@@ -1387,6 +2121,17 @@ int main(int argc, char **argv) {
   int status = 0;
   if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status) != 39) {
     return 102;
+  }
+  if (shared[0] != 'L' || shared[page] != 'M' || shared[2 * page] != 'R') {
+    return 64;
+  }
+  // The parent now owns the last mapping of all three backing frames.
+  const long free_before = sysconf(_SC_AVPHYS_PAGES);
+  if (munmap(mapping, 3 * page)) {
+    return 64;
+  }
+  if (free_before < 0 || sysconf(_SC_AVPHYS_PAGES) - free_before < 3) {
+    return 70;
   }
   return write(1, "mlibc runtime ok\n", 17) == 17 ? 37 : 94;
 }

@@ -761,8 +761,10 @@ extern "C" void x64_interrupt_handler(u64 vector, u64 error_code, [[maybe_unused
     moss::boot::early_print("  LAPIC timer configured (vec=48, masked)\n");
   }
 
-  if (!moss::kernel::hal::timer::calibrate()) {
-    moss::boot::early_print("BOOT ERROR: PIT/TSC/APIC clock calibration failed\n");
+  if (const auto calibration = moss::kernel::hal::timer::calibrate(); !calibration) {
+    moss::boot::early_print("BOOT ERROR: PIT/TSC/APIC clock calibration failed: ");
+    moss::boot::early_print(moss::kernel::hal::timer::pit_error_message(calibration.error()));
+    moss::boot::early_print("\n");
     return ::moss::kernel::VoidResult{::moss::kernel::ErrorCode::NotSupported};
   }
   moss::boot::early_print("x64 interrupt/exception setup complete\n\n");

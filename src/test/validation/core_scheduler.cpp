@@ -89,10 +89,45 @@ void wake_and_migrate_edges() {
   CfsScheduler::set_current_task(nullptr);
   scheduler->reset_current_to_min_vruntime();
   CfsScheduler::set_current_task(original);
+
+  // Wake the real worker twice before its continuation is saved. Bootstrap must
+  // honor the new affinity even though prepare_sleep recorded the old CPU.
+  if (ut::expect(g_scheduler && original && g_num_cpus >= 2 && original->cpu_affinity_mask.low_word() == 1)) {
+    const u32 target = 1;
+    const auto pin = [&](u32 owner) {
+      containers::LockGuard<containers::IrqSpinLock> guard(original->sleep_lock);
+      g_scheduler->set_task_affinity_mask(original, CpuBitmap::single(owner).low_word());
+    };
+    const auto running_on = [&](u32 owner, u32 previous) {
+      return arch::get_current_cpu_id() == owner && CfsScheduler::get_current_task() == original &&
+             CfsScheduler::get_current_task_on_cpu(previous) != original && original->cpu == owner &&
+             original->state == ProcessState::Running && original->sleep_handoff.load() == 0 &&
+             !original->se.rb_on_rq && !original->rt_on_rq;
+    };
+    ut::expect(!g_scheduler->migrate_current(target) && running_on(cpu, target));
+    if (ut::expect(g_scheduler->prepare_sleep() == original)) {
+      g_scheduler->task_wakeup(original, cpu);
+      pin(target);
+      g_scheduler->task_wakeup(original, target);
+      const bool pending = original->sleep_handoff.load() == 2 && original->state == ProcessState::Sleeping &&
+                           original->cpu == cpu && !original->se.rb_on_rq && !original->rt_on_rq;
+      g_scheduler->commit_sleep();
+      const bool resumed = running_on(target, cpu);
+      pin(cpu);
+      const bool requested = original->need_resched;
+      g_scheduler->check_need_resched();
+      const bool returned = running_on(cpu, target);
+      if (!returned) {
+        ut::expect(g_scheduler->migrate_current(cpu));
+      }
+      ut::expect(pending);
+      ut::expect(resumed);
+      ut::expect(requested && returned);
+    }
+  }
   if (restore_irqs) {
     arch::enable_interrupts();
   }
-  ut::expect(true);
 }
 void tick_edge_paths() {
   using namespace process;
@@ -175,6 +210,61 @@ void tick_edge_paths() {
     arch::enable_interrupts();
   }
 }
+
+template <usize N> bool valid_cfs_tree(process::CfsRunqueue &queue, process::Thread *const (&tasks)[N], u32 expected) {
+  static_assert(N <= 32);
+  const void *root = nullptr;
+  u32 count = 0;
+  u64 weight = 0;
+  for (usize i = 0; i < N; ++i) {
+    const auto &se = tasks[i]->se;
+    if (se.rb_on_rq != ((expected & (1U << i)) != 0)) {
+      return false;
+    }
+    if (se.rb_on_rq) {
+      ++count;
+      weight += se.weight.load();
+      if (!se.rb_parent) {
+        root = &se.rb_data;
+      }
+    }
+  }
+
+  // Resolve links only against this fixture. Reject cycles before following them or calling the queue's walkers.
+  u32 seen = 0;
+  process::Thread *first = nullptr, *last = nullptr;
+  const auto black_height = [&](const auto &self, const void *node, const void *parent, bool parent_red) -> u32 {
+    if (!node) {
+      return 1;
+    }
+    usize i = 0;
+    while (i < N && node != &tasks[i]->se.rb_data) {
+      ++i;
+    }
+    if (i == N || (seen & (1U << i)) != 0) {
+      return 0;
+    }
+    seen |= 1U << i;
+    const auto &se = tasks[i]->se;
+    if (!se.rb_on_rq || se.rb_data != tasks[i] || se.rb_parent != parent || (parent_red && se.rb_red)) {
+      return 0;
+    }
+    const auto left = self(self, se.rb_left, node, se.rb_red);
+    if (!left || (last && (last->se.vruntime > se.vruntime ||
+                           (last->se.vruntime == se.vruntime && last->tid > tasks[i]->tid)))) {
+      return 0;
+    }
+    if (!first) {
+      first = tasks[i];
+    }
+    last = tasks[i];
+    const auto right = self(self, se.rb_right, node, se.rb_red);
+    return left == right ? left + static_cast<u32>(!se.rb_red) : 0;
+  };
+  return black_height(black_height, root, nullptr, true) != 0 && seen == expected && queue.nr_running() == count &&
+         queue.total_weight() == weight && queue.pick_next_task() == first && queue.pick_last_task() == last;
+}
+
 void ipc_cycle_and_tree_edges() {
   using namespace process;
   unique_ptr<CfsScheduler> scheduler(new CfsScheduler());
@@ -231,16 +321,26 @@ void ipc_cycle_and_tree_edges() {
   u32 cursor[nodes]{};
   for (usize i = 0; i < nodes; ++i) {
     tree[i]->se.vruntime = 10 * (i + 1);
+    tree[i]->se.weight = 1024 + static_cast<u32>(i);
   }
   usize permutation = 0;
   bool intact = true;
   for (;;) {
     CfsRunqueue queue;
+    u32 expected = 0;
     for (usize i = 0; i < nodes; ++i) {
       queue.enqueue_task(tree[i]);
+      expected |= 1U << i;
+      if (!ut::expect(valid_cfs_tree(queue, tree, expected))) {
+        return;
+      }
     }
     for (usize i = 0; i < nodes; ++i) {
       queue.dequeue_task(tree[order[i]]);
+      expected &= ~(1U << order[i]);
+      if (!ut::expect(valid_cfs_tree(queue, tree, expected))) {
+        return;
+      }
     }
     intact = intact && queue.pick_next_task() == nullptr && !tree[0]->se.rb_on_rq;
     ++permutation;
@@ -665,6 +765,13 @@ void cpu_budget_queue(bool realtime) {
     }
   }
 
+  // A duplicate must not change which CPU still owns the parked task's unsaved continuation.
+  CfsScheduler::set_current_task(&limited);
+  scheduler->enqueue_task(&limited, (cpu + 1) % g_num_cpus);
+  scheduler->replenish_cpu_budgets(anchor_ns + period_ns);
+  ut::expect(limited.cpu == cpu && limited.budget_parked && limited.budget_throttle_count == 1 &&
+             !limited.se.rb_on_rq && !limited.rt_on_rq);
+  CfsScheduler::set_current_task(&caller);
   scheduler->replenish_cpu_budgets(anchor_ns + period_ns);
   const bool replenished = !limited.budget_parked && (limited.se.rb_on_rq || limited.rt_on_rq) &&
                            scheduler->get_cpu_nr_running(cpu) == 2 &&
@@ -713,17 +820,29 @@ void cpu_budget_queue(bool realtime) {
     affinity.se.exec_start = anchor_ns;
     if (ut::expect(affinity.se.cpu_budget.configure(runtime_ns, period_ns, anchor_ns))) {
       ut::expect(affinity.se.charge_runtime(anchor_ns + runtime_ns) == runtime_ns);
+      CfsScheduler::set_current_task(&affinity);
       scheduler->enqueue_task(&affinity, cpu);
       const bool parked = affinity.budget_parked && affinity.cpu == cpu && !affinity.se.rb_on_rq;
-      // A parked task can lose its old CPU while it waits for the next period.
+      // Affinity changes before bootstrap releases the parked task's saved continuation.
       {
         containers::LockGuard<containers::IrqSpinLock> guard(affinity.sleep_lock);
         scheduler->set_task_affinity_mask(&affinity, CpuBitmap::single(target).low_word());
       }
       scheduler->replenish_cpu_budgets(anchor_ns + period_ns);
+      ut::expect(CfsScheduler::get_current_task() == &affinity && affinity.state == ProcessState::Ready &&
+                 !affinity.cpu_affinity_mask.test(cpu) && affinity.budget_parked && affinity.cpu == cpu);
+      scheduler->finish_task_switch();
+      const bool released = !CfsScheduler::get_current_task() && affinity.is_preemptible();
+      CfsScheduler::set_current_task(&caller);
+      ut::expect(released && affinity.budget_parked && affinity.budget_throttle_count == 1 && affinity.cpu == cpu &&
+                 !affinity.se.rb_on_rq && !affinity.rt_on_rq && scheduler->get_cpu_nr_running(cpu) == 0 &&
+                 scheduler->get_cpu_nr_running(target) == 0);
+      scheduler->replenish_cpu_budgets(anchor_ns + period_ns);
       affinity_moved = parked && affinity.cpu == target && affinity.cpu_affinity_mask.test(affinity.cpu) &&
                        affinity.se.rb_on_rq && scheduler->get_cpu_nr_running(cpu) == 0 &&
                        scheduler->get_cpu_nr_running(target) == 1 && scheduler->pick_next_task(target) == &affinity;
+      ut::expect(!affinity.budget_parked && scheduler->take_next_task(target) == &affinity &&
+                 scheduler->take_next_task(target) == nullptr && scheduler->get_cpu_nr_running(target) == 0);
       scheduler->dequeue_task(&affinity);
     } else {
       affinity_moved = false;
@@ -1189,11 +1308,65 @@ void migration_current_owner() {
   CfsScheduler::set_current_task(&current);
   scheduler->enqueue_task(&peer, source);
   scheduler->enqueue_task(&current, source);
-  (void)balancer->migrate_task(source, target, *scheduler);
-  const bool retained = current.cpu == source && scheduler->pick_next_task(target) != &current;
+  const bool retained = balancer->migrate_task(source, target, *scheduler) && current.cpu == source &&
+                        scheduler->pick_next_task(source) == &current && scheduler->take_next_task(target) == &peer &&
+                        !peer.se.rb_on_rq && scheduler->take_next_task(target) == nullptr;
+
+  // Reverse affinity while the outgoing CPU still owns the unsaved continuation.
+  const auto no_remote_owner = [&] {
+    for (u32 cpu = 0; cpu < g_num_cpus; ++cpu) {
+      if (cpu != source && CfsScheduler::get_current_task_on_cpu(cpu) == &current) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const auto pin_outgoing = [&](u32 cpu) {
+    const auto mask = CpuBitmap::single(cpu).low_word();
+    {
+      containers::LockGuard<containers::IrqSpinLock> guard(current.sleep_lock);
+      scheduler->set_task_affinity_mask(&current, mask);
+    }
+    return current.cpu_affinity_mask.low_word() == mask &&
+           (cpu == source || scheduler->take_next_task(source) == nullptr) &&
+           CfsScheduler::get_current_task() == &current && no_remote_owner() && current.cpu == source &&
+           current.state == ProcessState::Ready && current.se.rb_on_rq && !current.rt_on_rq &&
+           scheduler->get_cpu_nr_running(source) == 1 && scheduler->pick_next_task(source) == &current &&
+           scheduler->get_cpu_nr_running(target) == 0 && scheduler->pick_next_task(target) == nullptr;
+  };
+  const bool deferred = pin_outgoing(target);
+  const bool withdrawn = pin_outgoing(source);
+  const bool deferred_again = pin_outgoing(target);
+  // A FIFO peer can keep winning on the source. Release must redirect before any further source selection.
+  peer.sched_class = SchedClass::RealTime;
+  peer.sched_policy = SchedPolicy::Fifo;
+  scheduler->enqueue_task(&peer, source);
+  scheduler->finish_task_switch();
+  const bool handed_off = !CfsScheduler::get_current_task() && no_remote_owner() && current.is_preemptible() &&
+                          current.cpu == target && current.state == ProcessState::Ready &&
+                          scheduler->get_cpu_nr_running(source) == 1 && scheduler->pick_next_task(source) == &peer &&
+                          scheduler->get_cpu_nr_running(target) == 1 && scheduler->take_next_task(target) == &current &&
+                          !current.se.rb_on_rq && scheduler->take_next_task(target) == nullptr &&
+                          scheduler->get_cpu_nr_running(target) == 0;
   scheduler->dequeue_task(&current);
   scheduler->dequeue_task(&peer);
+  peer.sched_class = SchedClass::Normal;
+  peer.sched_policy = SchedPolicy::Normal;
+
+  // Restrict the selected task while it is off both queues, before dispatch publishes Running.
+  scheduler->enqueue_task(&peer, source);
+  auto *selected = scheduler->take_next_task(source);
+  {
+    containers::LockGuard<containers::IrqSpinLock> guard(peer.sleep_lock);
+    scheduler->set_task_affinity_mask(&peer, CpuBitmap::single(target).low_word());
+  }
+  const bool redirected = selected == &peer && !scheduler->try_dispatch_task(selected) &&
+                          !CfsScheduler::get_current_task() && peer.state == ProcessState::Ready &&
+                          peer.cpu == target && scheduler->take_next_task(target) == &peer &&
+                          scheduler->take_next_task(target) == nullptr;
   CfsScheduler::set_current_task(original);
+  scheduler->dequeue_task(&peer);
+  peer.cpu_affinity_mask.set(source);
 
   // A pinned highest-vruntime task must not hide another eligible task.
   // These local queues never dispatch the synthetic contexts on the target.
@@ -1233,6 +1406,11 @@ void migration_current_owner() {
     arch::enable_interrupts();
   }
   ut::expect(retained);
+  ut::expect(deferred);
+  ut::expect(withdrawn);
+  ut::expect(deferred_again);
+  ut::expect(handed_off);
+  ut::expect(redirected);
   ut::expect(eligible_peer);
   ut::expect(moved);
   ut::expect(moved_back);
@@ -1362,11 +1540,11 @@ void runqueue_contracts() {
   ut::expect(cfs.nr_running() == 0 && cfs.total_weight() == 0 && cfs.pick_next_task() == nullptr);
   cfs.enqueue_task(nullptr);
   cfs.dequeue_task(nullptr);
-  ut::expect(cfs_params::nice_to_weight(100) == 1 && cfs_params::nice_to_weight(19) ==
-             cfs_params::NICE_TO_WEIGHT[cfs_params::nice_to_weight_index(19)]);
+  ut::expect(cfs_params::nice_to_weight(100) == 1 &&
+             cfs_params::nice_to_weight(19) == cfs_params::NICE_TO_WEIGHT[cfs_params::nice_to_weight_index(19)]);
   for (u32 i = 0; i < 8; ++i) {
     tasks[i].state = ProcessState::Ready;
-    tasks[i].se.vruntime = (i + 1) * 100;
+    tasks[i].se.vruntime = (i + 1) * 100ULL;
     tasks[i].se.weight = 1024 + i;
     tasks[i].se.prev_sum_exec_runtime = 0;
     tasks[i].cpu_affinity_mask = CpuBitmap::all();
@@ -1683,8 +1861,8 @@ void process_surfaces() {
     ut::expect(owned->add_vma(user_layout::STACK_TOP - user_layout::STACK_SIZE, user_layout::STACK_TOP,
                               vma_flags::READ | vma_flags::WRITE, VmaType::STACK));
     VirtAddr grown = 0;
-    ut::expect(owned->resolve_fault(user_layout::STACK_TOP - user_layout::STACK_SIZE - page,
-                                    mm::UserFaultAccess::Read, false, &grown));
+    ut::expect(owned->resolve_fault(user_layout::STACK_TOP - user_layout::STACK_SIZE - page, mm::UserFaultAccess::Read,
+                                    false, &grown));
     ut::expect(grown == user_layout::STACK_TOP - user_layout::STACK_SIZE - page);
     ut::expect(!owned->resolve_fault(USER_MAX, mm::UserFaultAccess::Read, false));
   }
@@ -1769,14 +1947,15 @@ void load_balancer_contracts() {
     tasks[i].se.vruntime = 100 + i;
     scheduler.enqueue_task(&tasks[i], other_cpu);
   }
-  ut::expect(balancer.idle_balance(current_cpu, scheduler));
   auto *saved_balancer = process::g_load_balancer;
   auto *saved_scheduler = process::g_scheduler;
-  process::g_load_balancer = &balancer;
-  process::g_scheduler = &scheduler;
-  process::try_idle_balance(current_cpu);
-  process::g_load_balancer = saved_balancer;
-  process::g_scheduler = saved_scheduler;
+  // Interrupts on every CPU must continue to see the live scheduler during these local migrations.
+  ut::expect(balancer.idle_balance(current_cpu, scheduler));
+  const auto attempts = balancer.get_stats(current_cpu).idle_balance_count;
+  (void)balancer.idle_balance(current_cpu, scheduler);
+  ut::expect(balancer.get_stats(current_cpu).idle_balance_count == attempts + 1);
+  process::try_idle_balance(g_num_cpus);
+  ut::expect(process::g_scheduler == saved_scheduler && process::g_load_balancer == saved_balancer);
   for (u32 i = 0; i < 3; ++i) {
     scheduler.dequeue_task(&tasks[i]);
   }
@@ -1898,9 +2077,15 @@ void budget_edges() {
 
 void scheduler_state_matrix() {
   using namespace process;
-  CfsScheduler scheduler;
+  // Both independent admission domains together exceed the worker's 64 KiB kernel stack.
+  unique_ptr<CfsScheduler> fixture(new CfsScheduler());
+  unique_ptr<CfsScheduler> empty_scheduler(new CfsScheduler());
+  if (!ut::expect(fixture && empty_scheduler)) {
+    return;
+  }
+  auto &scheduler = *fixture;
   Thread task(500, 0);
-  const ProcessState states[] = {ProcessState::Created, ProcessState::Ready,    ProcessState::Running,
+  const ProcessState states[] = {ProcessState::Created,  ProcessState::Ready,     ProcessState::Running,
                                  ProcessState::Sleeping, ProcessState::DiskSleep, ProcessState::Terminated,
                                  ProcessState::Zombie,   ProcessState::Stopped};
   u32 valid = 0;
@@ -1951,8 +2136,7 @@ void scheduler_state_matrix() {
   ut::expect(scheduler.request_cpu_budget(&budget_a, 1, 2) == BudgetProfileResult::AlreadyConfigured);
   ut::expect(scheduler.request_cpu_budget(&budget_b, 1, 3) == BudgetProfileResult::Invalid);
   ut::expect(scheduler.request_cpu_budget(&budget_b, 2, 2) == BudgetProfileResult::Capacity);
-  CfsScheduler empty_scheduler;
-  ut::expect(empty_scheduler.request_cpu_budget(&budget_c, 1, 2) == BudgetProfileResult::Applied);
+  ut::expect(empty_scheduler->request_cpu_budget(&budget_c, 1, 2) == BudgetProfileResult::Applied);
 
   Thread ipc_caller(630, 0), ipc_server(631, 0), ipc_next(632, 0), ipc_donor(633, 0);
   PriorityDonation donor_call{}, active_call{}, stale_call{};
@@ -2029,7 +2213,9 @@ void cfs_tree_internal_edges() {
   rt_one.rt.priority = 40;
   rt_two.rt.priority = 40;
   rt.enqueue_task(&rt_one);
+  rt.enqueue_task(&rt_one);
   rt.enqueue_task(&rt_two);
+  ut::expect(rt.nr_running() == 2);
   rt.requeue_task(nullptr);
   rt.requeue_task(&rt_one);
   ut::expect(rt.pick_next_task() == &rt_two);
@@ -2042,6 +2228,100 @@ void cfs_tree_internal_edges() {
   rt.requeue_task(&rt_three);
   rt.dequeue_task(&rt_three);
   ut::expect(rt.nr_running() == 0);
+}
+
+void runqueue_ownership() {
+  using namespace process;
+  // Charge the two-child root past both peers. Never walk a damaged tree again, even for cleanup.
+  {
+    Thread first(1, 0), middle(2, 0), last(3, 0);
+    Thread *tasks[] = {&middle, &first, &last};
+    CfsRunqueue queue;
+    first.se.vruntime = 10;
+    middle.se.vruntime = 20;
+    last.se.vruntime = 30;
+    for (auto *task : tasks) {
+      queue.enqueue_task(task);
+    }
+    CfsRunqueue other;
+    other.enqueue_task(&middle);
+    ut::expect(other.nr_running() == 0);
+    if (ut::expect(valid_cfs_tree(queue, tasks, 0b111))) {
+      queue.update_curr_task(&middle, 20);
+      ut::expect(middle.se.sum_exec_runtime == 20 && middle.se.vruntime == 40);
+      if (ut::expect(valid_cfs_tree(queue, tasks, 0b111))) {
+        // Reinsert the lowest TID last at the same vruntime as both peers.
+        queue.update_curr_task(&last, 10);
+        queue.update_curr_task(&first, 30);
+        if (!ut::expect(valid_cfs_tree(queue, tasks, 0b111))) {
+          return;
+        }
+        for (auto *task : tasks) {
+          queue.dequeue_task(task);
+        }
+        ut::expect(valid_cfs_tree(queue, tasks, 0));
+      }
+    }
+  }
+
+  if (!ut::expect(g_num_cpus >= 2)) {
+    return;
+  }
+  const auto cpu = arch::get_current_cpu_id();
+  const auto target = (cpu + 1) % g_num_cpus;
+  // Keep synthetic tasks behind the real CPUs' running threads so enqueue does not request preemption.
+  constexpr u64 base = 1ULL << 60;
+  const auto check_owner = [&](bool realtime) {
+    Thread task(0, 0);
+    unique_ptr<CfsScheduler> scheduler(new CfsScheduler());
+    if (!ut::expect(scheduler.get() != nullptr)) {
+      return;
+    }
+    task.se.vruntime = base;
+    if (realtime) {
+      task.sched_class = SchedClass::RealTime;
+      task.rt.priority = priority::DEFAULT_RT_PRIORITY;
+    }
+    scheduler->enqueue_task(&task, cpu);
+    // An empty destination exposes double ownership without self-linking a node in the source tree.
+    scheduler->enqueue_task(&task, target);
+    if (!ut::expect(task.cpu == cpu && task.state == ProcessState::Ready && task.se.rb_on_rq == !realtime &&
+                    task.rt_on_rq == realtime && scheduler->get_cpu_nr_running(cpu) == 1 &&
+                    scheduler->get_cpu_nr_running(target) == 0)) {
+      return;
+    }
+    ut::expect(scheduler->take_next_task(cpu) == &task && !task.se.rb_on_rq && !task.rt_on_rq &&
+               scheduler->get_cpu_nr_running(cpu) == 0);
+
+    // A remote affinity change must also move the last ready task, which balancing retains.
+    scheduler->enqueue_task(&task, cpu);
+    {
+      containers::LockGuard<containers::IrqSpinLock> guard(task.sleep_lock);
+      scheduler->set_task_affinity_mask(&task, CpuBitmap::single(target).low_word());
+    }
+    ut::expect(task.cpu == target && scheduler->take_next_task(cpu) == nullptr &&
+               scheduler->get_cpu_nr_running(target) == 1 && scheduler->take_next_task(target) == &task &&
+               !task.se.rb_on_rq && !task.rt_on_rq && scheduler->take_next_task(target) == nullptr);
+  };
+  check_owner(false);
+  check_owner(true);
+
+  Thread first(1, 0), second(2, 0), later(3, 0);
+  unique_ptr<CfsScheduler> scheduler(new CfsScheduler());
+  if (!ut::expect(scheduler.get() != nullptr)) {
+    return;
+  }
+  first.se.vruntime = second.se.vruntime = base + 10;
+  later.se.vruntime = base + 20;
+  scheduler->enqueue_task(&second, cpu);
+  scheduler->enqueue_task(&first, cpu);
+  scheduler->enqueue_task(&later, cpu);
+  // The cached minimum and its successor must agree even when the lower TID arrived second.
+  const auto take = [&](Thread *next, u32 remaining) {
+    return scheduler->take_next_task(cpu) == next && !next->se.rb_on_rq && !next->rt_on_rq &&
+           scheduler->get_cpu_nr_running(cpu) == remaining;
+  };
+  ut::expect(take(&first, 2) && take(&second, 1) && take(&later, 0) && scheduler->take_next_task(cpu) == nullptr);
 }
 
 void register_scheduler_cases() {
@@ -2077,6 +2357,7 @@ void register_scheduler_cases() {
     ut::register_test("wake_and_migrate_edges", wake_and_migrate_edges);
     ut::register_test("scheduler_state_matrix", scheduler_state_matrix);
     ut::register_test("cfs_tree_internal_edges", cfs_tree_internal_edges);
+    ut::register_test("runqueue_ownership", runqueue_ownership);
   });
 }
 

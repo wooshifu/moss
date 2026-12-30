@@ -1636,8 +1636,14 @@ int main(int argc, char **argv) {
         if (!group_id) {
           group_id = target->id;
         }
-        if (target->session_id != caller->session_id || target->session_id == target->id ||
-            (group_id != target->id && !group_exists(group_id, caller->session_id))) {
+        // This serialized request takes effect at the kernel's exec observation.
+        const long executed = target == caller ? 0 : syscall1(SYS_DOMAIN_EXECUTED, (long)target->domain);
+        if (executed < 0) {
+          response.payload[0] = MOSS_PROCESS_UNAVAILABLE;
+        } else if (executed) {
+          response.payload[0] = MOSS_PROCESS_CHILD_EXECUTED;
+        } else if (target->session_id != caller->session_id || target->session_id == target->id ||
+                   (group_id != target->id && !group_exists(group_id, caller->session_id))) {
           response.payload[0] = MOSS_PROCESS_DENIED;
         } else {
           changed_group = target;

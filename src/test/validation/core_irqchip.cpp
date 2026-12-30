@@ -1,9 +1,12 @@
 import moss.std;
 import moss.types;
 import moss.arch;
+import moss.containers;
 import moss.drivers.irqchip;
+import moss.hal.timer;
 import moss.interrupts;
 import moss.platform;
+import moss.process;
 
 #include "framework/ut_kernel.hpp"
 #include "validation/core_cases.hpp"
@@ -22,6 +25,7 @@ class SavedIrqState {
   platform::PlatformInfo saved_platform_ = platform::hardware;
   drivers::irqchip::GicVersion saved_version_ = drivers::irqchip::g_gic_version;
   VirtAddr saved_redist_ = drivers::irqchip::g_redist_base;
+  u32 saved_mailbox_ = drivers::irqchip::bcm2836::ipi_masks[0];
   u32 saved_masks_[16]{};
 
 public:
@@ -36,8 +40,37 @@ public:
     platform::hardware = saved_platform_;
     drivers::irqchip::g_gic_version = saved_version_;
     drivers::irqchip::g_redist_base = saved_redist_;
+    drivers::irqchip::bcm2836::ipi_masks[0] = saved_mailbox_;
     for (u32 i = 0; i < 16; ++i) {
       drivers::irqchip::g_gic_cpu_masks[i] = saved_masks_[i];
+    }
+  }
+};
+
+// SGIs 0..7 belong to the IPI classes and 8 is reserved for TLB shootdown.
+constexpr InterruptId hold_sgi = 9;
+
+struct PeerIrqs {
+  u32 parked = 0;
+  u32 restored = 0;
+  bool release = false;
+
+  static void hold(InterruptId /*id*/, void *context) noexcept {
+    auto &state = *static_cast<PeerIrqs *>(context);
+    const u32 cpu = arch::get_current_cpu_id();
+    if (cpu == 0 || cpu >= g_num_cpus || arch::interrupts_enabled()) {
+      return;
+    }
+    const auto version = drivers::irqchip::g_gic_version;
+    const auto base = platform::intc_cpu_base();
+    __atomic_fetch_or(&state.parked, 1U << cpu, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&state.release, __ATOMIC_ACQUIRE)) {
+      arch::cpu_yield();
+    }
+    // The next real IRQ must acknowledge through the original controller.
+    if (drivers::irqchip::g_gic_version == version && platform::intc_cpu_base() == base &&
+        arch::get_current_cpu_id() == cpu) {
+      __atomic_fetch_or(&state.restored, 1U << cpu, __ATOMIC_RELEASE);
     }
   }
 };
@@ -55,6 +88,50 @@ public:
     }
   }
 };
+
+bool set_peer_sgi(interrupts::GenericInterruptController &live, bool enable) {
+  // SGI enables are banked. Configure each peer while the live platform is still installed.
+  auto *worker = process::CfsScheduler::get_current_task();
+  auto *scheduler = process::g_scheduler;
+  if (!worker || !scheduler) {
+    return false;
+  }
+  const auto affinity = worker->cpu_affinity_mask.low_word();
+  const auto pin = [&](u32 mask) {
+    containers::LockGuard<containers::IrqSpinLock> guard(worker->sleep_lock);
+    scheduler->set_task_affinity_mask(worker, mask);
+  };
+  pin(CpuBitmap::all().low_word());
+  bool ok = true;
+  for (u32 cpu = 1; cpu < g_num_cpus; ++cpu) {
+    if (!scheduler->migrate_current(cpu) || arch::get_current_cpu_id() != cpu ||
+        !(enable ? live.enable_interrupt(hold_sgi) : live.disable_interrupt(hold_sgi))) {
+      ok = false;
+    }
+  }
+  const bool returned = scheduler->migrate_current(0) && arch::get_current_cpu_id() == 0;
+  pin(affinity);
+  return returned && ok && !arch::interrupts_enabled();
+}
+
+bool hold_peers(interrupts::GenericInterruptController &live, PeerIrqs &state, u32 peers) {
+  if (!set_peer_sgi(live, true)) {
+    return false;
+  }
+  arch::data_sync_barrier();
+  if (!live.send_sgi(hold_sgi, peers)) {
+    return false;
+  }
+  const auto start = hal::timer::read_counter();
+  const auto timeout = hal::timer::frequency(); // Allow one second for every peer to enter its IRQ handler.
+  while (__atomic_load_n(&state.parked, __ATOMIC_ACQUIRE) != peers) {
+    if (hal::timer::read_counter() - start >= timeout) {
+      return false;
+    }
+    arch::cpu_yield();
+  }
+  return true;
+}
 
 void prepare_platform(u32 cpus = 2) {
   for (auto &byte : irq_mmio) {
@@ -75,13 +152,32 @@ void prepare_platform(u32 cpus = 2) {
   drivers::irqchip::g_redist_base = hardware.intc.redist_base;
 }
 
+template <void (*Test)()> void isolated_case() {
+  IrqGuard guard;
+  const u32 peers = CpuBitmap::all().low_word() & ~1U;
+  PeerIrqs state;
+  auto *live = interrupts::g_gic;
+  if (peers && !ut::expect(live && live->register_interrupt(hold_sgi, PeerIrqs::hold, &state, "irqchip-hold"))) {
+    return;
+  }
+  // The IRQ entry path reads the global platform and GIC version even on idle CPUs.
+  if (!peers || ut::expect(hold_peers(*live, state, peers))) {
+    SavedIrqState saved;
+    prepare_platform();
+    Test();
+  }
+  if (peers) {
+    __atomic_store_n(&state.release, true, __ATOMIC_RELEASE);
+    ut::expect(live->unregister_interrupt(hold_sgi));
+    ut::expect(__atomic_load_n(&state.restored, __ATOMIC_ACQUIRE) == peers);
+    ut::expect(set_peer_sgi(*live, false));
+  }
+}
+
 void write_word(VirtAddr base, u32 offset, u32 value) { *reinterpret_cast<volatile u32 *>(base + offset) = value; }
 auto read_word(VirtAddr base, u32 offset) -> u32 { return *reinterpret_cast<volatile u32 *>(base + offset); }
 
 void gicv2_paths() {
-  IrqGuard guard;
-  SavedIrqState saved;
-  prepare_platform();
   drivers::irqchip::g_gic_version = drivers::irqchip::GicVersion::GICv2;
   drivers::irqchip::g_gic_cpu_masks[0] = 1;
   drivers::irqchip::g_gic_cpu_masks[1] = 2;
@@ -116,10 +212,7 @@ void gicv2_paths() {
 }
 
 void gicv3_paths() {
-  IrqGuard guard;
-  SavedIrqState saved;
   const bool icc_available = platform::hardware.intc.gic_version == 3;
-  prepare_platform();
   drivers::irqchip::g_gic_version = drivers::irqchip::GicVersion::GICv3;
   const VirtAddr dist = platform::intc_dist_base();
   const VirtAddr cpu = platform::intc_cpu_base();
@@ -146,8 +239,9 @@ void gicv3_paths() {
     drivers::irqchip::send_sgi(dist, cpu, 2, 3);
   }
   ut::expect(drivers::irqchip::is_spurious(1023));
+  // Exercise GICv3 decoding even when the live CPU cannot read ICC_IAR1_EL1.
+  ut::expect(drivers::irqchip::irq_from_ack(0xFFFFFF) == 0xFFFFFF);
   if (icc_available) {
-    ut::expect(drivers::irqchip::irq_from_ack(0xFFFFFF) == 0xFFFFFF);
     ut::expect(drivers::irqchip::ack_irq(cpu) != 0 || true);
     drivers::irqchip::eoi(cpu, 0);
     drivers::irqchip::set_priority_mask(cpu, 0xff);
@@ -155,9 +249,6 @@ void gicv3_paths() {
 }
 
 void bcm_paths() {
-  IrqGuard guard;
-  SavedIrqState saved;
-  prepare_platform();
   drivers::irqchip::g_gic_version = drivers::irqchip::GicVersion::BCM2836;
   const VirtAddr dist = platform::intc_dist_base();
   const VirtAddr shared = platform::intc_cpu_base();
@@ -195,9 +286,6 @@ void bcm_paths() {
 }
 
 void helper_paths() {
-  IrqGuard guard;
-  SavedIrqState saved;
-  prepare_platform();
   const VirtAddr dist = platform::intc_dist_base();
   drivers::irqchip::write_reg(dist, 0x10, 0x12345678);
   ut::expect(drivers::irqchip::read_reg(dist, 0x10) == 0x12345678);
@@ -207,12 +295,9 @@ void helper_paths() {
 }
 
 u32 interrupt_hits = 0;
-void interrupt_handler(InterruptId, void *) noexcept { ++interrupt_hits; }
+void interrupt_handler(InterruptId /*id*/, void * /*context*/) noexcept { ++interrupt_hits; }
 
 void generic_controller_paths() {
-  IrqGuard guard;
-  SavedIrqState saved;
-  prepare_platform();
   drivers::irqchip::g_gic_version = drivers::irqchip::GicVersion::GICv2;
   const VirtAddr dist = platform::intc_dist_base();
   const VirtAddr cpu = platform::intc_cpu_base();
@@ -252,9 +337,6 @@ void generic_controller_paths() {
 }
 
 void ipi_paths() {
-  IrqGuard guard;
-  SavedIrqState saved;
-  prepare_platform();
   drivers::irqchip::g_gic_version = drivers::irqchip::GicVersion::GICv2;
   const VirtAddr dist = platform::intc_dist_base();
   const VirtAddr cpu = platform::intc_cpu_base();
@@ -351,12 +433,12 @@ void ipi_paths() {
 
 void register_irqchip_cases() {
   ut::register_suite("irqchip", [] {
-    ut::register_test("gicv2", gicv2_paths);
-    ut::register_test("gicv3", gicv3_paths);
-    ut::register_test("bcm2836", bcm_paths);
-    ut::register_test("helpers", helper_paths);
-    ut::register_test("generic_controller", generic_controller_paths);
-    ut::register_test("ipi", ipi_paths);
+    ut::register_test("gicv2", isolated_case<gicv2_paths>);
+    ut::register_test("gicv3", isolated_case<gicv3_paths>);
+    ut::register_test("bcm2836", isolated_case<bcm_paths>);
+    ut::register_test("helpers", isolated_case<helper_paths>);
+    ut::register_test("generic_controller", isolated_case<generic_controller_paths>);
+    ut::register_test("ipi", isolated_case<ipi_paths>);
   });
 }
 #else

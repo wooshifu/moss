@@ -42,7 +42,23 @@ struct InterruptUnbind {
   shared_ptr<interrupts::InterruptDescriptor> descriptor;
   u32 entered = 0, finished = 0;
 #if defined(MOSS_ARCH_ARM64)
+  // SGIs 0..7 belong to the IPI classes and 8 is reserved for TLB shootdown.
+  static constexpr u32 test_sgi = 9;
+  shared_ptr<interrupts::InterruptDescriptor> sgi_descriptor;
   u32 probe_requested = 0;
+
+  static void hold_sgi(u32 id, void *context) noexcept {
+    auto &test = *static_cast<InterruptUnbind *>(context);
+    __atomic_store_n(&test.entered, 2U, __ATOMIC_RELEASE);
+    while (!test.sgi_descriptor->callbacks_stopped()) {
+      arch::cpu_yield();
+    }
+    // The retiring descriptor must stay published until this handler returns.
+    if (id == test_sgi && arch::get_current_cpu_id() == 1 && !arch::interrupts_enabled() &&
+        test.controller->get_interrupt_info(id).get() == test.sgi_descriptor.get()) {
+      __atomic_store_n(&test.finished, 2U, __ATOMIC_RELEASE);
+    }
+  }
 #endif
 
   void prepare() {
@@ -50,10 +66,19 @@ struct InterruptUnbind {
     smp_require(controller->register_interrupt(irq, +[](u32, void *) noexcept {}, this, "unbind-lifetime"));
     descriptor = controller->get_interrupt_info(irq);
     smp_require(descriptor && descriptor->context == this);
+#if defined(MOSS_ARCH_ARM64)
+    smp_require(controller->register_interrupt(test_sgi, hold_sgi, this, "unbind-sgi"));
+    sgi_descriptor = controller->get_interrupt_info(test_sgi);
+    smp_require(sgi_descriptor && sgi_descriptor->context == this);
+#endif
   }
 
   bool peer() {
     const bool right_cpu = arch::get_current_cpu_id() == 1;
+#if defined(MOSS_ARCH_ARM64)
+    // SGI enables are banked. CPU0's unregister only masks its own bank.
+    const auto enabled = controller->enable_interrupt(test_sgi);
+#endif
     if (!descriptor->begin_callback()) {
       return false;
     }
@@ -72,11 +97,12 @@ struct InterruptUnbind {
     descriptor->end_callback();
 #if defined(MOSS_ARCH_ARM64)
     wait_for_phase(probe_requested, 1);
+    const auto disabled = controller->disable_interrupt(test_sgi);
     // SGI/mailbox 0 is the scheduler's real reschedule source; target bit zero
     // selects the BSP and exercises the previously missing CPU1 -> CPU0 route.
     const auto &intc = platform::hardware.intc;
     const auto sent = hal::intc::send_sgi(intc.dist_base, intc.cpu_base, 0, 1);
-    return right_cpu && unbinding && sent.has_value();
+    return right_cpu && unbinding && enabled && disabled && sent.has_value();
 #else
     return right_cpu && unbinding;
 #endif
@@ -88,6 +114,14 @@ struct InterruptUnbind {
     ut::expect(result.has_value() && __atomic_load_n(&finished, __ATOMIC_ACQUIRE) == 1 &&
                !controller->get_interrupt_info(irq) && affinity_valid());
 #if defined(MOSS_ARCH_ARM64)
+    smp_require(sgi_descriptor->enabled.load(containers::MemoryOrder::Acquire));
+    smp_require(controller->send_sgi(test_sgi, 1U << 1));
+    wait_for_phase(entered, 2);
+    const auto removed = controller->unregister_interrupt(test_sgi);
+    ut::expect(removed && __atomic_load_n(&finished, __ATOMIC_ACQUIRE) == 2 &&
+               sgi_descriptor->count.load(containers::MemoryOrder::Acquire) == 1 &&
+               !controller->get_interrupt_info(test_sgi));
+
     auto &timers = timer::TimerSubsystem::instance();
     // Park this CPU's timer one second ahead. Only an IPI can reprogram it
     // during the probe; a periodic tick cannot hide a disabled mailbox.

@@ -194,7 +194,7 @@ long sys_getuid(long /*unused*/, long /*unused*/, long /*unused*/, long /*unused
     return 0;
   }
   auto proc = g_process_manager ? g_process_manager->find_process(cur->owner_pid) : shared_ptr<Process>{};
-  return proc ? static_cast<long>(proc->uid()) : 0;
+  return proc ? static_cast<long>(proc->credentials().uid) : 0;
 }
 
 long sys_getgid(long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/,
@@ -205,19 +205,81 @@ long sys_getgid(long /*unused*/, long /*unused*/, long /*unused*/, long /*unused
     return 0;
   }
   auto proc = g_process_manager ? g_process_manager->find_process(cur->owner_pid) : shared_ptr<Process>{};
-  return proc ? static_cast<long>(proc->gid()) : 0;
+  return proc ? static_cast<long>(proc->credentials().gid) : 0;
 }
 
 long sys_geteuid(long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/,
                  long /*unused*/) noexcept {
   auto proc = process::current_process();
-  return proc ? static_cast<long>(proc->euid()) : -errc::ESRCH;
+  return proc ? static_cast<long>(proc->credentials().euid) : -errc::ESRCH;
 }
 
 long sys_getegid(long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/,
                  long /*unused*/) noexcept {
   auto proc = process::current_process();
-  return proc ? static_cast<long>(proc->egid()) : -errc::ESRCH;
+  return proc ? static_cast<long>(proc->credentials().egid) : -errc::ESRCH;
+}
+
+long sys_getgroups(long capacity, long list, long /*unused*/, long /*unused*/, long /*unused*/,
+                   long /*unused*/) noexcept {
+  if (capacity < 0 || capacity > __INT_MAX__) {
+    return -errc::EINVAL;
+  }
+  auto proc = process::current_process();
+  if (!proc) {
+    return -errc::ESRCH;
+  }
+  const auto groups = proc->credentials().groups;
+  if (capacity == 0 || groups.count == 0) {
+    return groups.count;
+  }
+  if (capacity < groups.count) {
+    return -errc::EINVAL;
+  }
+  const auto result = copy_to_user(static_cast<u64>(list), groups.ids, groups.count * sizeof(u32));
+  return result < 0 ? result : static_cast<long>(groups.count);
+}
+
+long sys_setgroups(long count, long list, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/) noexcept {
+  if (count < 0 || count > process::SupplementaryGroups::capacity) {
+    return -errc::EINVAL;
+  }
+  auto proc = process::current_process();
+  if (!proc) {
+    return -errc::ESRCH;
+  }
+  if (proc->credentials().euid != 0) {
+    return -errc::EPERM;
+  }
+  process::SupplementaryGroups groups{};
+  groups.count = static_cast<u32>(count);
+  if (count && copy_from_user(groups.ids, static_cast<u64>(list), groups.count * sizeof(u32)) < 0) {
+    return -errc::EFAULT;
+  }
+  for (u32 i = 0; i < groups.count; ++i) {
+    if (groups.ids[i] == 0xFFFFFFFFU) {
+      return -errc::EINVAL;
+    }
+  }
+  // Recheck authority under the credential lock after the potentially faulting copy.
+  return proc->replace_groups(groups) ? 0 : -errc::EPERM;
+}
+
+static vfs::AccessIdentity effective_identity(const process::Credentials &ids) noexcept {
+  return {.uid = ids.euid, .gid = ids.egid, .groups = ids.groups.ids, .group_count = ids.groups.count};
+}
+
+template <process::CredentialId Kind>
+static long set_credential(long id, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/,
+                           long /*unused*/) noexcept {
+  if (id < 0 || id >= 0xFFFFFFFFL) {
+    return -errc::EINVAL;
+  }
+  auto proc = process::current_process();
+  if (!proc) {
+    return -errc::ESRCH;
+  }
+  return proc->change_id(Kind, static_cast<u32>(id)) ? 0 : -errc::EPERM;
 }
 
 long sys_arch_prctl(long operation, long address, long /*unused*/, long /*unused*/, long /*unused*/,
@@ -428,26 +490,10 @@ static long copy_domain_exit_status(const process::Process &target, u64 address)
   return copy_to_user(address, &status, sizeof(status)) < 0 ? -errc::EFAULT : 0;
 }
 
-static long domain_cap_error(ErrorCode error) noexcept {
-  if (error == ErrorCode::NotFound) {
-    return -errc::EBADF;
-  }
-  if (error == ErrorCode::PermissionDenied) {
-    return -errc::EACCES;
-  }
-  if (error == ErrorCode::ResourceExhausted) {
-    return -errc::EMFILE;
-  }
-  if (error == ErrorCode::OutOfMemory) {
-    return -errc::ENOMEM;
-  }
-  return -errc::EINVAL;
-}
-
 static long code_cap_error(ErrorCode error) noexcept {
   // Approval instances now have a separate object type. Keep the prior
   // EACCES result when an otherwise valid code handle lacks this operation.
-  return error == ErrorCode::InvalidArgument ? -errc::EACCES : domain_cap_error(error);
+  return error == ErrorCode::InvalidArgument ? -errc::EACCES : cap_error(error);
 }
 
 static long do_fork(u64 domain_cap_out_addr, const capability::ForkSelection *selected, usize selected_count,
@@ -484,7 +530,7 @@ static long do_fork(u64 domain_cap_out_addr, const capability::ForkSelection *se
         parent_proc->capabilities().lookup(static_cast<Handle>(scope_handle), capability::ObjectType::DomainScope,
                                            capability::rights::DOMAIN_SCOPE_ASSIGN);
     if (!selected_scope) {
-      return domain_cap_error(selected_scope.error());
+      return cap_error(selected_scope.error());
     }
     scope = *selected_scope;
   }
@@ -504,14 +550,13 @@ static long do_fork(u64 domain_cap_out_addr, const capability::ForkSelection *se
   // A native domain has no POSIX parent or wait status. The returned PID is
   // diagnostic; only the domain capability retains authority after exit.
   const bool native_domain = domain_cap_out_addr != 0;
-  auto child_proc_result =
-      g_process_manager->create_process(native_domain ? INVALID_PROCESS_ID : parent_proc->pid(), scope);
+  auto child_proc_result = g_process_manager->create_process(native_domain ? INVALID_PROCESS_ID : parent_proc->pid(),
+                                                             scope, parent_proc.get(), /*inherit_group=*/true);
   if (!child_proc_result) {
     log::klog::error("sys_fork: create_process failed");
     return -errc::ENOMEM;
   }
   auto child_proc = *child_proc_result;
-  child_proc->inherit_credentials(*parent_proc);
 
   // Helper: clean up the child process on error (removes from process
   // table and triggers ~Process which frees address space, threads, etc.)
@@ -554,9 +599,9 @@ static long do_fork(u64 domain_cap_out_addr, const capability::ForkSelection *se
         return;
       }
       moss_validation_fork_metadata(0, true);
-      vmas_copied =
-          child_as->add_vma(vma.start_addr, vma.end_addr, vma.flags, vma.type, vma.backing_data, vma.backing_offset,
-                            vma.backing_size, vma.memory_object, vma.shared_pages, vma.shared_page_count);
+      vmas_copied = child_as->add_vma(vma.start_addr, vma.end_addr, vma.flags, vma.type, vma.backing_data,
+                                      vma.backing_offset, vma.backing_size, vma.memory_object, vma.shared_pages,
+                                      vma.shared_page_count, vma.private_image);
       moss_validation_fork_metadata(0, false);
     });
     if (!vmas_copied) {
@@ -713,15 +758,11 @@ static long do_fork(u64 domain_cap_out_addr, const capability::ForkSelection *se
                                                                                     selected, selected_count);
   if (!copied_caps) {
     cleanup_child(child_proc.get());
-    return domain_cap_out_addr ? domain_cap_error(copied_caps.error()) : -errc::EAGAIN;
+    return domain_cap_out_addr ? cap_error(copied_caps.error()) : -errc::EAGAIN;
   }
 
   // 12c. Inherit process name from parent
   child_proc->inherit_monitor_identity(*parent_proc);
-
-  // 12d. Inherit process group and session from parent (POSIX semantics)
-  child_proc->set_pgid(parent_proc->pgid());
-  child_proc->set_sid(parent_proc->sid());
 
   // Fork duplicates dispositions, mask and the user altstack/context, but not
   // pending notifications. The child's COW stack owns any active signal frame.
@@ -755,7 +796,7 @@ static long do_fork(u64 domain_cap_out_addr, const capability::ForkSelection *se
     auto handle = parent_proc->capabilities().install(moss::move(object), kFullDomainRights);
     if (!handle) {
       cleanup_child(child_proc.get());
-      return domain_cap_error(handle.error());
+      return cap_error(handle.error());
     }
     installed_domain_handle = *handle;
     // The child is not runnable yet. If copying the handle faults, remove
@@ -835,8 +876,7 @@ long sys_fork_domain_scoped(long cap_out_addr, long handles_addr, long count_arg
   return scope_handle > 0 ? fork_domain_selected(cap_out_addr, handles_addr, count_arg, scope_handle) : -errc::EINVAL;
 }
 
-long sys_domain_id(long handle, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/,
-                   long /*unused*/) noexcept {
+static long inspect_domain(long handle, auto inspect) noexcept {
   auto caller = process::current_process();
   if (!caller) {
     return -errc::ESRCH;
@@ -844,9 +884,19 @@ long sys_domain_id(long handle, long /*unused*/, long /*unused*/, long /*unused*
   auto object = caller->capabilities().lookup(static_cast<Handle>(handle), capability::ObjectType::Domain,
                                               capability::rights::DOMAIN_INSPECT);
   if (!object) {
-    return domain_cap_error(object.error());
+    return cap_error(object.error());
   }
-  return static_cast<long>(static_cast<DomainObject *>((*object).get())->process->pid());
+  return inspect(*static_cast<DomainObject *>((*object).get())->process);
+}
+
+long sys_domain_id(long handle, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/,
+                   long /*unused*/) noexcept {
+  return inspect_domain(handle, [](const process::Process &target) { return static_cast<long>(target.pid()); });
+}
+
+static long sys_domain_executed(long handle, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/,
+                                long /*unused*/) noexcept {
+  return inspect_domain(handle, [](const process::Process &target) { return target.has_executed() ? 1L : 0L; });
 }
 
 long sys_domain_same(long left, long right, long /*unused*/, long /*unused*/, long /*unused*/,
@@ -858,12 +908,12 @@ long sys_domain_same(long left, long right, long /*unused*/, long /*unused*/, lo
   auto first = caller->capabilities().lookup(static_cast<Handle>(left), capability::ObjectType::Domain,
                                              capability::rights::DOMAIN_INSPECT);
   if (!first) {
-    return domain_cap_error(first.error());
+    return cap_error(first.error());
   }
   auto second = caller->capabilities().lookup(static_cast<Handle>(right), capability::ObjectType::Domain,
                                               capability::rights::DOMAIN_INSPECT);
   if (!second) {
-    return domain_cap_error(second.error());
+    return cap_error(second.error());
   }
   // SYS_DOMAIN_SELF creates a fresh wrapper for each handle. Compare the
   // retained process incarnation, not wrapper identity or a reusable PID.
@@ -885,7 +935,7 @@ long sys_domain_self(long /*unused*/, long /*unused*/, long /*unused*/, long /*u
     return -errc::ENOMEM;
   }
   auto handle = caller->capabilities().install(moss::move(object), kFullDomainRights);
-  return handle ? static_cast<long>(*handle) : domain_cap_error(handle.error());
+  return handle ? static_cast<long>(*handle) : cap_error(handle.error());
 }
 
 long sys_domain_scope_create(long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/,
@@ -899,7 +949,7 @@ long sys_domain_scope_create(long /*unused*/, long /*unused*/, long /*unused*/, 
     return -errc::ENOMEM;
   }
   auto handle = caller->capabilities().install(moss::move(scope), kFullDomainScopeRights);
-  return handle ? static_cast<long>(*handle) : domain_cap_error(handle.error());
+  return handle ? static_cast<long>(*handle) : cap_error(handle.error());
 }
 
 long sys_domain_scope_terminate(long handle, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/,
@@ -911,7 +961,7 @@ long sys_domain_scope_terminate(long handle, long /*unused*/, long /*unused*/, l
   auto object = caller->capabilities().lookup(static_cast<Handle>(handle), capability::ObjectType::DomainScope,
                                               capability::rights::DOMAIN_SCOPE_TERMINATE);
   if (!object) {
-    return domain_cap_error(object.error());
+    return cap_error(object.error());
   }
   auto *scope = static_cast<DomainScopeObject *>((*object).get());
   scope->close();
@@ -938,7 +988,7 @@ long sys_domain_scope_status(long handle, long /*unused*/, long /*unused*/, long
   auto object = caller->capabilities().lookup(static_cast<Handle>(handle), capability::ObjectType::DomainScope,
                                               capability::rights::DOMAIN_SCOPE_INSPECT);
   if (!object) {
-    return domain_cap_error(object.error());
+    return cap_error(object.error());
   }
   long live = 0;
   process::g_process_manager->for_each_process([&](ProcessId, process::Process *target) {
@@ -959,12 +1009,12 @@ long sys_domain_scope_contains(long scope_handle, long domain_handle, long /*unu
   auto scope = caller->capabilities().lookup(static_cast<Handle>(scope_handle), capability::ObjectType::DomainScope,
                                              capability::rights::DOMAIN_SCOPE_INSPECT);
   if (!scope) {
-    return domain_cap_error(scope.error());
+    return cap_error(scope.error());
   }
   auto domain = caller->capabilities().lookup(static_cast<Handle>(domain_handle), capability::ObjectType::Domain,
                                               capability::rights::DOMAIN_INSPECT);
   if (!domain) {
-    return domain_cap_error(domain.error());
+    return cap_error(domain.error());
   }
   auto *target = static_cast<DomainObject *>((*domain).get())->process.get();
   return target->domain_scope().get() == (*scope).get() ? 1 : 0;
@@ -984,7 +1034,7 @@ long sys_domain_factory(long /*unused*/, long /*unused*/, long /*unused*/, long 
     return -errc::ENOMEM;
   }
   auto handle = caller->capabilities().install(moss::move(factory), kFactoryRights);
-  return handle ? static_cast<long>(*handle) : domain_cap_error(handle.error());
+  return handle ? static_cast<long>(*handle) : cap_error(handle.error());
 }
 
 long sys_profile_create(long domain_handle, long max_runtime_ns, long period_ns, long /*unused*/, long /*unused*/,
@@ -1004,7 +1054,7 @@ long sys_profile_create(long domain_handle, long max_runtime_ns, long period_ns,
   auto domain = caller->capabilities().lookup(static_cast<Handle>(domain_handle), capability::ObjectType::Domain,
                                               capability::rights::DOMAIN_INSPECT);
   if (!domain) {
-    return domain_cap_error(domain.error());
+    return cap_error(domain.error());
   }
   auto target = static_cast<DomainObject *>((*domain).get())->process;
   auto *thread = target->get_main_thread();
@@ -1019,7 +1069,7 @@ long sys_profile_create(long domain_handle, long max_runtime_ns, long period_ns,
     return -errc::ENOMEM;
   }
   auto handle = caller->capabilities().install(moss::move(profile), kSchedulingProfileRights);
-  return handle ? static_cast<long>(*handle) : domain_cap_error(handle.error());
+  return handle ? static_cast<long>(*handle) : cap_error(handle.error());
 }
 
 long sys_profile_apply(long profile_handle, long runtime_ns, long /*unused*/, long /*unused*/, long /*unused*/,
@@ -1031,7 +1081,7 @@ long sys_profile_apply(long profile_handle, long runtime_ns, long /*unused*/, lo
   auto object = caller->capabilities().lookup(
       static_cast<Handle>(profile_handle), capability::ObjectType::SchedulingProfile, capability::rights::SCHED_APPLY);
   if (!object) {
-    return domain_cap_error(object.error());
+    return cap_error(object.error());
   }
   auto *profile = static_cast<SchedulingProfileObject *>((*object).get());
   if (runtime_ns <= 0 || static_cast<u64>(runtime_ns) > profile->max_runtime_ns) {
@@ -1080,7 +1130,7 @@ long sys_profile_status(long profile_handle, long status_addr, long /*unused*/, 
       caller->capabilities().lookup(static_cast<Handle>(profile_handle), capability::ObjectType::SchedulingProfile,
                                     capability::rights::SCHED_OBSERVE);
   if (!object) {
-    return domain_cap_error(object.error());
+    return cap_error(object.error());
   }
   auto *profile = static_cast<SchedulingProfileObject *>((*object).get());
   auto *thread = profile->process->get_main_thread();
@@ -1139,7 +1189,7 @@ static long create_code_snapshot(u64 source, long page_count_arg) noexcept {
   // Approval binds this whole immutable version. The policy service reads
   // these exact bytes, never the caller's possibly changing source buffer.
   auto handle = caller->capabilities().install(moss::move(object), kCodeReadRights);
-  return handle ? static_cast<long>(*handle) : domain_cap_error(handle.error());
+  return handle ? static_cast<long>(*handle) : cap_error(handle.error());
 }
 
 long sys_code_snapshot(long source, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/,
@@ -1222,7 +1272,7 @@ long sys_code_authority(long /*unused*/, long /*unused*/, long /*unused*/, long 
     return -errc::ENOMEM;
   }
   auto handle = caller->capabilities().install(moss::move(object), kCodeAuthorityRights);
-  return handle ? static_cast<long>(*handle) : domain_cap_error(handle.error());
+  return handle ? static_cast<long>(*handle) : cap_error(handle.error());
 }
 
 long sys_code_approve(long authority_handle, long version_handle, long /*unused*/, long /*unused*/, long /*unused*/,
@@ -1234,12 +1284,12 @@ long sys_code_approve(long authority_handle, long version_handle, long /*unused*
   auto authority = caller->capabilities().lookup(
       static_cast<Handle>(authority_handle), capability::ObjectType::CodeAuthority, capability::rights::CODE_APPROVE);
   if (!authority) {
-    return domain_cap_error(authority.error());
+    return cap_error(authority.error());
   }
   auto version = caller->capabilities().lookup(static_cast<Handle>(version_handle), capability::ObjectType::CodeVersion,
                                                capability::rights::MAP_READ);
   if (!version) {
-    return domain_cap_error(version.error());
+    return cap_error(version.error());
   }
   auto approval = shared_ptr<capability::Object>::try_make<CodeApprovalObject>(
       moss::abi::bridge::moss_heap_allocate, moss::move(*version), moss::move(*authority));
@@ -1247,7 +1297,7 @@ long sys_code_approve(long authority_handle, long version_handle, long /*unused*
     return -errc::ENOMEM;
   }
   auto handle = caller->capabilities().install(moss::move(approval), kCodeExecuteRights);
-  return handle ? static_cast<long>(*handle) : domain_cap_error(handle.error());
+  return handle ? static_cast<long>(*handle) : cap_error(handle.error());
 }
 
 long sys_code_revoke(long authority_handle, long approval_handle, long /*unused*/, long /*unused*/, long /*unused*/,
@@ -1259,12 +1309,12 @@ long sys_code_revoke(long authority_handle, long approval_handle, long /*unused*
   auto authority = caller->capabilities().lookup(
       static_cast<Handle>(authority_handle), capability::ObjectType::CodeAuthority, capability::rights::CODE_REVOKE);
   if (!authority) {
-    return domain_cap_error(authority.error());
+    return cap_error(authority.error());
   }
   auto approval = caller->capabilities().lookup(
       static_cast<Handle>(approval_handle), capability::ObjectType::CodeApproval, capability::rights::CODE_IDENTIFY);
   if (!approval) {
-    return domain_cap_error(approval.error());
+    return cap_error(approval.error());
   }
   auto *target = static_cast<CodeApprovalObject *>((*approval).get());
   if (!target->same_scope((*authority).get())) {
@@ -1289,7 +1339,7 @@ long sys_domain_spawn(long factory_handle, long image_addr, long /*unused*/, lon
   auto factory = caller->capabilities().lookup(static_cast<Handle>(factory_handle),
                                                capability::ObjectType::DomainFactory, capability::rights::DOMAIN_SPAWN);
   if (!factory) {
-    return domain_cap_error(factory.error());
+    return cap_error(factory.error());
   }
   // A delegated factory must not let a service create domains outside its
   // recovery scope.
@@ -1412,7 +1462,7 @@ long sys_domain_spawn(long factory_handle, long image_addr, long /*unused*/, lon
         ((page.flags & MOSS_DOMAIN_PAGE_EXEC) ? (!page.code || page.source || page.size)
                                               : (page.code != 0 || page.code_page_index != 0)) ||
         (page.address >= user_layout::HEAP_START && page.address < user_layout::HEAP_START + user_layout::HEAP_INIT) ||
-        space->find_vma(page.address)) {
+        page.address == stack_bottom - PAGE_SIZE || space->find_vma(page.address)) {
       return -errc::EINVAL;
     }
     const u32 flags = vma_flags::READ | ((page.flags & MOSS_DOMAIN_PAGE_WRITE) ? vma_flags::WRITE : 0U) |
@@ -1456,7 +1506,7 @@ long sys_domain_spawn(long factory_handle, long image_addr, long /*unused*/, lon
     }
   }
 
-  auto created_process = g_process_manager->create_process(INVALID_PROCESS_ID, scope);
+  auto created_process = g_process_manager->create_process(INVALID_PROCESS_ID, scope, caller.get());
   if (!created_process) {
     return -errc::ENOMEM;
   }
@@ -1503,7 +1553,7 @@ long sys_domain_spawn(long factory_handle, long image_addr, long /*unused*/, lon
   }
   auto copied = caller->capabilities().clone_selected_to(child->capabilities(), selected, image.capability_count);
   if (!copied) {
-    return rollback(domain_cap_error(copied.error()));
+    return rollback(cap_error(copied.error()));
   }
   auto object = shared_ptr<capability::Object>::try_make<DomainObject>(moss::abi::bridge::moss_heap_allocate, child);
   if (!object) {
@@ -1511,7 +1561,7 @@ long sys_domain_spawn(long factory_handle, long image_addr, long /*unused*/, lon
   }
   auto handle = caller->capabilities().install(moss::move(object), kFullDomainRights);
   if (!handle) {
-    return rollback(domain_cap_error(handle.error()));
+    return rollback(cap_error(handle.error()));
   }
   // Scope closure can pass its process-table scan during image preparation.
   // Recheck after insertion so a late child cannot escape that recovery unit.
@@ -1557,7 +1607,7 @@ long sys_domain_terminate(long handle, long /*unused*/, long /*unused*/, long /*
   auto object = caller->capabilities().lookup(static_cast<Handle>(handle), capability::ObjectType::Domain,
                                               capability::rights::DOMAIN_TERMINATE);
   if (!object) {
-    return domain_cap_error(object.error());
+    return cap_error(object.error());
   }
   auto &target = *static_cast<DomainObject *>((*object).get())->process;
   if (target.state() != process::ProcessState::Running) {
@@ -1584,7 +1634,7 @@ long sys_domain_signal(long handle, long signo, long /*unused*/, long /*unused*/
   auto object = caller->capabilities().lookup(static_cast<Handle>(handle), capability::ObjectType::Domain,
                                               capability::rights::DOMAIN_SIGNAL);
   if (!object) {
-    return domain_cap_error(object.error());
+    return cap_error(object.error());
   }
   auto &target = *static_cast<DomainObject *>((*object).get())->process;
   if (target.state() != process::ProcessState::Running) {
@@ -1606,7 +1656,7 @@ long sys_domain_wait(long handle, long /*unused*/, long /*unused*/, long /*unuse
   auto object = caller->capabilities().lookup(static_cast<Handle>(handle), capability::ObjectType::Domain,
                                               capability::rights::DOMAIN_OBSERVE);
   if (!object) {
-    return domain_cap_error(object.error());
+    return cap_error(object.error());
   }
   auto &target = *static_cast<DomainObject *>((*object).get())->process;
   if (&target == caller.get()) {
@@ -1666,7 +1716,7 @@ long sys_domain_wait_any(long handles_addr, long count_arg, long /*unused*/, lon
     auto object =
         caller->capabilities().lookup(handles[i], capability::ObjectType::Domain, capability::rights::DOMAIN_OBSERVE);
     if (!object) {
-      return domain_cap_error(object.error());
+      return cap_error(object.error());
     }
     auto target = static_cast<DomainObject *>((*object).get())->process;
     if (target.get() == caller.get()) {
@@ -1752,7 +1802,7 @@ long sys_object_wait(long handles_addr, long count_arg, long flags, long deadlin
   for (usize i = 0; i < count; ++i) {
     auto found = caller->capabilities().lookup_waitable(handles[i]);
     if (!found) {
-      return domain_cap_error(found.error());
+      return cap_error(found.error());
     }
     objects[i] = moss::move(*found);
     queues[i] = objects[i]->event_queue();
@@ -1848,7 +1898,7 @@ long sys_domain_status(long handle, long status_addr, long /*unused*/, long /*un
   auto object = caller->capabilities().lookup(static_cast<Handle>(handle), capability::ObjectType::Domain,
                                               capability::rights::DOMAIN_OBSERVE);
   if (!object) {
-    return domain_cap_error(object.error());
+    return cap_error(object.error());
   }
   auto &target = *static_cast<DomainObject *>((*object).get())->process;
   const auto state = target.state();
@@ -1957,32 +2007,32 @@ static long do_execve(long pathname_addr, long argv_addr, long envp_addr, Handle
   }
   source_as.reset();
 
-  shared_ptr<ExecutableImage> image;
+  shared_ptr<mm::FileImage> image;
   const u8 *image_data;
   usize image_size;
   {
+    const auto ids = proc->credentials();
     containers::LockGuard<containers::IrqSpinLock> guard(vfs::namespace_lock);
     auto *files = static_cast<vfs::FdTable *>(proc->fd_table());
     vfs::VfsError error = vfs::VfsError::NoEntry;
     auto *dentry = vfs::resolve_path_locked(pathname, &error, files ? files->working_directory() : nullptr,
-                                            proc->euid(), proc->egid());
+                                            effective_identity(ids));
     if (!dentry || !dentry->inode) {
       return -static_cast<long>(error);
     }
     auto *inode = dentry->inode;
-    if (inode->type != vfs::FileType::Regular || !vfs::can_access(*inode, proc->euid(), proc->egid(), 1)) {
+    if (inode->type != vfs::FileType::Regular || !vfs::can_access(*inode, effective_identity(ids), 1)) {
       return -errc::EACCES;
     }
-    if (!inode->data || !inode->size) {
+    if ((!inode->data && !inode->ramfs_mutable) || !inode->size) {
       return -errc::ENOEXEC;
     }
     image_data = inode->data;
     image_size = inode->size;
     if (inode->ramfs_mutable) {
-      // ponytail: snapshot mutable executables once; use shared file pages if
-      // copying large images becomes costly. Immutable CPIO stays borrowed.
+      // Parse only the independent snapshot, including when other processes map the file.
       bool allocating_image_object = true;
-      image = shared_ptr<ExecutableImage>::try_make([&](usize bytes, usize alignment) -> void * {
+      image = shared_ptr<mm::FileImage>::try_make([&](usize bytes, usize alignment) -> void * {
         // SharedPtr owns two independent allocations. Expose each boundary so
         // validation can prove that a missing control block releases the object.
         const unsigned stage = allocating_image_object ? exec_allocation_stage::MUTABLE_IMAGE_OBJECT
@@ -2004,14 +2054,16 @@ static long do_execve(long pathname_addr, long argv_addr, long envp_addr, Handle
       }
       image->data = static_cast<u8 *>(*allocation);
       image->size = image_size;
-      __builtin_memcpy(image->data, image_data, image_size);
+      if (vfs::ramfs::read_locked(*inode, 0, vfs::OutputBuffer::kernel(image->data, image_size)) != image_size) {
+        return -errc::ENOEXEC;
+      }
       image_data = image->data;
     }
   }
   const VirtAddr stack_bottom = user_layout::STACK_TOP - user_layout::STACK_SIZE;
   const LoadRange reserved_ranges[] = {
       {.start = user_layout::SIGRETURN_PAGE, .end = user_layout::SIGRETURN_PAGE + PAGE_SIZE},
-      {.start = stack_bottom, .end = user_layout::STACK_TOP},
+      {.start = stack_bottom - PAGE_SIZE, .end = user_layout::STACK_TOP},
       {.start = user_layout::HEAP_START, .end = user_layout::HEAP_START + user_layout::HEAP_INIT},
   };
   const LoadPlanPolicy load_policy = {
@@ -2138,7 +2190,7 @@ static long do_execve(long pathname_addr, long argv_addr, long envp_addr, Handle
   if (startup_cap) {
     auto kept = proc->capabilities().set_keep_on_exec(startup_cap, true);
     if (!kept) {
-      return domain_cap_error(kept.error());
+      return cap_error(kept.error());
     }
   }
 
@@ -2147,6 +2199,7 @@ static long do_execve(long pathname_addr, long argv_addr, long envp_addr, Handle
   // Other CPUs retain their installed versions independently; the old tree is
   // freed only after its final software reader and hardware-root owner leave.
   arch::disable_interrupts();
+  g_process_manager->mark_exec_committed(*proc);
   CfsScheduler::use_address_space(prepared);
   (void)proc->set_address_space(moss::move(prepared)); // Non-null ownership transfer cannot fail.
   if (auto *files = static_cast<vfs::FdTable *>(proc->fd_table())) {
@@ -2163,6 +2216,7 @@ static long do_execve(long pathname_addr, long argv_addr, long envp_addr, Handle
   // offsets[argc] begins envp; exclude environment strings from monitoring.
   const usize command_bytes = argc < args->count ? args->offsets[argc] : args->used;
   proc->set_command(args->strings, command_bytes);
+  proc->save_exec_credentials();
   proc->reset_signal_actions_for_exec();
   cur->alt_stack_sp = cur->alt_stack_size = 0;
   cur->alt_stack_flags = ss_flags::SS_DISABLE;
@@ -2431,136 +2485,76 @@ long sys_kill(long pid_arg, long sig_arg, long /*unused*/, long /*unused*/, long
   }
   auto signo = static_cast<u32>(sig_arg);
 
-  Thread *cur = CfsScheduler::get_current_task();
-  if (!cur || !g_process_manager || !g_scheduler) {
+  auto caller = current_process();
+  if (!caller || !g_scheduler || pid_arg > 0xffffffffLL || pid_arg < -0xffffffffLL) {
     return -errc::ESRCH;
   }
 
-  auto pid = static_cast<i64>(pid_arg);
-  // ProcessId is u32. Reject truncating aliases (and LONG_MIN before negation).
-  if (pid > 0xffffffffLL || pid < -0xffffffffLL) {
-    return -errc::ESRCH;
-  }
-
-  if (pid > 0) {
-    // Send to specific process
-    auto target = g_process_manager->find_process(static_cast<ProcessId>(pid));
-    if (!target) {
-      return -errc::ESRCH;
-    }
-    if (pid_signal_requires_capability(*target, cur->owner_pid)) {
+  const auto sender = caller->credentials();
+  const auto deliver = [&](Process &target) -> long {
+    if (pid_signal_requires_capability(target, caller->pid())) {
       return -errc::EPERM;
     }
-    Thread *main_thread = target->get_main_thread();
-    if (!main_thread) {
+    if (sender.euid != 0 && (signo != sig::SIGCONT || caller->sid() != target.sid())) {
+      const auto recipient = target.credentials();
+      if (sender.uid != recipient.uid && sender.uid != recipient.saved_uid && sender.euid != recipient.uid &&
+          sender.euid != recipient.saved_uid) {
+        return -errc::EPERM;
+      }
+    }
+    Thread *thread = target.get_main_thread();
+    if (!thread) {
       return -errc::ESRCH;
     }
-    if (signo == 0) {
-      return 0; // Existence probe, after target lookup and without wakeup.
-    }
-    if (!send_signal(main_thread, signo)) {
-      return -errc::EPERM;
-    }
-    return 0;
+    return signo == 0 || send_signal(thread, signo) ? 0 : -errc::EPERM;
+  };
+
+  if (pid_arg > 0) {
+    auto target = g_process_manager->find_process(static_cast<ProcessId>(pid_arg));
+    return target ? deliver(*target) : -errc::ESRCH;
   }
 
-  if (pid == 0) {
-    // Send to all processes in caller's process group
-    auto caller = g_process_manager->find_process(cur->owner_pid);
-    if (!caller) {
-      return -errc::ESRCH;
-    }
-    ProcessId my_pgid = caller->pgid();
-    bool sent = false;
-    g_process_manager->for_each_process([&](ProcessId, Process *proc) {
-      if (proc->pgid() == my_pgid && !pid_signal_requires_capability(*proc, cur->owner_pid)) {
-        Thread *thr = proc->get_main_thread();
-        if (thr && (signo == 0 || send_signal(thr, signo))) {
-          sent = true;
-        }
-      }
-    });
-    return sent ? 0 : -errc::ESRCH;
-  }
-
-  if (pid < -1) {
-    // Send to process group |pid|
-    auto target_pgid = static_cast<ProcessId>(-pid);
-    bool sent = false;
-    g_process_manager->for_each_process([&](ProcessId, Process *proc) {
-      if (proc->pgid() == target_pgid && !pid_signal_requires_capability(*proc, cur->owner_pid)) {
-        Thread *thr = proc->get_main_thread();
-        if (thr && (signo == 0 || send_signal(thr, signo))) {
-          sent = true;
-        }
-      }
-    });
-    return sent ? 0 : -errc::ESRCH;
-  }
-
-  // pid == -1: send to all POSIX-visible processes except init.
-  bool sent = false;
-  g_process_manager->for_each_process([&](ProcessId proc_pid, Process *proc) {
-    if (proc_pid <= 1 || pid_signal_requires_capability(*proc, cur->owner_pid)) {
+  const ProcessId group = pid_arg == 0 ? caller->pgid() : static_cast<ProcessId>(-pid_arg);
+  long result = -errc::ESRCH;
+  g_process_manager->for_each_process([&](ProcessId pid, Process *target) {
+    if (pid_arg == -1 ? pid <= 1 : target->pgid() != group) {
       return;
     }
-    Thread *thr = proc->get_main_thread();
-    if (thr && (signo == 0 || send_signal(thr, signo))) {
-      sent = true;
+    const long sent = deliver(*target);
+    if (sent == 0 || (sent == -errc::EPERM && result != 0)) {
+      result = sent;
     }
   });
-  return sent ? 0 : -errc::ESRCH;
+  return result;
 }
 
 // ── Process group / session syscalls (POSIX job control) ──────────
 
-// getpgid(pid) — returns process group ID.
-// pid==0 means "calling process".
-long sys_getpgid(long pid_arg, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/,
-                 long /*unused*/) noexcept {
-  using namespace moss::kernel::process;
-  Thread *cur = CfsScheduler::get_current_task();
-  if (!cur || !g_process_manager) {
-    return -errc::ESRCH;
+static shared_ptr<process::Process> group_target(long pid) noexcept {
+  if (pid < 0 || pid > 0xffffffffLL || !process::g_process_manager || !process::current_thread()) {
+    return {};
   }
-
-  ProcessId target = (pid_arg == 0) ? cur->owner_pid : static_cast<ProcessId>(pid_arg);
-  auto proc = g_process_manager->find_process(target);
-  if (!proc) {
-    return -errc::ESRCH;
-  }
-  return static_cast<long>(proc->pgid());
+  return pid == 0 ? process::current_process() : process::g_process_manager->find_process(static_cast<ProcessId>(pid));
 }
 
-// getpgrp() — equivalent to getpgid(0).
+long sys_getpgid(long pid, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/,
+                 long /*unused*/) noexcept {
+  auto target = group_target(pid);
+  return target ? static_cast<long>(target->pgid()) : -errc::ESRCH;
+}
+
 long sys_getpgrp(long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/,
                  long /*unused*/) noexcept {
   return sys_getpgid(0, 0, 0, 0, 0, 0);
 }
 
-// getsid(pid) — returns session ID.
-// pid==0 means "calling process".
-long sys_getsid(long pid_arg, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/,
+long sys_getsid(long pid, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/,
                 long /*unused*/) noexcept {
-  using namespace moss::kernel::process;
-  Thread *cur = CfsScheduler::get_current_task();
-  if (!cur || !g_process_manager) {
-    return -errc::ESRCH;
-  }
-
-  ProcessId target = (pid_arg == 0) ? cur->owner_pid : static_cast<ProcessId>(pid_arg);
-  auto proc = g_process_manager->find_process(target);
-  if (!proc) {
-    return -errc::ESRCH;
-  }
-  return static_cast<long>(proc->sid());
+  auto target = group_target(pid);
+  return target ? static_cast<long>(target->sid()) : -errc::ESRCH;
 }
 
-static void change_process_group(process::Process &target, ProcessId pgid) noexcept {
-  if (target.pgid() == pgid) {
-    return;
-  }
-  target.set_pgid(pgid);
+static void notify_group_change(const process::Process &target) noexcept {
   auto parent = process::g_process_manager->find_process(target.parent_pid());
   if (!parent) {
     return;
@@ -2574,77 +2568,45 @@ static void change_process_group(process::Process &target, ProcessId pgid) noexc
   });
 }
 
-// setpgid(pid, pgid) — set process group of `pid` to `pgid`.
-// pid==0 → calling process;  pgid==0 → use pid as new pgid.
-// POSIX restrictions: can only set own or child's pgid, child must not
-// have called execve, and target pgid must exist in caller's session.
-// Simplified: allow setting own or child's pgid within same session.
-long sys_setpgid(long pid_arg, long pgid_arg, long /*unused*/, long /*unused*/, long /*unused*/,
-                 long /*unused*/) noexcept {
-  using namespace moss::kernel::process;
-  Thread *cur = CfsScheduler::get_current_task();
-  if (!cur || !g_process_manager) {
+long sys_setpgid(long pid, long pgid, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/) noexcept {
+  if (pgid < 0 || pgid > 0xffffffffLL) {
+    return -errc::EINVAL;
+  }
+  auto caller = process::current_process();
+  auto target = pid == 0 ? caller : group_target(pid);
+  if (!caller || !target) {
     return -errc::ESRCH;
   }
-
-  auto caller = g_process_manager->find_process(cur->owner_pid);
-  if (!caller) {
-    return -errc::ESRCH;
+  auto result = process::g_process_manager->set_process_group(*caller, *target,
+                                                              pgid == 0 ? target->pid() : static_cast<ProcessId>(pgid));
+  if (!result) {
+    if (result.error() == ErrorCode::NotFound) {
+      return -errc::ESRCH;
+    }
+    return result.error() == ErrorCode::InvalidState ? -errc::EACCES : -errc::EPERM;
   }
-
-  ProcessId target_pid = (pid_arg == 0) ? cur->owner_pid : static_cast<ProcessId>(pid_arg);
-  ProcessId new_pgid = (pgid_arg == 0) ? target_pid : static_cast<ProcessId>(pgid_arg);
-
-  auto target = g_process_manager->find_process(target_pid);
-  if (!target) {
-    return -errc::ESRCH;
+  if (*result) {
+    notify_group_change(*target);
   }
-
-  // Must be self or a child
-  if (target_pid != cur->owner_pid && !caller->is_child(target_pid)) {
-    return -errc::ESRCH;
-  }
-
-  // Must be in the same session
-  if (target->sid() != caller->sid()) {
-    return -errc::EPERM;
-  }
-
-  change_process_group(*target, new_pgid);
   return 0;
 }
 
-// setpgrp() — equivalent to setpgid(0, 0).
 long sys_setpgrp(long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/,
                  long /*unused*/) noexcept {
   return sys_setpgid(0, 0, 0, 0, 0, 0);
 }
 
-// setsid() — create a new session.
-// Fails with EPERM if the caller is already a process group leader.
 long sys_setsid(long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/,
                 long /*unused*/) noexcept {
-  using namespace moss::kernel::process;
-  Thread *cur = CfsScheduler::get_current_task();
-  if (!cur || !g_process_manager) {
+  auto caller = process::current_process();
+  if (!caller) {
     return -errc::ESRCH;
   }
-
-  auto proc = g_process_manager->find_process(cur->owner_pid);
-  if (!proc) {
-    return -errc::ESRCH;
-  }
-
-  // POSIX: cannot setsid() if already a process group leader (pgid == pid)
-  // Exception: allow if also session leader (already own session)
-  if (proc->pgid() == proc->pid() && proc->sid() != proc->pid()) {
+  if (!process::g_process_manager->create_session(*caller)) {
     return -errc::EPERM;
   }
-
-  // Become session leader and process group leader
-  proc->set_sid(proc->pid());
-  change_process_group(*proc, proc->pid());
-  return static_cast<long>(proc->sid());
+  notify_group_change(*caller);
+  return static_cast<long>(caller->pid());
 }
 
 // ── Signal handling syscalls ─────────────────────────────────────
@@ -2886,8 +2848,9 @@ long sys_open(long pathname_addr, long flags, long mode, long /*unused*/, long /
   if (!proc) {
     return -errc::ESRCH;
   }
+  const auto ids = proc->credentials();
   return moss::kernel::vfs::syscall::do_open(fdt, path_buf, static_cast<u32>(flags), static_cast<u32>(mode),
-                                             proc->euid(), proc->egid());
+                                             effective_identity(ids));
 }
 
 long sys_close(long fd, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/) noexcept {
@@ -2897,6 +2860,13 @@ long sys_close(long fd, long /*unused*/, long /*unused*/, long /*unused*/, long 
   }
 
   return moss::kernel::vfs::syscall::do_close(fdt, fd);
+}
+
+// The caller holds the admitted image until synchronous VFS I/O finishes, including any wait.
+static vfs::OutputBuffer user_output(process::AddressSpace *space, u64 address, usize size) noexcept {
+  return vfs::OutputBuffer::user(address, size, space, [](void *context, u64 dst, const void *src, usize n) noexcept {
+    return static_cast<process::AddressSpace *>(context)->copy_to_user(dst, src, n);
+  });
 }
 
 long sys_read(long fd, long buf_addr, long count, long /*unused*/, long /*unused*/, long /*unused*/) noexcept {
@@ -2910,14 +2880,13 @@ long sys_read(long fd, long buf_addr, long count, long /*unused*/, long /*unused
     return -errc::EINVAL;
   }
 
-  // Validate user buffer is writable before passing to VFS layer
-  if (!validate_user_range(static_cast<u64>(buf_addr), static_cast<usize>(count), vma_flags::WRITE)) {
+  auto space = get_current_address_space();
+  const auto address = static_cast<u64>(buf_addr);
+  const auto size = static_cast<usize>(count);
+  if (!space || !space->allows_user_access(address, size, vma_flags::WRITE)) {
     return -errc::EFAULT;
   }
-
-  auto buffer = moss::kernel::vfs::OutputBuffer::user(static_cast<u64>(buf_addr), static_cast<usize>(count),
-                                                      process::copy_to_user);
-  return moss::kernel::vfs::syscall::do_read(fdt, fd, buffer);
+  return vfs::syscall::do_read(fdt, fd, user_output(space.get(), address, size));
 }
 
 long sys_write(long fd, long buf_addr, long count, long /*unused*/, long /*unused*/, long /*unused*/) noexcept {
@@ -2931,14 +2900,17 @@ long sys_write(long fd, long buf_addr, long count, long /*unused*/, long /*unuse
     return -errc::EINVAL;
   }
 
-  // Validate user buffer is readable before passing to VFS layer
-  if (!validate_user_range(static_cast<u64>(buf_addr), static_cast<usize>(count), vma_flags::READ)) {
+  auto space = get_current_address_space();
+  const auto address = static_cast<u64>(buf_addr);
+  const auto size = static_cast<usize>(count);
+  if (!space || !space->allows_user_access(address, size, vma_flags::READ)) {
     return -errc::EFAULT;
   }
-
-  auto buffer = moss::kernel::vfs::InputBuffer::user(static_cast<u64>(buf_addr), static_cast<usize>(count),
-                                                     process::copy_from_user);
-  return moss::kernel::vfs::syscall::do_write(fdt, fd, buffer);
+  auto buffer =
+      vfs::InputBuffer::user(address, size, space.get(), [](void *context, void *dst, u64 src, usize n) noexcept {
+        return static_cast<AddressSpace *>(context)->copy_from_user(dst, src, n);
+      });
+  return vfs::syscall::do_write(fdt, fd, buffer);
 }
 
 // ── Additional VFS syscalls (dup, dup2, pipe, lseek, fstat) ────
@@ -2958,12 +2930,13 @@ long sys_getdents(long fd, long buffer, long size, long /*unused*/, long /*unuse
   if (size < static_cast<long>(sizeof(vfs::DirEntry))) {
     return -errc::EINVAL;
   }
-  if (!validate_user_range(static_cast<u64>(buffer), sizeof(vfs::DirEntry), process::vma_flags::WRITE)) {
+  auto space = get_current_address_space();
+  const auto address = static_cast<u64>(buffer);
+  if (!space || !space->allows_user_access(address, sizeof(vfs::DirEntry), process::vma_flags::WRITE)) {
     return -errc::EFAULT;
   }
-  return vfs::syscall::do_getdents(
-      get_current_fd_table(), fd,
-      vfs::OutputBuffer::user(static_cast<u64>(buffer), sizeof(vfs::DirEntry), process::copy_to_user));
+  return vfs::syscall::do_getdents(get_current_fd_table(), fd,
+                                   user_output(space.get(), address, sizeof(vfs::DirEntry)));
 }
 
 long sys_stat(long path_addr, long stat_addr, long /*unused*/, long /*unused*/, long /*unused*/,
@@ -2977,7 +2950,8 @@ long sys_stat(long path_addr, long stat_addr, long /*unused*/, long /*unused*/, 
   if (!proc) {
     return -errc::ESRCH;
   }
-  long result = vfs::syscall::do_stat(path, &status, proc->fd_table(), proc->euid(), proc->egid());
+  const auto ids = proc->credentials();
+  long result = vfs::syscall::do_stat(path, &status, proc->fd_table(), effective_identity(ids));
   return result < 0 ? result : copy_to_user(static_cast<u64>(stat_addr), &status, sizeof(status));
 }
 
@@ -2985,9 +2959,9 @@ long sys_getcwd(long buffer, long size, long /*unused*/, long /*unused*/, long /
   if (size <= 0) {
     return -errc::EINVAL;
   }
-  return vfs::syscall::do_getcwd(
-      get_current_fd_table(),
-      vfs::OutputBuffer::user(static_cast<u64>(buffer), static_cast<usize>(size), process::copy_to_user));
+  auto space = get_current_address_space();
+  return vfs::syscall::do_getcwd(get_current_fd_table(),
+                                 user_output(space.get(), static_cast<u64>(buffer), static_cast<usize>(size)));
 }
 
 long sys_access(long path_addr, long mode, long /*unused*/, long /*unused*/, long /*unused*/,
@@ -3004,7 +2978,28 @@ long sys_access(long path_addr, long mode, long /*unused*/, long /*unused*/, lon
     return -errc::ESRCH;
   }
   // access(), unlike open()/chdir(), checks the real credentials.
-  return vfs::syscall::do_access(proc->fd_table(), path, mode, proc->uid(), proc->gid());
+  const auto ids = proc->credentials();
+  return vfs::syscall::do_access(
+      proc->fd_table(), path, mode,
+      {.uid = ids.uid, .gid = ids.gid, .groups = ids.groups.ids, .group_count = ids.groups.count});
+}
+
+long sys_truncate(long path_addr, long length, long /*unused*/, long /*unused*/, long /*unused*/,
+                  long /*unused*/) noexcept {
+  char path[vfs::MAX_PATH_LEN];
+  if (long error = copy_string_from_user(path, static_cast<u64>(path_addr), sizeof(path)); error < 0) {
+    return error;
+  }
+  auto proc = process::current_process();
+  if (!proc) {
+    return -errc::ESRCH;
+  }
+  const auto ids = proc->credentials();
+  return vfs::syscall::do_truncate(proc->fd_table(), path, length, effective_identity(ids));
+}
+
+long sys_ftruncate(long fd, long length, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/) noexcept {
+  return vfs::syscall::do_ftruncate(get_current_fd_table(), fd, length);
 }
 
 long sys_chdir(long path_addr, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/,
@@ -3017,7 +3012,8 @@ long sys_chdir(long path_addr, long /*unused*/, long /*unused*/, long /*unused*/
   if (!proc) {
     return -errc::ESRCH;
   }
-  return vfs::syscall::do_chdir(proc->fd_table(), path, proc->euid(), proc->egid());
+  const auto ids = proc->credentials();
+  return vfs::syscall::do_chdir(proc->fd_table(), path, effective_identity(ids));
 }
 
 long sys_mkdir(long path_addr, long mode, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/) noexcept {
@@ -3032,7 +3028,8 @@ long sys_mkdir(long path_addr, long mode, long /*unused*/, long /*unused*/, long
   if (!proc) {
     return -errc::ESRCH;
   }
-  return vfs::syscall::do_mkdir(path, static_cast<u32>(mode), proc->euid(), proc->egid(), proc->fd_table());
+  const auto ids = proc->credentials();
+  return vfs::syscall::do_mkdir(path, static_cast<u32>(mode), effective_identity(ids), proc->fd_table());
 }
 
 long sys_rmdir(long path_addr, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/,
@@ -3045,7 +3042,8 @@ long sys_rmdir(long path_addr, long /*unused*/, long /*unused*/, long /*unused*/
   if (!proc) {
     return -errc::ESRCH;
   }
-  return vfs::syscall::do_rmdir(path, proc->fd_table(), proc->euid(), proc->egid());
+  const auto ids = proc->credentials();
+  return vfs::syscall::do_rmdir(path, proc->fd_table(), effective_identity(ids));
 }
 
 long sys_unlink(long path_addr, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/,
@@ -3058,7 +3056,8 @@ long sys_unlink(long path_addr, long /*unused*/, long /*unused*/, long /*unused*
   if (!proc) {
     return -errc::ESRCH;
   }
-  return vfs::syscall::do_unlink(path, proc->fd_table(), proc->euid(), proc->egid());
+  const auto ids = proc->credentials();
+  return vfs::syscall::do_unlink(path, proc->fd_table(), effective_identity(ids));
 }
 
 long sys_rename(long old_path, long new_path, long /*unused*/, long /*unused*/, long /*unused*/,
@@ -3074,7 +3073,8 @@ long sys_rename(long old_path, long new_path, long /*unused*/, long /*unused*/, 
   if (!proc) {
     return -errc::ESRCH;
   }
-  return vfs::syscall::do_rename(old_name, new_name, proc->fd_table(), proc->euid(), proc->egid());
+  const auto ids = proc->credentials();
+  return vfs::syscall::do_rename(old_name, new_name, proc->fd_table(), effective_identity(ids));
 }
 
 long sys_fstat(long fd, long stat_buf_addr, long /*unused*/, long /*unused*/, long /*unused*/,
@@ -3137,167 +3137,22 @@ long sys_pipe(long pipefd_addr, long /*unused*/, long /*unused*/, long /*unused*
   if (!fdt) {
     return -errc::EBADF;
   }
-  if (pipefd_addr == 0) {
-    return -errc::EFAULT;
+  auto space = get_current_address_space();
+  return vfs::syscall::do_pipe(fdt, user_output(space.get(), static_cast<u64>(pipefd_addr), 2 * sizeof(long)));
+}
+
+long sys_pipe2(long pipefd_addr, long flags, long /*unused*/, long /*unused*/, long /*unused*/,
+               long /*unused*/) noexcept {
+  void *fdt = get_current_fd_table();
+  if (!fdt) {
+    return -errc::EBADF;
   }
-  auto buffer = moss::kernel::vfs::OutputBuffer::user(static_cast<u64>(pipefd_addr), 2 * sizeof(long),
-                                                      moss::kernel::process::copy_to_user);
-  return moss::kernel::vfs::syscall::do_pipe(fdt, buffer);
+  static_assert(sizeof(int) == 4);
+  auto space = get_current_address_space();
+  return vfs::syscall::do_pipe2(fdt, user_output(space.get(), static_cast<u64>(pipefd_addr), 2 * sizeof(int)), flags);
 }
 
 // 内存管理系统调用
-
-// Moss anonymous mmap constants (same numeric values on each supported ISA).
-constexpr long PROT_READ = 0x1;
-constexpr long PROT_WRITE = 0x2;
-constexpr long PROT_EXEC = 0x4;
-constexpr long MAP_PRIVATE = 0x02;
-constexpr long MAP_ANONYMOUS = 0x20;
-
-long sys_mmap(long addr, long length, long prot, long flags, long fd, long offset) noexcept {
-  using namespace moss::kernel::process;
-
-  // Only support MAP_ANONYMOUS | MAP_PRIVATE (no file-backed mmap yet)
-  if (length <= 0) {
-    return -errc::EINVAL;
-  }
-  if (!(flags & MAP_ANONYMOUS)) {
-    return -errc::ENOSYS;
-  }
-  if (flags != (MAP_ANONYMOUS | MAP_PRIVATE) || (prot & ~(PROT_READ | PROT_WRITE | PROT_EXEC)) != 0 || fd != -1 ||
-      offset != 0) {
-    return -errc::EINVAL;
-  }
-  // Anonymous memory has no approved immutable code version. Fail closed
-  // until a capability-checked executable Memory Object path exists.
-  if (prot & PROT_EXEC) {
-    return -errc::EACCES;
-  }
-
-  Thread *cur = CfsScheduler::get_current_task();
-  if (!cur) {
-    return -errc::ESRCH;
-  }
-  auto proc = g_process_manager ? g_process_manager->find_process(cur->owner_pid) : shared_ptr<Process>{};
-  if (!proc) {
-    return -errc::ESRCH;
-  }
-  auto as = proc->address_space();
-  if (!as) {
-    return -errc::ENOMEM;
-  }
-
-  auto transaction = as->lock_vm();
-  // Page-align length upward
-  auto map_len = static_cast<usize>(length);
-  if (map_len > USER_MAX - mm::PageTableManager::KERNEL_IDENTITY_END) {
-    return -errc::ENOMEM;
-  }
-  map_len = (map_len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
-
-  // Choose mapping address
-  VirtAddr map_addr = 0;
-  if (addr == 0) {
-    map_addr = as->mmap_next;
-  } else {
-    // Use hint address (page-aligned), not MAP_FIXED
-    map_addr = static_cast<VirtAddr>(static_cast<usize>(addr)) & ~(static_cast<VirtAddr>(PAGE_SIZE) - 1);
-  }
-  if (!mm::PageTableManager::is_user_range(map_addr, map_len) ||
-      !AddressSpace::valid_vma_range(map_addr, map_addr + map_len, VmaType::MMAP)) {
-    return -errc::EINVAL;
-  }
-
-  // Convert prot flags to VMA flags
-  u32 vflags = vma_flags::DEMAND_ZERO;
-  if (prot & PROT_READ) {
-    vflags |= vma_flags::READ;
-  }
-  if (prot & PROT_WRITE) {
-    vflags |= vma_flags::WRITE;
-  }
-  // A valid hint never replaces an existing VMA. On collision try the cursor;
-  // MAP_FIXED and unknown flags were rejected above, not silently downgraded.
-  if (!as->add_vma(map_addr, map_addr + map_len, vflags, VmaType::MMAP)) {
-    map_addr = as->mmap_next;
-    if (addr == 0 || !mm::PageTableManager::is_user_range(map_addr, map_len) ||
-        !as->add_vma(map_addr, map_addr + map_len, vflags, VmaType::MMAP)) {
-      return -errc::ENOMEM;
-    }
-  }
-
-  // Advance mmap cursor past this mapping
-  VirtAddr map_end = map_addr + map_len;
-  if (map_end > as->mmap_next) {
-    as->mmap_next = map_end;
-  }
-
-  return static_cast<long>(map_addr);
-}
-
-long sys_munmap(long addr, long length, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/) noexcept {
-  using namespace moss::kernel::process;
-
-  auto map_addr = static_cast<VirtAddr>(static_cast<usize>(addr));
-  if (map_addr & (PAGE_SIZE - 1)) {
-    return -errc::EINVAL;
-  }
-  if (length <= 0) {
-    return -errc::EINVAL;
-  }
-  auto map_len = static_cast<usize>(length);
-  if (map_len > USER_MAX - mm::PageTableManager::KERNEL_IDENTITY_END) {
-    return -errc::EINVAL;
-  }
-  map_len = (map_len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
-  if (!mm::PageTableManager::is_user_range(map_addr, map_len) ||
-      !AddressSpace::valid_vma_range(map_addr, map_addr + map_len, VmaType::MMAP)) {
-    return -errc::EINVAL;
-  }
-
-  Thread *cur = CfsScheduler::get_current_task();
-  if (!cur) {
-    return -errc::ESRCH;
-  }
-  auto proc = g_process_manager ? g_process_manager->find_process(cur->owner_pid) : shared_ptr<Process>{};
-  if (!proc) {
-    return -errc::ESRCH;
-  }
-  auto as = proc->address_space();
-  if (!as) {
-    return -errc::EINVAL;
-  }
-
-  auto transaction = as->lock_vm();
-  // Find VMA containing the unmap address
-  auto vma = as->find_vma(map_addr);
-  if (!vma) {
-    return -errc::EINVAL;
-  }
-
-  // Only support unmapping entire VMAs (no partial unmap / VMA splitting)
-  if (map_addr != vma->start_addr || map_addr + map_len != vma->end_addr) {
-    return -errc::EINVAL;
-  }
-
-  VirtAddr vma_start = vma->start_addr;
-  VirtAddr vma_end = vma->end_addr;
-
-  // Unmap all pages that have been demand-paged into the range
-  for (VirtAddr va = vma_start; va < vma_end; va += PAGE_SIZE) {
-    mm::PageTableManager::unmap_user_page(as->pgd_phys, va);
-  }
-
-  // Remove VMA from address space
-  as->remove_vma(vma_start, vma_end);
-  return 0;
-}
-
-long sys_mprotect(long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/,
-                  long /*unused*/) noexcept {
-  log::klog::warn("syscall: mprotect() not implemented");
-  return -errc::ENOSYS;
-}
 
 long sys_brk(long addr, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/) noexcept {
   using namespace moss::kernel::process;
@@ -3887,18 +3742,11 @@ long sys_domain_info(long handle, long output, long size, long /*unused*/, long 
   if (size != static_cast<long>(sizeof(moss::abi::DomainInfo))) {
     return -errc::EINVAL;
   }
-  auto caller = process::current_process();
-  if (!caller) {
-    return -errc::ESRCH;
-  }
-  auto object = caller->capabilities().lookup(static_cast<Handle>(handle), capability::ObjectType::Domain,
-                                              capability::rights::DOMAIN_INSPECT);
-  if (!object) {
-    return domain_cap_error(object.error());
-  }
-  moss::abi::DomainInfo info{};
-  static_cast<DomainObject *>((*object).get())->process->monitor_snapshot(info);
-  return copy_to_user(static_cast<u64>(output), &info, sizeof(info));
+  return inspect_domain(handle, [output](const process::Process &target) {
+    moss::abi::DomainInfo info{};
+    target.monitor_snapshot(info);
+    return copy_to_user(static_cast<u64>(output), &info, sizeof(info));
+  });
 }
 
 long sys_system_info(long output, long size, long /*unused*/, long /*unused*/, long /*unused*/,
@@ -4171,8 +4019,8 @@ const SyscallDescriptor SYSCALL_TABLE[static_cast<int>(SyscallNumber::MAX_SYSCAL
     {"chdir", handlers::sys_chdir, 1, true, "改变工作目录"},
     {"getcwd", handlers::sys_getcwd, 2, true, "获取当前目录"},
     {"rename", handlers::sys_rename, 2, true, "重命名文件"},
-    {"truncate", handlers::sys_not_implemented, 2, false, "截断文件"},
-    {"ftruncate", handlers::sys_not_implemented, 2, false, "截断文件(通过fd)"},
+    {"truncate", handlers::sys_truncate, 2, true, "Resize a file by path"},
+    {"ftruncate", handlers::sys_ftruncate, 2, true, "Resize an open file"},
     {"fsync", handlers::sys_not_implemented, 1, false, "同步文件"},
     {"fdatasync", handlers::sys_not_implemented, 1, false, "同步文件数据"},
     {"sync", handlers::sys_not_implemented, 0, false, "同步所有文件"},
@@ -4181,12 +4029,12 @@ const SyscallDescriptor SYSCALL_TABLE[static_cast<int>(SyscallNumber::MAX_SYSCAL
     // === 内存管理 (60-79) ===
     {"mmap", handlers::sys_mmap, 6, true, "内存映射"},
     {"munmap", handlers::sys_munmap, 2, true, "取消内存映射"},
-    {"mprotect", handlers::sys_mprotect, 3, false, "修改内存保护"},
+    {"mprotect", handlers::sys_mprotect, 3, true, "Change mapping permissions"},
     {"mlock", handlers::sys_not_implemented, 2, false, "锁定内存页"},
     {"munlock", handlers::sys_not_implemented, 2, false, "解锁内存页"},
     {"mlockall", handlers::sys_not_implemented, 1, false, "锁定所有内存页"},
     {"munlockall", handlers::sys_not_implemented, 0, false, "解锁所有内存页"},
-    {"madvise", handlers::sys_not_implemented, 3, false, "内存使用建议"},
+    {"madvise", handlers::sys_madvise, 3, true, "Discard private anonymous pages"},
     {"msync", handlers::sys_not_implemented, 3, false, "同步内存映射"},
     {"brk", handlers::sys_brk, 1, true, "设置数据段大小"},
     {"sbrk", handlers::sys_not_implemented, 1, false, "调整数据段大小"},
@@ -4307,7 +4155,17 @@ const SyscallDescriptor SYSCALL_TABLE[static_cast<int>(SyscallNumber::MAX_SYSCAL
     {"object_wait", handlers::sys_object_wait, 4, true, "Wait for native object readiness"},
     {"ipc_try_receive", handlers::sys_ipc_try_receive, 3, true, "Receive a queued control request without blocking"},
     {"domain_info", handlers::sys_domain_info, 3, true, "Inspect capability-authorized domain statistics"},
-    {"system_info", handlers::sys_system_info, 2, true, "Read system resource statistics"}};
+    {"system_info", handlers::sys_system_info, 2, true, "Read system resource statistics"},
+    {"pipe2", handlers::sys_pipe2, 2, true, "Create a pipe with descriptor and status flags"},
+    {"setuid", handlers::set_credential<process::CredentialId::User>, 1, true, "Set user ID"},
+    {"setgid", handlers::set_credential<process::CredentialId::Group>, 1, true, "Set group ID"},
+    {"seteuid", handlers::set_credential<process::CredentialId::EffectiveUser>, 1, true, "Set effective user ID"},
+    {"setegid", handlers::set_credential<process::CredentialId::EffectiveGroup>, 1, true, "Set effective group ID"},
+    {"mem_map_exact", handlers::sys_mem_map_exact, 3, true, "Map a memory capability of the requested size"},
+    {"getgroups", handlers::sys_getgroups, 2, true, "Read supplementary group IDs"},
+    {"setgroups", handlers::sys_setgroups, 2, true, "Replace supplementary group IDs"},
+    {"setpgid", handlers::sys_setpgid, 2, true, "Set an ordinary process group"},
+    {"domain_executed", handlers::sys_domain_executed, 1, true, "Inspect whether a domain has committed exec"}};
 
 // 系统调用分发器实现
 long SyscallDispatcher::dispatch(long syscall_number, long arg0, long arg1, long arg2, long arg3, long arg4,

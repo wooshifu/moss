@@ -324,6 +324,90 @@ void fault_backing_and_cow_contents() {
   ut::expect(Pfa::get_memory_stats().free_pages == free_before);
 }
 
+static void retained_private_leaf() {
+  using Tables = mm::PageTableManager;
+  using Pfa = mm::PageFrameAllocator;
+  constexpr VirtAddr address = process::user_layout::MMAP_BASE;
+  constexpr u8 seed = 0x5a;
+  auto parent = process::user_space::create_user_address_space();
+  auto child = process::user_space::create_user_address_space();
+  if (!ut::expect(parent && child)) {
+    return;
+  }
+  const PhysAddr source = (*parent)->pgd_phys;
+  const PhysAddr target = (*child)->pgd_phys;
+  mm::UserFaultContext context{};
+  context.root = source;
+  context.start = address;
+  context.flags = process::vma_flags::READ | process::vma_flags::WRITE;
+  if (!ut::expect(mm::resolve_user_demand_fault(context, address, mm::UserFaultAccess::Write))) {
+    return;
+  }
+  auto *original = Tables::get_user_pte(source, address);
+  if (!ut::expect(original && original->is_writable())) {
+    return;
+  }
+  const PhysAddr page = original->get_phys_addr();
+  auto *bytes = reinterpret_cast<u8 *>(phys_to_virt(page));
+  *bytes = seed;
+  const mm::PageTableEntry hidden{original->raw & ~mm::page_attr::VALID};
+  Tables::protect_user_page(source, address, false, false);
+  const auto retained = [hidden](PhysAddr root) {
+    const auto *pte = Tables::get_user_pte(root, address);
+    return pte && pte->raw == hidden.raw && Tables::resident_user_pages(root) == 1;
+  };
+  if (!ut::expect(retained(source) && Pfa::page_ref_get(page) == 1)) {
+    return;
+  }
+
+  // Both leaves share a table. Removing the neighbor must preserve the retained leaf.
+  const auto spare = mm::allocate_pages(0);
+  if (!ut::expect(spare.has_value())) {
+    return;
+  }
+  const auto collision = Tables::map_user_page(source, address, *spare, mm::page_perms::USER_RW);
+  ut::expect(!collision && collision.error() == ErrorCode::AlreadyExists);
+  if (collision) {
+    *original = hidden; // Restore ownership in this inactive root if a broken mapper overwrote it.
+  }
+  if (!ut::expect(Tables::map_user_page(source, address + page_size, *spare, mm::page_perms::USER_RW))) {
+    (void)mm::free_pages(*spare, 0);
+    return;
+  }
+  ut::expect(Tables::resident_user_pages(source) == 2);
+  Tables::unmap_user_page(source, address + page_size);
+  ut::expect(retained(source) && Pfa::page_ref_get(*spare) == 0);
+  const auto occupied = Tables::clone_user_page_tables(target, source);
+  ut::expect(!occupied && occupied.error() == ErrorCode::AlreadyExists);
+  if (!ut::expect(Tables::clone_user_page_tables(source, target)) ||
+      !ut::expect(retained(source) && retained(target) && Pfa::page_ref_get(page) == 2)) {
+    return;
+  }
+
+  Tables::protect_user_page(target, address, true, true);
+  const auto *copy = Tables::get_user_pte(target, address);
+  context.root = target;
+  if (!ut::expect(copy && copy->is_valid() && !copy->is_writable() && copy->is_cow() &&
+                  copy->get_phys_addr() == page) ||
+      !ut::expect(mm::resolve_user_cow_fault(context, address)) ||
+      !ut::expect(copy->is_writable() && !copy->is_cow() && copy->get_phys_addr() != page)) {
+    return;
+  }
+  const PhysAddr private_page = copy->get_phys_addr();
+  auto *copied = reinterpret_cast<u8 *>(phys_to_virt(private_page));
+  ut::expect(*copied == seed && Pfa::page_ref_get(private_page) == 1);
+  *copied = 0xa5;
+  ut::expect(retained(source) && *bytes == seed && Pfa::page_ref_get(page) == 1);
+
+  Tables::unmap_user_page(source, address);
+  ut::expect(Tables::resident_user_pages(source) == 0 && Tables::get_user_pte(source, address) == nullptr);
+  ut::expect(Pfa::page_ref_get(page) == 0);
+  Tables::protect_user_page(target, address, false, false);
+  ut::expect(!copy->is_valid() && copy->get_phys_addr() == private_page && Tables::resident_user_pages(target) == 1);
+  (*child).reset();
+  ut::expect(Pfa::page_ref_get(private_page) == 0);
+}
+
 void cow_clone_permissions() {
   using Tables = mm::PageTableManager;
   using Pfa = mm::PageFrameAllocator;
@@ -376,6 +460,95 @@ void cow_clone_permissions() {
       ut::expect(Pfa::page_ref_get(page) == 1);
     }
   }
+  ut::expect(Pfa::get_memory_stats().free_pages == free_before);
+  retained_private_leaf();
+  ut::expect(Pfa::get_memory_stats().free_pages == free_before);
+}
+
+void stale_cow_vma_permissions() {
+  using Access = mm::UserFaultAccess;
+  using Tables = mm::PageTableManager;
+  using Pfa = mm::PageFrameAllocator;
+  constexpr VirtAddr address = process::user_layout::CODE_BASE;
+  constexpr u32 ro = process::vma_flags::READ;
+  constexpr u32 rw = ro | process::vma_flags::WRITE;
+  constexpr u32 rx = ro | process::vma_flags::EXEC;
+  const auto free_before = Pfa::get_memory_stats().free_pages;
+  // Clone the resident leaf but give the unpublished child a different VMA.
+  const auto check = [&](u32 original, u32 flags) {
+    constexpr u8 seed = 0x5a; // A refill from the child's anonymous VMA would lose this byte.
+    auto parent = process::user_space::create_user_address_space();
+    auto child = process::user_space::create_user_address_space();
+    if (!ut::expect(parent && child)) {
+      return;
+    }
+    auto &space = **child;
+    if (!ut::expect((*parent)->add_vma(address, address + page_size, original, process::VmaType::DATA, &seed, 0, 1)) ||
+        !ut::expect((*parent)->resolve_fault(address, Access::Read, false)) ||
+        !ut::expect(Tables::clone_user_page_tables((*parent)->pgd_phys, space.pgd_phys).has_value()) ||
+        !ut::expect(space.add_vma(address, address + page_size, flags))) {
+      return;
+    }
+    const auto *pte = Tables::get_user_pte(space.pgd_phys, address);
+    if (!ut::expect(pte && pte->is_valid() && (pte->raw & mm::page_attr::USER) != 0 && !pte->is_writable() &&
+                    pte->is_cow() == (original == rw))) {
+      return;
+    }
+    const auto raw = pte->raw;
+    const auto page = pte->get_phys_addr();
+    const auto *source = Tables::get_user_pte((*parent)->pgd_phys, address);
+    if (!ut::expect(source && source->raw == raw && Pfa::page_ref_get(page) == 2)) {
+      return;
+    }
+    const auto bytes = phys_to_virt(page);
+    ut::expect(*reinterpret_cast<const u8 *>(bytes) == seed);
+    const auto contents = memory_hash(bytes, page_size);
+    const auto verify = [&](u32 refs) {
+      const auto before = Pfa::get_memory_stats();
+      const auto unchanged = [&] {
+        const auto after = Pfa::get_memory_stats();
+        const auto *current = Tables::get_user_pte(space.pgd_phys, address);
+        ut::expect(current && current->raw == raw && Tables::resident_user_pages(space.pgd_phys) == 1);
+        ut::expect(Pfa::page_ref_get(page) == refs && memory_hash(bytes, page_size) == contents);
+        ut::expect(after.free_pages == before.free_pages && after.used_pages == before.used_pages);
+      };
+      if (original == rw) {
+        ut::expect(!space.resolve_fault(address, Access::Write, true));
+        unchanged();
+      }
+      // A permissive RW or RX VMA cannot override the resident RO/NX leaf.
+      if (flags == rx) {
+        ut::expect(!space.resolve_fault(address, Access::Execute, false));
+      } else {
+        ut::expect(!space.resolve_fault(address, Access::Write, false));
+        unchanged();
+        constexpr u8 replacement = 0xa5;
+        ut::expect(space.copy_to_user(address, &replacement, sizeof(replacement)) == sizeof(replacement));
+      }
+      unchanged();
+
+      // The same readable leaf must expose its original byte only through a readable VMA.
+      const bool readable = (flags & ro) != 0;
+      ut::expect(space.resolve_fault(address, Access::Read, false) == readable);
+      unchanged();
+      u8 value = 0xff;
+      ut::expect(space.copy_from_user(&value, address, sizeof(value)) == (readable ? 0 : sizeof(value)));
+      ut::expect(value == (readable ? seed : 0));
+      unchanged();
+    };
+    verify(2);
+    (*parent).reset();
+    if (ut::expect(Pfa::page_ref_get(page) == 1)) {
+      verify(1);
+    }
+    (*child).reset();
+    ut::expect(Pfa::page_ref_get(page) == 0);
+    ut::expect(Pfa::get_memory_stats().free_pages == free_before);
+  };
+  check(rw, ro);
+  check(rw, 0);
+  check(ro, rw);
+  check(ro, rx);
   ut::expect(Pfa::get_memory_stats().free_pages == free_before);
 }
 
@@ -459,6 +632,7 @@ void register_mm_permissions_cases() {
     ut::register_test("cow_clone_permissions", cow_clone_permissions);
     ut::register_test("fault_backing_and_cow_contents", fault_backing_and_cow_contents);
     ut::register_test("vma_boundaries", vma_boundaries);
+    ut::register_test("stale_cow_vma_permissions", stale_cow_vma_permissions);
   });
 }
 

@@ -381,7 +381,7 @@ struct stack_t {
 // POSIX-like wrapper functions
 // ============================================================================
 
-static inline void _exit(int status) {
+__attribute__((noreturn)) static inline void _exit(int status) {
   syscall1(SYS_EXIT, status);
   __builtin_unreachable();
 }
@@ -413,6 +413,7 @@ static inline long dup(int oldfd) { return syscall1(SYS_DUP, oldfd); }
 static inline long dup2(int oldfd, int newfd) { return syscall2(SYS_DUP2, oldfd, newfd); }
 
 static inline long pipe(long pipefd[2]) { return syscall1(SYS_PIPE, (long)pipefd); }
+static inline long pipe2(int pipefd[2], long flags) { return syscall2(SYS_PIPE2, (long)pipefd, flags); }
 
 static inline long sched_yield(void) { return syscall0(SYS_SCHED_YIELD); }
 

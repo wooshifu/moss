@@ -63,8 +63,24 @@ void container_ownership() {
     sum += value.value;
   });
   ut::expect(count == 3 && sum == 6);
+
+  {
+    containers::LockedList<ContainerValue> prepared;
+    const auto increment = [](ContainerValue &item) { ++item.value; };
+    list->update_and_splice(prepared, increment);
+    prepared.push_front(u32{1}, &destroyed);
+    prepared.push_front(u32{2}, &destroyed);
+    list->update_and_splice(prepared, increment);
+    ut::expect(prepared.empty() && list->size() == 5);
+  }
+  if (!ut::expect(destroyed == 0)) {
+    return;
+  }
+  u32 expected = 5;
+  list->for_each([&](const ContainerValue &item) { ut::expect(item.value == expected--); });
+  ut::expect(expected == 0);
   delete list;
-  ut::expect(destroyed == 3);
+  ut::expect(destroyed == 5);
   ut::expect(mm::RuntimeHeapAllocator::get_heap_stats().allocated_bytes == before);
 }
 
@@ -272,7 +288,7 @@ void container_slab_reuse() {
     ut::expect(result.has_value());
     object = result.has_value() ? *result : nullptr;
   }
-  for (auto object : objects) {
+  for (auto *object : objects) {
     ut::expect(allocator.deallocate(object, 8).has_value());
   }
   for (auto &object : objects) {
@@ -280,7 +296,7 @@ void container_slab_reuse() {
     ut::expect(result.has_value());
     object = result.has_value() ? *result : nullptr;
   }
-  for (auto object : objects) {
+  for (auto *object : objects) {
     ut::expect(allocator.deallocate(object, 8).has_value());
   }
 }
@@ -320,9 +336,8 @@ void capability_table_edges() {
     ut::expect(source.set_keep_on_exec(INVALID_HANDLE, true).error() == ErrorCode::NotFound);
   }
 
-  ForkSelection selections[1]{{.handle = *handle,
-                               .rights = rights::MAP_READ | rights::DUPLICATE,
-                               .flags = fork_flags::INHERIT}};
+  ForkSelection selections[1]{
+      {.handle = *handle, .rights = rights::MAP_READ | rights::DUPLICATE, .flags = fork_flags::INHERIT}};
   ut::expect(source.clone_selected_to(target, selections, 1).has_value());
   ut::expect(!source.clone_selected_to(source, selections, 1).has_value());
   ut::expect(!source.clone_selected_to(target, selections, 1).has_value());
@@ -361,11 +376,10 @@ void capability_table_edges() {
   ut::expect(!source.close(*handle).has_value());
 
   Table waitables;
-  const ObjectType waitable_types[] = {ObjectType::Endpoint,      ObjectType::Memory,
-                                       ObjectType::DomainFactory, ObjectType::CodeVersion,
-                                       ObjectType::CodeAuthority, ObjectType::CodeApproval,
-                                       ObjectType::DomainScope,   ObjectType::SchedulingProfile,
-                                       static_cast<ObjectType>(255)};
+  const ObjectType waitable_types[] = {
+      ObjectType::Endpoint,        ObjectType::Memory,       ObjectType::DomainFactory, ObjectType::CodeVersion,
+      ObjectType::CodeAuthority,   ObjectType::CodeApproval, ObjectType::DomainScope,   ObjectType::SchedulingProfile,
+      static_cast<ObjectType>(255)};
   for (const auto type : waitable_types) {
     auto installed = waitables.install(make_shared<Object>(type), rights::MAP_READ);
     ut::expect(installed.has_value());
@@ -472,37 +486,35 @@ void container_resource_edges() {
   ut::expect(ContainerLibrary::is_initialized());
 
   Optional<u32> empty;
-  Optional<u32> engaged(7u);
-  Optional<u32> target(9u);
+  Optional<u32> engaged(7U);
+  Optional<u32> target(9U);
   target = moss::move(engaged);
-  ut::expect(target.has_value() && *target == 7u && !engaged.has_value());
+  ut::expect(target.has_value() && *target == 7U && !engaged.has_value());
   empty = moss::move(target);
-  ut::expect(empty.has_value() && *empty == 7u && !target.has_value());
+  ut::expect(empty.has_value() && *empty == 7U && !target.has_value());
   empty = Optional<u32>{};
   ut::expect(!empty.has_value());
-  Optional<u32> another(11u);
+  Optional<u32> another(11U);
   engaged = moss::move(another);
-  ut::expect(engaged.has_value() && *engaged == 11u);
+  ut::expect(engaged.has_value() && *engaged == 11U);
   target = engaged;
-  ut::expect(target.has_value() && *target == 11u && engaged.has_value());
+  ut::expect(target.has_value() && *target == 11U && engaged.has_value());
   target.reset();
   ut::expect(!target.has_value());
 }
 
 void map_and_wait_edges() {
   containers::LockedList<u32> list;
-  ut::expect(!list.update_if_unless([](const u32 &) { return true; }, [](const u32 &) { return false; },
-                                    [](u32 &) {}));
+  ut::expect(!list.update_if_unless([](const u32 &) { return true; }, [](const u32 &) { return false; }, [](u32 &) {}));
   list.push_front(1U);
   list.push_front(2U);
   list.push_front(3U);
   ut::expect(!list.update_if_unless([](const u32 &value) { return value == 2U; },
                                     [](const u32 &value) { return value == 3U; }, [](u32 &) {}));
-  ut::expect(!list.update_if_unless([](const u32 &value) { return value == 99U; },
-                                    [](const u32 &) { return true; }, [](u32 &) {}));
+  ut::expect(!list.update_if_unless([](const u32 &value) { return value == 99U; }, [](const u32 &) { return true; },
+                                    [](u32 &) {}));
   ut::expect(list.update_if_unless([](const u32 &value) { return value == 2U; },
-                                   [](const u32 &value) { return value == 99U; },
-                                   [](u32 &value) { value = 20U; }));
+                                   [](const u32 &value) { return value == 99U; }, [](u32 &value) { value = 20U; }));
   u32 visited = 0;
   list.for_each([&](const u32 &) { ++visited; });
   ut::expect(visited == 3);

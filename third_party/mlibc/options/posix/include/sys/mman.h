@@ -7,6 +7,11 @@
 #include <bits/off_t.h>
 #include <bits/size_t.h>
 
+#if __MLIBC_MADVISE_OPTION && !__MLIBC_LINUX_OPTION && defined(_DEFAULT_SOURCE)
+#define MADV_WILLNEED POSIX_MADV_WILLNEED
+#define MADV_DONTNEED POSIX_MADV_DONTNEED
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -38,8 +43,11 @@ int remap_file_pages(void *__addr, size_t __size, int __prot, size_t __pgoff, in
 int memfd_create(const char *__name, unsigned int __flags);
 #endif /* __MLIBC_LINUX_OPTION && defined(_GNU_SOURCE) */
 
-#if __MLIBC_LINUX_OPTION && defined(_DEFAULT_SOURCE)
+#if (__MLIBC_LINUX_OPTION || __MLIBC_MADVISE_OPTION) && defined(_DEFAULT_SOURCE)
 int madvise(void *__addr, size_t __size, int __advise);
+#endif
+
+#if __MLIBC_LINUX_OPTION && defined(_DEFAULT_SOURCE)
 int mincore(void *__addr, size_t __size, unsigned char *__vec);
 #endif /* __MLIBC_LINUX_OPTION && defined(_DEFAULT_SOURCE) */
 

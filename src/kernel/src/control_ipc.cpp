@@ -372,68 +372,6 @@ public:
   [[nodiscard]] bool event_ready() noexcept override { return channel->readable(); }
 };
 
-class MemoryObject final : public capability::Object {
-  PhysAddr *pages_{nullptr};
-  usize count_{0};
-  usize capacity_{0};
-
-public:
-  MemoryObject() noexcept : Object(capability::ObjectType::Memory) {}
-  ~MemoryObject() override {
-    // The object owns one reference per frame; resident PTEs own the rest.
-    for (usize i = 0; i < count_; ++i) {
-      if (mm::PageFrameAllocator::page_ref_dec(pages_[i]) == 0) {
-        (void)mm::free_pages(pages_[i], 0);
-      }
-    }
-    if (pages_) {
-      (void)mm::RuntimeHeapAllocator::deallocate(pages_, capacity_ * sizeof(pages_[0]));
-    }
-  }
-  void adopt_storage(PhysAddr *pages, usize capacity) noexcept {
-    pages_ = pages;
-    capacity_ = capacity;
-  }
-  void append_page(PhysAddr page) noexcept { pages_[count_++] = page; }
-  [[nodiscard]] const PhysAddr *pages() const noexcept { return pages_; }
-  [[nodiscard]] usize count() const noexcept { return count_; }
-};
-
-[[nodiscard]] shared_ptr<capability::Object> make_memory_object(usize bytes, const u8 *source) noexcept {
-  const usize count = bytes / PAGE_SIZE + (bytes % PAGE_SIZE != 0);
-  if (count == 0 || count > USER_MAX / PAGE_SIZE) {
-    return {};
-  }
-  // try_make may destroy a constructed object if its control block allocation
-  // fails, so no physical page may be owned until it returns.
-  auto object = shared_ptr<capability::Object>::try_make<MemoryObject>(ipc_allocate);
-  if (!object) {
-    return {};
-  }
-  auto storage = mm::RuntimeHeapAllocator::allocate(count * sizeof(PhysAddr));
-  if (!storage) {
-    return {};
-  }
-  auto *memory = static_cast<MemoryObject *>(object.get());
-  memory->adopt_storage(static_cast<PhysAddr *>(*storage), count);
-  for (usize i = 0; i < count; ++i) {
-    auto page = mm::allocate_pages(0);
-    if (!page) {
-      return {};
-    }
-    auto *target = reinterpret_cast<u8 *>(phys_to_virt(*page));
-    const usize offset = i * PAGE_SIZE;
-    const usize available = source ? bytes - offset : 0;
-    const usize copied = available < PAGE_SIZE ? available : PAGE_SIZE;
-    if (copied) {
-      __builtin_memcpy(target, source + offset, copied);
-    }
-    __builtin_memset(target + copied, 0, PAGE_SIZE - copied);
-    memory->append_page(*page);
-  }
-  return object;
-}
-
 class Reply final : public capability::Object {
 protected:
   void on_last_handle_closed() noexcept override {
@@ -472,22 +410,6 @@ void bind_delegated_reply(const capability::Escrow &transferred, process::Thread
     auto *reply = static_cast<Reply *>(object);
     process::g_scheduler->bind_ipc_server(&reply->call->donation, recipient);
   }
-}
-
-[[nodiscard]] long cap_error(ErrorCode error) noexcept {
-  if (error == ErrorCode::NotFound) {
-    return -errc::EBADF;
-  }
-  if (error == ErrorCode::PermissionDenied) {
-    return -errc::EACCES;
-  }
-  if (error == ErrorCode::ResourceExhausted) {
-    return -errc::EMFILE;
-  }
-  if (error == ErrorCode::OutOfMemory) {
-    return -errc::ENOMEM;
-  }
-  return -errc::EINVAL;
 }
 
 [[nodiscard]] shared_ptr<process::Process> caller_process() noexcept { return process::current_process(); }
@@ -551,99 +473,6 @@ long sys_cap_set_exec(long handle, long keep, long /*unused*/, long /*unused*/, 
   }
   auto result = proc->capabilities().set_keep_on_exec(static_cast<Handle>(handle), keep == 1);
   return result ? 0 : cap_error(result.error());
-}
-
-long sys_mem_create(long size, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/,
-                    long /*unused*/) noexcept {
-  if (size <= 0 || (static_cast<usize>(size) & (PAGE_SIZE - 1)) != 0) {
-    return -errc::EINVAL;
-  }
-  auto proc = caller_process();
-  if (!proc) {
-    return -errc::ESRCH;
-  }
-  auto object = make_memory_object(static_cast<usize>(size), nullptr);
-  if (!object) {
-    return -errc::ENOMEM;
-  }
-  constexpr u32 initial_rights = capability::rights::MAP_READ | capability::rights::MAP_WRITE |
-                                 capability::rights::TRANSFER | capability::rights::DUPLICATE;
-  auto handle = proc->capabilities().install(moss::move(object), initial_rights);
-  return handle ? static_cast<long>(*handle) : cap_error(handle.error());
-}
-
-long sys_boot_archive(long size_addr, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/,
-                      long /*unused*/) noexcept {
-  auto proc = caller_process();
-  if (!proc) {
-    return -errc::ESRCH;
-  }
-  // The whole boot image is bootstrap authority, delegated only by the
-  // initial supervisor. Other domains cannot acquire this raw source.
-  if (!proc->is_initial_supervisor()) {
-    return -errc::EACCES;
-  }
-  const u8 *source = initramfs::g_initramfs.bytes();
-  const usize size = initramfs::g_initramfs.size_bytes();
-  if (!source || !size) {
-    return -errc::ENOENT;
-  }
-  auto as = proc->address_space();
-  if (!as) {
-    return -errc::ESRCH;
-  }
-  const u64 actual_size = size;
-  if (as->copy_to_user(static_cast<VirtAddr>(size_addr), &actual_size, sizeof(actual_size)) != 0) {
-    return -errc::EFAULT;
-  }
-  // Copy raw bytes into ordinary Memory Object frames so domain mappings use
-  // the same frame ownership and read-only rights as other shared objects.
-  auto object = make_memory_object(size, source);
-  if (!object) {
-    return -errc::ENOMEM;
-  }
-  constexpr u32 rights = capability::rights::MAP_READ | capability::rights::TRANSFER | capability::rights::DUPLICATE;
-  auto handle = proc->capabilities().install(moss::move(object), rights);
-  return handle ? static_cast<long>(*handle) : cap_error(handle.error());
-}
-
-long sys_mem_map(long handle, long rights, long /*unused*/, long /*unused*/, long /*unused*/,
-                 long /*unused*/) noexcept {
-  constexpr u32 mapping_rights = capability::rights::MAP_READ | capability::rights::MAP_WRITE;
-  if (rights <= 0 || (static_cast<u64>(rights) & ~static_cast<u64>(mapping_rights)) != 0) {
-    return -errc::EINVAL;
-  }
-  auto proc = caller_process();
-  if (!proc) {
-    return -errc::ESRCH;
-  }
-  auto looked = proc->capabilities().lookup(static_cast<Handle>(handle), capability::ObjectType::Memory,
-                                            static_cast<u32>(rights));
-  if (!looked) {
-    return cap_error(looked.error());
-  }
-  auto as = proc->address_space();
-  if (!as) {
-    return -errc::ESRCH;
-  }
-  auto transaction = as->lock_vm();
-  // ponytail: use the existing monotonic mmap cursor; add hole search when
-  // services need to recycle virtual ranges after unmap.
-  const VirtAddr address = as->mmap_next;
-  auto *memory = static_cast<MemoryObject *>((*looked).get());
-  const usize size = memory->count() * PAGE_SIZE;
-  if (size > USER_MAX || address > USER_MAX - size || !mm::PageTableManager::is_user_range(address, size)) {
-    return -errc::ENOMEM;
-  }
-  // Every supported architecture makes a writable user mapping readable.
-  const u32 flags =
-      process::vma_flags::READ | ((rights & capability::rights::MAP_WRITE) ? process::vma_flags::WRITE : 0U);
-  if (!as->add_vma(address, address + size, flags, process::VmaType::MMAP, nullptr, 0, 0, *looked, memory->pages(),
-                   memory->count())) {
-    return -errc::ENOMEM;
-  }
-  as->mmap_next = address + size;
-  return static_cast<long>(address);
 }
 
 long sys_ipc_create(long pair_addr, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/,

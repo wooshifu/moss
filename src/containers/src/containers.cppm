@@ -1006,6 +1006,41 @@ public:
     return false;
   }
 
+  // Allocate before touching the original. Readers see either one value or both fragments.
+  template <typename Predicate, typename Func> bool try_split_if(Predicate pred, Func split) {
+    auto *storage = moss::abi::bridge::moss_heap_allocate(sizeof(Node), alignof(Node));
+    if (!storage) {
+      return false;
+    }
+    auto suffix = unique_ptr<Node>(new (storage) Node());
+    LockGuard<IrqSpinLock> guard(lock_);
+    for (auto *node = head_; node; node = node->next) {
+      if (pred(static_cast<const T &>(node->data))) {
+        split(node->data, suffix->data);
+        suffix->next = node->next;
+        node->next = suffix.release();
+        ++size_;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // The caller exclusively owns prepared, so only the destination needs locking.
+  // update must not fail or access either list. Only original elements are updated.
+  template <typename Func> void update_and_splice(LockedList &prepared, Func update) {
+    LockGuard<IrqSpinLock> guard(lock_);
+    auto **tail = &head_;
+    while (*tail) {
+      update((*tail)->data);
+      tail = &(*tail)->next;
+    }
+    if (this != &prepared) {
+      *tail = moss::exchange(prepared.head_, nullptr);
+      size_ += moss::exchange(prepared.size_, usize{0});
+    }
+  }
+
   // Selection, conflict validation and mutation share one lock acquisition.
   // This prevents interval owners such as VMA lists from publishing an overlap
   // between a separate check and update. The callback must not re-enter this list.

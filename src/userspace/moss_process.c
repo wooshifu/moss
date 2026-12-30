@@ -595,6 +595,59 @@ static int managed_wait_probe(void) {
          response.payload[0] == MOSS_PROCESS_NO_ENTRY && no_capability(&response);
 }
 
+static int group_pipes(int wake[2], int ready[2]) {
+  if (pipe(wake) != 0) {
+    return 0;
+  }
+  if (pipe(ready) != 0) {
+    close(wake[0]);
+    close(wake[1]);
+    return 0;
+  }
+  return 1;
+}
+
+static int managed_group_exec_probe(pid_t group) {
+  int wake[2], ready[2];
+  if (!group_pipes(wake, ready)) {
+    return 0;
+  }
+  char byte;
+  pid_t child = fork();
+  if (child == 0) {
+    char *const args[] = {"moss-process", "group-after-exec", NULL};
+    if (close(wake[1]) || close(ready[0]) || dup2(wake[0], STDIN_FILENO) < 0 || dup2(ready[1], STDOUT_FILENO) < 0 ||
+        close(wake[0]) || close(ready[1]) || execve("/missing-exec", args, NULL) != -1 || errno != ENOENT ||
+        write(STDOUT_FILENO, "F", 1) != 1 || read(STDIN_FILENO, &byte, 1) != 1 || byte != 'G') {
+      _exit(41);
+    }
+    execve("/moss-process.elf", args, NULL);
+    _exit(41);
+  }
+  close(wake[0]);
+  close(ready[1]);
+  int valid = child > 0 && read(ready[0], &byte, 1) == 1 && byte == 'F' && getpgid(child) == group &&
+              setpgid(child, child) == 0 && getpgid(child) == child && write(wake[1], "G", 1) == 1 &&
+              read(ready[0], &byte, 1) == 1 && byte == 'E' && getpgid(child) == child;
+  if (valid) {
+    // Only the new image may move itself back to our group.
+    errno = 0;
+    valid = setpgid(child, group) == -1 && errno == EACCES && getpgid(child) == child &&
+            write(wake[1], &group, sizeof(group)) == sizeof(group);
+  }
+  close(wake[1]); // EOF releases either child read on failure.
+  close(ready[0]);
+  if (child < 0) {
+    return 0;
+  }
+  int status = 0;
+  pid_t waited;
+  do {
+    waited = waitpid(child, &status, 0);
+  } while (waited < 0 && errno == EINTR);
+  return valid && waited == child && status == (37 << 8);
+}
+
 static int managed_group_probe(void) {
   pid_t self = getpid();
   pid_t group = getpgrp();
@@ -605,12 +658,7 @@ static int managed_group_probe(void) {
   }
 
   int wake[2], ready[2];
-  if (pipe(wake) != 0) {
-    return 0;
-  }
-  if (pipe(ready) != 0) {
-    close(wake[0]);
-    close(wake[1]);
+  if (!managed_group_exec_probe(group) || !group_pipes(wake, ready)) {
     return 0;
   }
   pid_t children[2] = {-1, -1};
@@ -1056,6 +1104,29 @@ static int fd_io(unsigned long session, unsigned char operation, unsigned long n
   return *transferred <= count && (operation == MOSS_PROCESS_FD_READ || *transferred == count);
 }
 
+static int fd_io_rejected(unsigned long session, unsigned char operation, unsigned long number, unsigned long memory,
+                          unsigned int count, unsigned char status) {
+  struct moss_ipc_message request = {.size = MOSS_PROCESS_FD_IO_BYTES,
+                                     .capability = memory,
+                                     .rights =
+                                         (operation == MOSS_PROCESS_FD_WRITE ? MOSS_CAP_MAP_READ : MOSS_CAP_MAP_WRITE) |
+                                         MOSS_CAP_TRANSFER | MOSS_CAP_DUPLICATE,
+                                     .payload = {operation}};
+  moss_process_put_u64(request.payload + 1, number);
+  moss_pipe_put_u16(request.payload + 9, count);
+  return fd_rejected(session, &request, status);
+}
+
+static int fd_oversized_object_rejected(unsigned long session, unsigned char operation, unsigned long number,
+                                        unsigned int count) {
+  long memory = syscall1(SYS_MEM_CREATE, 2 * MOSS_MEM_OBJECT_BYTES);
+  if (memory <= 0) {
+    return 0;
+  }
+  int rejected = fd_io_rejected(session, operation, number, memory, count, MOSS_PROCESS_UNAVAILABLE);
+  return syscall1(SYS_CAP_CLOSE, memory) == 0 && rejected;
+}
+
 static int fd_exec_child(const char *kept_text) {
   if (!fd_constructor_closed) {
     fprintf(stderr, "MOSS_FD_CLOEXEC_EARLY_FAILED\n");
@@ -1213,8 +1284,14 @@ static int fd_view_probe(void) {
             fd_status(session, first, &position) && position == (MOSS_PROCESS_FD_READABLE | MOSS_PROCESS_FD_WRITABLE);
   }
   if (valid) {
+    valid = fd_oversized_object_rejected(session, MOSS_PROCESS_FD_WRITE, first, 3) &&
+            fd_seek(session, first, MOSS_PROCESS_FD_SEEK_CUR, &position) && position == 0 &&
+            fd_stat(session, first, &kind, &file_id, &object_size) && object_size == 0;
+  }
+  if (valid) {
     memcpy((void *)mapped, "abc", 3);
     valid = fd_io(session, MOSS_PROCESS_FD_WRITE, first, memory, 3, &transferred) && transferred == 3;
+    memset((void *)mapped, 0, 3);
   }
   if (valid) {
     valid = fd_stat(session, first, &kind, &file_id, &object_size) && kind == MOSS_PROCESS_FD_KIND_FILE &&
@@ -1606,19 +1683,6 @@ static int fd_pipe(unsigned long session, unsigned long *reader, unsigned long *
   return *reader < MOSS_PROCESS_FD_LIMIT && *writer > *reader && *writer < MOSS_PROCESS_FD_LIMIT;
 }
 
-static int fd_io_rejected(unsigned long session, unsigned char operation, unsigned long number, unsigned long memory,
-                          unsigned int count, unsigned char status) {
-  struct moss_ipc_message request = {.size = MOSS_PROCESS_FD_IO_BYTES,
-                                     .capability = memory,
-                                     .rights =
-                                         (operation == MOSS_PROCESS_FD_WRITE ? MOSS_CAP_MAP_READ : MOSS_CAP_MAP_WRITE) |
-                                         MOSS_CAP_TRANSFER | MOSS_CAP_DUPLICATE,
-                                     .payload = {operation}};
-  moss_process_put_u64(request.payload + 1, number);
-  moss_pipe_put_u16(request.payload + 9, count);
-  return fd_rejected(session, &request, status);
-}
-
 static int fd_wait(unsigned long session, unsigned long number, unsigned char direction, unsigned int count) {
   struct moss_ipc_message request = {.size = MOSS_PROCESS_FD_WAIT_BYTES, .payload = {MOSS_PROCESS_FD_WAIT}};
   moss_process_put_u64(request.payload + 1, number);
@@ -1698,7 +1762,9 @@ static int fd_pipe_probe(void) {
     }
   }
   if (valid) {
-    valid = fd_io(session, MOSS_PROCESS_FD_READ, duplicate, memory, 2, &transferred) && transferred == 2 &&
+    memset((void *)mapped, 0, 4);
+    valid = fd_oversized_object_rejected(session, MOSS_PROCESS_FD_READ, duplicate, 2) &&
+            fd_io(session, MOSS_PROCESS_FD_READ, duplicate, memory, 2, &transferred) && transferred == 2 &&
             memcmp((const void *)mapped, "pi", 2) == 0 &&
             fd_io(session, MOSS_PROCESS_FD_READ, duplicate, memory, 2, &transferred) && transferred == 2 &&
             memcmp((const void *)mapped, "pe", 2) == 0 &&
@@ -1831,6 +1897,7 @@ static int console_fd_probe(void) {
               fd_io_rejected(session, MOSS_PROCESS_FD_READ, 0, memory, 1, MOSS_PROCESS_WOULD_BLOCK);
   if (valid) {
     valid = console_feed(input, '@') && console_feed(input, '!') &&
+            fd_oversized_object_rejected(session, MOSS_PROCESS_FD_READ, 0, 1) &&
             fd_io(session, MOSS_PROCESS_FD_READ, 0, memory, 1, &transferred) && transferred == 1 &&
             *(unsigned char *)mapped == '@' && fd_io(session, MOSS_PROCESS_FD_READ, 0, memory, 1, &transferred) &&
             transferred == 1 && *(unsigned char *)mapped == '!';
@@ -2119,6 +2186,14 @@ int main(int argc, char **argv) {
       (void)syscall1(SYS_NANOSLEEP, (long)&delay);
       (void)write(STDOUT_FILENO, survived, sizeof(survived) - 1);
     }
+  }
+  if (argc == 2 && strcmp(argv[1], "group-after-exec") == 0) {
+    pid_t group;
+    return getauxval(MOSS_AT_STARTUP_CAP) && write(STDOUT_FILENO, "E", 1) == 1 &&
+                   read(STDIN_FILENO, &group, sizeof(group)) == sizeof(group) && group > 0 && group != getpid() &&
+                   getpgrp() == getpid() && setpgid(0, group) == 0 && getpgrp() == group
+               ? 37
+               : 43;
   }
   if (argc == 4 && strcmp(argv[1], "libc-child") == 0) {
     char *end = NULL;

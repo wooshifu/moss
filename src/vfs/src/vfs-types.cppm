@@ -113,6 +113,26 @@ enum class SeekWhence : u32 {
 // File mode / permission bits
 // ============================================================================
 
+/// The caller lends the supplementary groups for one synchronous operation.
+struct AccessIdentity {
+  u32 uid{};
+  u32 gid{};
+  const u32 *groups{};
+  usize group_count{};
+
+  [[nodiscard]] constexpr bool in_group(u32 group) const noexcept {
+    if (gid == group) {
+      return true;
+    }
+    for (usize i = 0; i < group_count; ++i) {
+      if (groups[i] == group) {
+        return true;
+      }
+    }
+    return false;
+  }
+};
+
 inline constexpr u32 S_IFMT = 0170000;   // file type mask
 inline constexpr u32 S_IFREG = 0100000;  // regular file
 inline constexpr u32 S_IFDIR = 0040000;  // directory
@@ -121,6 +141,8 @@ inline constexpr u32 S_IFBLK = 0060000;  // block device
 inline constexpr u32 S_IFIFO = 0010000;  // FIFO/pipe
 inline constexpr u32 S_IFSOCK = 0140000; // socket
 inline constexpr u32 S_IFLNK = 0120000;  // symbolic link
+
+inline constexpr u32 S_ISVTX = 01000; // sticky directory
 
 inline constexpr u32 S_IRWXU = 00700; // owner read/write/execute
 inline constexpr u32 S_IRUSR = 00400;
@@ -156,6 +178,7 @@ enum class VfsError : u32 {
   Busy = 16,           // EBUSY
   FileExists = 17,     // EEXIST
   CrossDevice = 18,    // EXDEV
+  NoDevice = 19,       // ENODEV
   NotDirectory = 20,   // ENOTDIR
   IsDirectory = 21,    // EISDIR
   InvalidArg = 22,     // EINVAL

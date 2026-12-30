@@ -391,6 +391,9 @@ extern "C" long moss_validation_call(long op, long arg1, [[maybe_unused]] long a
     return moss::test::validation::isolation_control(op, arg1, arg2);
   }
   if (ut::same_id(selection, "users")) {
+    if (op == 39) {
+      return moss::test::validation::signal_control(op, arg1, arg2);
+    }
     return moss::test::validation::process_control(op, arg1, arg2);
   }
   if (ut::same_id(selection, "users.timers")) {
@@ -399,17 +402,6 @@ extern "C" long moss_validation_call(long op, long arg1, [[maybe_unused]] long a
   if (ut::same_id(selection, "users.signals") || ut::same_id(selection, "users.console_irq") ||
       (ut::same_id(selection, "users.frame") && op == moss::test::validation::RETURN_RESCHEDULE_PROBE)) {
     return moss::test::validation::signal_control(op, arg1, arg2);
-  }
-  if (op == 38 && arg1 == 0 && arg2 == 0 && ut::same_id(selection, "users.libc") &&
-      ut::same_id(active_case, "filesystem_permissions")) {
-    auto owner = process::current_process();
-    if (!owner || owner->euid() != 0) {
-      return -1;
-    }
-    // Test precondition, not a production identity-management interface.
-    owner->set_uid(99);
-    owner->set_gid(99);
-    return 0;
   }
   if (ut::same_id(selection, "users.exec")) {
     return moss::test::validation::exec_control(op, arg1, arg2);

@@ -113,10 +113,20 @@ errors are also retained. Boot/total deadlines default to 30/60 seconds and
 each case to 30 seconds, measured after transfer; these are host watchdogs,
 not performance budgets. Reset and attach again before the next suite.
 
-The supported suites are `mm`, `scheduler`, `vfs`, `users.frame`, `users.vm`,
-`users.uaccess` and `users.ipc`. Other suites requiring serial input injection,
-lifecycle release or benchmark calibration are not advertised by this runner. Physical suite
-validation is distinct from QEMU `--machine raspi3b` and from shell `--check`.
+Choose one suite per boot with `--workload` (for example, `--workload mm.concurrent`).
+
+- Kernel suites include `mm`, `mm.concurrent`, `mm.permissions`, `mm.transactions`,
+  `scheduler`, `storage` and `vfs`.
+- Userspace suites include `users`, `users.busybox`, `users.exec`, `users.frame`, `users.ipc`,
+  `users.libc`, `users.sysinfo`, `users.timers`, `users.uaccess` and `users.vm`.
+
+`storage` exercises SDHOST with simulated registers and performs no card I/O.
+`storage.virtio` requires QEMU's `virt` machine.
+Suites requiring serial input injection, lifecycle release or benchmark
+calibration remain unsupported.
+
+Check the final case and suite completion in `validation-result.json`.
+Neither QEMU `--machine raspi3b` nor shell `--check` establishes a physical suite pass.
 Each completed feature additionally needs the corresponding real-board
 consumer/failure checks under [ADR-0036](adr/0036-develop-a-general-purpose-hybrid-kernel.md).
 

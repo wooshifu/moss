@@ -14,8 +14,8 @@ import moss.hal.mmu;
 import moss.initramfs;
 
 #include "framework/ut_kernel.hpp"
-#include "validation/core_cases.hpp"
 #include "moss/domain_spawn.h"
+#include "validation/core_cases.hpp"
 #include "validation/memory_internal.hpp"
 #include "validation_internal.hpp"
 
@@ -556,17 +556,18 @@ void allocation_failures() {
   constexpr usize page = moss::kernel::PAGE_SIZE;
   constexpr VirtAddr code = process::user_layout::CODE_BASE;
   HeapPressure pressure;
-  if (!ut::expect(pressure.acquire(64))) {
+  // Small control objects can still fit in fragments below 64 bytes.
+  if (!ut::expect(pressure.acquire(sizeof(void *)))) {
     pressure.release();
     return;
   }
   ut::expect(sys_ipc_create(code + 3 * page + 768, 0, 0, 0, 0, 0) < 0);
   ut::expect(sys_mem_create(0, 0, 0, 0, 0, 0) < 0);
-  ut::expect(sys_domain_scope_create(0, 0, 0, 0, 0, 0) < 0);
+  ut::expect(sys_domain_scope_create(0, 0, 0, 0, 0, 0) == -syscall::errc::ENOMEM);
   ut::expect(sys_domain_factory(0, 0, 0, 0, 0, 0) < 0);
   ut::expect(sys_profile_create(0, 1000, 10000, 0, 0, 0) < 0);
-  ut::expect(sys_mmap(0, page, process::vma_flags::READ | process::vma_flags::WRITE,
-                      process::vma_flags::DEMAND_ZERO, -1, 0) < 0);
+  ut::expect(sys_mmap(0, page, process::vma_flags::READ | process::vma_flags::WRITE, process::vma_flags::DEMAND_ZERO,
+                      -1, 0) < 0);
   // Pipe descriptors come from the preallocated fd slab, so heap pressure
   // does not necessarily fail this call; release whatever it published.
   if (sys_pipe(code + 3 * page + 800, 0, 0, 0, 0, 0) == 0) {
@@ -577,6 +578,8 @@ void allocation_failures() {
     }
   }
   pressure.release();
+  const auto scope = sys_domain_scope_create(0, 0, 0, 0, 0, 0);
+  ut::expect(scope > 0 && sys_cap_close(scope, 0, 0, 0, 0, 0) == 0);
 }
 
 void argument_matrix() {
@@ -592,33 +595,86 @@ void argument_matrix() {
   const long pid = static_cast<long>(fixture.proc->pid());
 
   constexpr Handler entries[] = {
-      sys_getpid,          sys_getppid,          sys_getuid,
-      sys_getgid,          sys_geteuid,          sys_getegid,
-      sys_domain_id,       sys_domain_same,      sys_domain_self,
-      sys_domain_scope_create, sys_domain_scope_terminate, sys_domain_scope_status,
-      sys_domain_scope_contains, sys_domain_factory, sys_profile_create,
-      sys_profile_apply,   sys_profile_status,   sys_code_snapshot,
-      sys_code_snapshot_range, sys_code_read,    sys_code_read_range,
-      sys_code_page_count, sys_code_authority,   sys_code_approve,
-      sys_code_revoke,     sys_cap_close,        sys_cap_duplicate,
-      sys_cap_set_inherit, sys_cap_set_exec,     sys_open,
-      sys_close,           sys_read,             sys_write,
-      sys_lseek,           sys_stat,             sys_fstat,
-      sys_getdents,        sys_mkdir,            sys_rmdir,
-      sys_unlink,          sys_rename,           sys_fcntl,
-      sys_dup,             sys_dup2,
-      sys_pipe,            sys_mmap,             sys_munmap,
-      sys_mprotect,        sys_brk,              sys_nice,
-      sys_getpriority,     sys_sched_yield,      sys_sched_getaffinity,
-      sys_sched_setaffinity, sys_clock_gettime,   sys_clock_getres,
-      sys_clock_nanosleep, sys_socket,           sys_bind,
-      sys_listen,          sys_accept,           sys_ipc_create,
-      sys_ipc_mint_badge,  sys_ipc_call,         sys_ipc_try_receive,
-      sys_ipc_reply,       sys_mem_create,       sys_mem_map,
-      sys_boot_archive,    sys_domain_info,      sys_domain_layout,
-      sys_domain_status,   sys_domain_terminate, sys_domain_signal,
-      sys_domain_wait,     sys_domain_wait_any,  sys_object_wait,
-      sys_system_info,     sys_topinfo,          sys_debug_print,
+      sys_getpid,
+      sys_getppid,
+      sys_getuid,
+      sys_getgid,
+      sys_geteuid,
+      sys_getegid,
+      sys_domain_id,
+      sys_domain_same,
+      sys_domain_self,
+      sys_domain_scope_create,
+      sys_domain_scope_terminate,
+      sys_domain_scope_status,
+      sys_domain_scope_contains,
+      sys_domain_factory,
+      sys_profile_create,
+      sys_profile_apply,
+      sys_profile_status,
+      sys_code_snapshot,
+      sys_code_snapshot_range,
+      sys_code_read,
+      sys_code_read_range,
+      sys_code_page_count,
+      sys_code_authority,
+      sys_code_approve,
+      sys_code_revoke,
+      sys_cap_close,
+      sys_cap_duplicate,
+      sys_cap_set_inherit,
+      sys_cap_set_exec,
+      sys_open,
+      sys_close,
+      sys_read,
+      sys_write,
+      sys_lseek,
+      sys_stat,
+      sys_fstat,
+      sys_getdents,
+      sys_mkdir,
+      sys_rmdir,
+      sys_unlink,
+      sys_rename,
+      sys_fcntl,
+      sys_dup,
+      sys_dup2,
+      sys_pipe,
+      sys_mmap,
+      sys_munmap,
+      sys_mprotect,
+      sys_brk,
+      sys_nice,
+      sys_getpriority,
+      sys_sched_yield,
+      sys_sched_getaffinity,
+      sys_sched_setaffinity,
+      sys_clock_gettime,
+      sys_clock_getres,
+      sys_clock_nanosleep,
+      sys_socket,
+      sys_bind,
+      sys_listen,
+      sys_accept,
+      sys_ipc_create,
+      sys_ipc_mint_badge,
+      sys_ipc_call,
+      sys_ipc_try_receive,
+      sys_ipc_reply,
+      sys_mem_create,
+      sys_mem_map,
+      sys_boot_archive,
+      sys_domain_info,
+      sys_domain_layout,
+      sys_domain_status,
+      sys_domain_terminate,
+      sys_domain_signal,
+      sys_domain_wait,
+      sys_domain_wait_any,
+      sys_object_wait,
+      sys_system_info,
+      sys_topinfo,
+      sys_debug_print,
       sys_not_implemented,
   };
   const long patterns[][6] = {
@@ -637,6 +693,63 @@ void argument_matrix() {
     }
   }
   ut::expect(true);
+}
+
+struct IoImageSwitch {
+  const SyscallFixture &fixture;
+  const shared_ptr<process::AddressSpace> &replacement;
+  VirtAddr address;
+  bool writing;
+};
+
+IoImageSwitch *pending_io_switch = nullptr;
+
+void pipe_image_lifetime(const SyscallFixture &fixture, const long *fds, VirtAddr address) {
+  using Scheduler = process::CfsScheduler;
+  auto created = process::user_space::create_user_address_space();
+  if (!ut::expect(created.has_value())) {
+    return;
+  }
+  auto &other = *created;
+  constexpr u32 access = process::vma_flags::READ | process::vma_flags::WRITE | process::vma_flags::DEMAND_ZERO;
+  const auto base = address & ~(page_size - 1);
+  if (!ut::expect(other->add_vma(base, base + page_size, access)) ||
+      !ut::expect(other->copy_to_user(address, "xy", 2) == 0)) {
+    return;
+  }
+
+  // Leave the empty ring one byte from the end so the next write needs two copies.
+  static u8 padding[vfs::PIPE_BUF_SIZE - 1]{};
+  void *table = fixture.proc->fd_table();
+  if (!ut::expect(vfs::syscall::do_write(table, fds[1], vfs::InputBuffer::kernel(padding, sizeof(padding))) ==
+                  static_cast<long>(sizeof(padding))) ||
+      !ut::expect(vfs::syscall::do_read(table, fds[0], vfs::OutputBuffer::kernel(padding, sizeof(padding))) ==
+                  static_cast<long>(sizeof(padding)))) {
+    return;
+  }
+
+  const auto saved = Scheduler::active_address_space();
+  const auto transfer = [&](bool read) {
+    IoImageSwitch change{.fixture = fixture, .replacement = other, .address = address, .writing = read};
+    Scheduler::use_address_space(fixture.address_space);
+    pending_io_switch = &change;
+    const auto result = read ? sys_read(fds[0], static_cast<long>(address), 2, 0, 0, 0)
+                             : sys_write(fds[1], static_cast<long>(address), 2, 0, 0, 0);
+    ut::expect(!pending_io_switch && fixture.proc->address_space().get() == other.get() &&
+               Scheduler::active_address_space().get() == other.get());
+    pending_io_switch = nullptr;
+    ut::expect(fixture.proc->set_address_space(fixture.address_space).has_value());
+    Scheduler::use_address_space(saved);
+    return ut::expect(result == 2);
+  };
+  if (!ut::expect(fixture.address_space->copy_to_user(address, "AB", 2) == 0) || !transfer(false) ||
+      !ut::expect(other->copy_to_user(address, "zw", 2) == 0) ||
+      !ut::expect(fixture.address_space->copy_to_user(address, "--", 2) == 0) || !transfer(true)) {
+    return;
+  }
+  char bytes[2]{};
+  ut::expect(fixture.address_space->copy_from_user(bytes, address, 2) == 0 && bytes[0] == 'A' && bytes[1] == 'B');
+  ut::expect(other->copy_from_user(bytes, address, 2) == 0 && bytes[0] == 'z' && bytes[1] == 'w');
 }
 
 void filesystem_syscall_paths() {
@@ -714,6 +827,10 @@ void filesystem_syscall_paths() {
   ut::expect(sys_pipe(pipe_addr, 0, 0, 0, 0, 0) == 0);
   if (ut::expect(fixture.address_space->copy_from_user(fds, pipe_addr, sizeof(fds)) == 0) && fds[0] >= 0 &&
       fds[1] >= 0) {
+    const auto free_pages = mm::PageFrameAllocator::get_memory_stats().free_pages;
+    const auto pools = vfs::pool_usage();
+    pipe_image_lifetime(fixture, fds, buffer_addr);
+    ut::expect(vfs::pool_usage() == pools && mm::PageFrameAllocator::get_memory_stats().free_pages == free_pages);
     const char bytes[] = {'p', 'i', 'p', 'e'};
     ut::expect(fixture.address_space->copy_to_user(buffer_addr, bytes, sizeof(bytes)) == 0);
     ut::expect(sys_write(fds[1], buffer_addr, sizeof(bytes), 0, 0, 0) == static_cast<long>(sizeof(bytes)));
@@ -854,8 +971,9 @@ void control_ipc_error_paths() {
     ut::expect(sys_ipc_try_receive(endpoints[1], request_addr, response_addr, 0, 0, 0) == -syscall::errc::ESRCH);
     process::g_scheduler = saved_scheduler;
 
-    const long duplicate = sys_cap_duplicate(endpoints[1], capability::rights::RECEIVE | capability::rights::TRANSFER |
-                                                 capability::rights::DUPLICATE, 0, 0, 0, 0);
+    const long duplicate = sys_cap_duplicate(
+        endpoints[1], capability::rights::RECEIVE | capability::rights::TRANSFER | capability::rights::DUPLICATE, 0, 0,
+        0, 0);
     ut::expect(duplicate > 0);
     if (duplicate > 0) {
       ut::expect(sys_cap_close(endpoints[1], 0, 0, 0, 0, 0) == 0);
@@ -946,13 +1064,12 @@ void ipc_branch_paths() {
     fixture.address_space->mmap_next = moss::kernel::USER_MAX;
     (void)sys_mem_map(memory, capability::rights::MAP_READ, 0, 0, 0, 0);
     fixture.address_space->mmap_next = process::user_layout::MMAP_BASE;
-    const auto conflict = fixture.address_space->add_vma(
-        process::user_layout::MMAP_BASE, process::user_layout::MMAP_BASE + page, process::vma_flags::READ,
-        process::VmaType::MMAP);
+    const auto conflict =
+        fixture.address_space->add_vma(process::user_layout::MMAP_BASE, process::user_layout::MMAP_BASE + page,
+                                       process::vma_flags::READ, process::VmaType::MMAP);
     (void)sys_mem_map(memory, capability::rights::MAP_READ, 0, 0, 0, 0);
     if (conflict) {
-      (void)fixture.address_space->remove_vma(process::user_layout::MMAP_BASE,
-                                              process::user_layout::MMAP_BASE + page);
+      (void)fixture.address_space->remove_vma(process::user_layout::MMAP_BASE, process::user_layout::MMAP_BASE + page);
     }
     fixture.proc->clear_address_space();
     (void)sys_mem_map(memory, capability::rights::MAP_READ, 0, 0, 0, 0);
@@ -974,12 +1091,6 @@ void ipc_branch_paths() {
   const long handle = sys_mem_create(page, 0, 0, 0, 0, 0);
   if (handle > 0) {
     (void)sys_cap_close(handle, 0, 0, 0, 0, 0);
-  }
-  {
-    PagePressure pressure;
-    if (pressure.acquire(0)) {
-      (void)sys_mem_create(page, 0, 0, 0, 0, 0);
-    }
   }
 
   ut::expect(sys_ipc_create(0, 0, 0, 0, 0, 0) == -syscall::errc::EFAULT);
@@ -1213,8 +1324,8 @@ void environment_matrix() {
     (void)sys_rmdir(static_cast<long>(mapped2), 0, 0, 0, 0, 0);
     (void)sys_unlink(static_cast<long>(mapped2), 0, 0, 0, 0, 0);
     (void)sys_rename(static_cast<long>(mapped2), static_cast<long>(mapped2), 0, 0, 0, 0);
-    (void)sys_mmap(0, page, process::vma_flags::READ | process::vma_flags::WRITE,
-                   process::vma_flags::DEMAND_ZERO, -1, 0);
+    (void)sys_mmap(0, page, process::vma_flags::READ | process::vma_flags::WRITE, process::vma_flags::DEMAND_ZERO, -1,
+                   0);
     (void)sys_mprotect(static_cast<long>(mapped), page, 0, 0, 0, 0);
     (void)sys_brk(static_cast<long>(process::user_layout::HEAP_START), 0, 0, 0, 0, 0);
     (void)sys_nice(0, 0, 0, 0, 0, 0);
@@ -1290,8 +1401,7 @@ void fork_allocation_matrix() {
   const long result = sys_fork_domain(cap_out, 0, 0, 0, 0, 0);
   if (result >= 0) {
     Handle domain = INVALID_HANDLE;
-    if (fixture.address_space->copy_from_user(&domain, cap_out, sizeof(domain)) != 0 ||
-        domain == INVALID_HANDLE) {
+    if (fixture.address_space->copy_from_user(&domain, cap_out, sizeof(domain)) != 0 || domain == INVALID_HANDLE) {
       ut::expect(false);
     }
     (void)sys_domain_terminate(static_cast<long>(domain), 0, 0, 0, 0, 0);
@@ -1306,6 +1416,402 @@ void fork_allocation_matrix() {
   ut::expect(fixture.manager.total_processes() >= 1);
 }
 
+void shared_mmap_rollback(process::AddressSpace &space) {
+  using Pfa = mm::PageFrameAllocator;
+  using Tables = mm::PageTableManager;
+  constexpr long prot_rw = 0x3;
+  constexpr long map_shared_anon = 0x21;
+  constexpr long length = 2 * page_size;
+  const auto map = [] { return sys_mmap(0, length, prot_rw, map_shared_anon, -1, 0); };
+  const auto base = space.mmap_next;
+  const auto free_before = Pfa::get_memory_stats().free_pages;
+  const auto heap_before = mm::RuntimeHeapAllocator::get_heap_stats().allocated_bytes;
+  const auto vmas_before = space.vmas.size();
+  const auto resident_before = Tables::resident_user_pages(space.pgd_phys);
+  const auto expect_clean = [&](usize free_pages, VirtAddr cursor) {
+    ut::expect(space.mmap_next == cursor && space.vmas.size() == vmas_before);
+    ut::expect(!space.find_vma(base) && !space.find_vma(base + page_size));
+    ut::expect(Tables::resident_user_pages(space.pgd_phys) == resident_before);
+    ut::expect(Pfa::get_memory_stats().free_pages == free_pages);
+    ut::expect(mm::RuntimeHeapAllocator::get_heap_stats().allocated_bytes == heap_before);
+  };
+
+  PagePressure pressure;
+  if (!ut::expect(pressure.acquire(2))) {
+    return;
+  }
+  ut::expect(sys_mem_create(page_size, 0, 0, 0, 0, 0) == -syscall::errc::ENOMEM);
+  expect_clean(0, base);
+  for (usize budget = 0; budget < 2; ++budget) {
+    ut::expect(map() == -syscall::errc::ENOMEM);
+    expect_clean(budget, base);
+    pressure.give_one();
+  }
+
+  // Both frames are available, but the second page blocks VMA admission.
+  if (!ut::expect(space.add_vma(base + page_size, base + length, process::vma_flags::READ))) {
+    return;
+  }
+  ut::expect(map() == -syscall::errc::ENOMEM);
+  ut::expect(space.remove_vma(base + page_size, base + length));
+  expect_clean(2, base);
+
+  if (!ut::expect(map() == static_cast<long>(base))) {
+    return;
+  }
+  ut::expect(space.mmap_next == base + length && space.vmas.size() == vmas_before + 1);
+  ut::expect(Pfa::get_memory_stats().free_pages == 0);
+  ut::expect(Tables::resident_user_pages(space.pgd_phys) == resident_before);
+  pressure.release();
+
+  auto vma = space.find_vma(base);
+  if (!ut::expect(vma && vma->shared_pages && vma->shared_page_count == 2)) {
+    ut::expect(sys_munmap(static_cast<long>(base), length, 0, 0, 0, 0) == 0);
+    return;
+  }
+  // Only the VMA and this snapshot own the unnamed object.
+  ut::expect(vma->memory_object.use_count() == 2);
+  const auto first = vma->shared_pages[0];
+  const auto second = vma->shared_pages[1];
+  vma.reset();
+  ut::expect(first != second && Pfa::page_ref_get(first) == 1 && Pfa::page_ref_get(second) == 1);
+  u64 value = 1;
+  ut::expect(space.copy_from_user(&value, base, sizeof(value)) == 0 && value == 0);
+  const auto *pte = Tables::get_user_pte(space.pgd_phys, base);
+  ut::expect(pte && pte->is_valid() && pte->is_shared() && pte->get_phys_addr() == first);
+  ut::expect(Pfa::page_ref_get(first) == 2 && Pfa::page_ref_get(second) == 1);
+  ut::expect(sys_munmap(static_cast<long>(base), length, 0, 0, 0, 0) == 0);
+  ut::expect(Pfa::page_ref_get(first) == 0 && Pfa::page_ref_get(second) == 0);
+  expect_clean(free_before, base + length);
+}
+
+void private_file_mmap_rollback(const SyscallFixture &fixture) {
+  constexpr long prot_read = 0x1;
+  constexpr long map_private = 0x02;
+  auto &space = *fixture.address_space;
+  auto *table = static_cast<vfs::FdTable *>(fixture.proc->fd_table());
+  const auto files = vfs::file_pool_usage();
+  const long fd = vfs::syscall::do_open(table, "/fixture.bin", vfs::O_RDONLY, 0);
+  if (!ut::expect(fd >= 0)) {
+    return;
+  }
+  const auto *file = table->get_file(fd);
+  ut::expect(sys_lseek(fd, 17, 0, 0, 0, 0) == 17);
+  const auto base = space.mmap_next;
+  const auto count = space.vmas.size();
+  const auto resident = mm::PageTableManager::resident_user_pages(space.pgd_phys);
+  const auto map = [&] {
+    const long result = sys_mmap(0, page_size, prot_read, map_private, fd, page_size);
+    ut::expect(file && table->get_file(fd) == file && file->ref_count == 1 && file->pos == 17);
+    ut::expect(mm::PageTableManager::resident_user_pages(space.pgd_phys) == resident);
+    return result;
+  };
+  {
+    HeapPressure pressure;
+    if (ut::expect(pressure.acquire(sizeof(process::VmaRegion)))) {
+      ut::expect(map() == -syscall::errc::ENOMEM);
+      ut::expect(space.mmap_next == base && space.vmas.size() == count && !space.find_vma(base));
+    }
+  }
+
+  const long mapped = map();
+  ut::expect(sys_close(fd, 0, 0, 0, 0, 0) == 0);
+  ut::expect(!table->get_file(fd) && vfs::file_pool_usage() == files);
+  if (!ut::expect(mapped == static_cast<long>(base))) {
+    return;
+  }
+  ut::expect(space.mmap_next == base + page_size && space.vmas.size() == count + 1);
+  // Fault the archive page only after another file has taken the descriptor.
+  const long replacement = vfs::syscall::do_open(table, "/dev/null", vfs::O_RDONLY, 0);
+  ut::expect(replacement == fd);
+  ut::expect(sys_mmap(0, page_size, prot_read, map_private, replacement, 0) ==
+             -static_cast<long>(vfs::VfsError::NoDevice));
+  u8 value = 0;
+  ut::expect(space.copy_from_user(&value, base + 1, sizeof(value)) == 0 && value == 1);
+  ut::expect(sys_munmap(mapped, page_size, 0, 0, 0, 0) == 0);
+  ut::expect(sys_close(replacement, 0, 0, 0, 0, 0) == 0);
+  ut::expect(space.vmas.size() == count && mm::PageTableManager::resident_user_pages(space.pgd_phys) == resident);
+
+  constexpr const char *path = "/private-mmap";
+  const auto pools = vfs::pool_usage();
+  const long writer = vfs::syscall::do_open(table, path, vfs::O_CREAT | vfs::O_EXCL | vfs::O_RDWR, 0600);
+  if (!ut::expect(writer >= 0)) {
+    return;
+  }
+  const auto *source = table->get_file(writer);
+  constexpr long offset = page_size;
+  constexpr u8 marker = 0x53;
+  ut::expect(sys_lseek(writer, offset, 0, 0, 0, 0) == offset);
+  ut::expect(vfs::syscall::do_write(table, writer, vfs::InputBuffer::kernel(&marker, 1)) == 1);
+  const auto expect_source = [&](u8 expected) {
+    ut::expect(sys_lseek(writer, offset, 0, 0, 0, 0) == offset);
+    ut::expect(vfs::syscall::do_read(table, writer, vfs::OutputBuffer::kernel(&value, 1)) == 1 && value == expected);
+  };
+  const auto start = base + page_size;
+  ut::expect(space.mmap_next == start);
+  const auto heap = mm::RuntimeHeapAllocator::get_heap_stats().allocated_bytes;
+  const auto free_pages = mm::PageFrameAllocator::get_memory_stats().free_pages;
+  const auto snapshot = [&] {
+    const long result = sys_mmap(0, page_size, prot_read, map_private, writer, offset);
+    ut::expect(source && table->get_file(writer) == source && source->ref_count == 1 && source->pos == offset + 1 &&
+               source->inode && source->inode->size == page_size + 1);
+    ut::expect(mm::PageTableManager::resident_user_pages(space.pgd_phys) == resident);
+    return result;
+  };
+  const auto expect_clean = [&](VirtAddr cursor) {
+    ut::expect(space.mmap_next == cursor && space.vmas.size() == count && !space.find_vma(start));
+    ut::expect(mm::PageTableManager::resident_user_pages(space.pgd_phys) == resident);
+    ut::expect(mm::RuntimeHeapAllocator::get_heap_stats().allocated_bytes == heap);
+    ut::expect(mm::PageFrameAllocator::get_memory_stats().free_pages == free_pages);
+  };
+
+  // Reject admission after capturing the one byte between the offset and EOF.
+  if (ut::expect(space.add_vma(start, start + page_size, process::vma_flags::READ))) {
+    ut::expect(snapshot() == -syscall::errc::ENOMEM);
+    ut::expect(space.remove_vma(start, start + page_size));
+    expect_clean(start);
+    expect_source(marker);
+  }
+  const long retry = snapshot();
+  if (ut::expect(retry == static_cast<long>(start))) {
+    ut::expect(space.mmap_next == start + page_size && space.vmas.size() == count + 1);
+    auto vma = space.find_vma(start);
+    ut::expect(vma && vma->private_image && vma->private_image->size == 1);
+    vma.reset();
+    // The first fault must still see the old byte and a zero tail.
+    constexpr u8 changed = 0x72;
+    ut::expect(sys_lseek(writer, offset, 0, 0, 0, 0) == offset);
+    ut::expect(vfs::syscall::do_write(table, writer, vfs::InputBuffer::kernel(&changed, 1)) == 1);
+    expect_source(changed);
+    u8 bytes[2]{0, 0xff};
+    ut::expect(space.copy_from_user(bytes, start, sizeof(bytes)) == 0 && bytes[0] == marker && !bytes[1]);
+    ut::expect(sys_munmap(retry, page_size, 0, 0, 0, 0) == 0);
+    expect_clean(start + page_size);
+  }
+  ut::expect(sys_close(writer, 0, 0, 0, 0, 0) == 0);
+  ut::expect(vfs::syscall::do_unlink(path, table) == 0);
+  ut::expect(vfs::pool_usage() == pools);
+}
+
+void shared_file_mmap_rollback(const SyscallFixture &fixture) {
+  using Pfa = mm::PageFrameAllocator;
+  using Tables = mm::PageTableManager;
+  constexpr long prot_read = 0x1;
+  constexpr long prot_rw = 0x3;
+  constexpr long map_shared = 0x01;
+  constexpr long map_private = 0x02;
+  constexpr long length = 2 * page_size;
+  constexpr long position = page_size - 1;
+  constexpr const char *path = "/shared-mmap";
+  auto &space = *fixture.address_space;
+  auto *table = static_cast<vfs::FdTable *>(fixture.proc->fd_table());
+  const auto pools = vfs::pool_usage();
+  const auto free_before = Pfa::get_memory_stats().free_pages;
+  const long fd = vfs::syscall::do_open(table, path, vfs::O_CREAT | vfs::O_EXCL | vfs::O_RDWR, 0600);
+  if (!ut::expect(fd >= 0)) {
+    return;
+  }
+  const auto *file = table->get_file(fd);
+  // Straddle the page boundary without faulting user buffers under pressure.
+  constexpr u8 marker[] = {0x31, 0x72};
+  ut::expect(sys_lseek(fd, position, 0, 0, 0, 0) == position);
+  ut::expect(vfs::syscall::do_write(table, fd, vfs::InputBuffer::kernel(marker, sizeof(marker))) == 2);
+  ut::expect(sys_lseek(fd, position, 0, 0, 0, 0) == position);
+  const auto expect_file = [&](u8 last) {
+    ut::expect(file && table->get_file(fd) == file && file->ref_count == 1 && file->pos == position && file->inode &&
+               file->inode->size == page_size + 1);
+    u8 bytes[2]{};
+    ut::expect(vfs::syscall::do_read(table, fd, vfs::OutputBuffer::kernel(bytes, sizeof(bytes))) == 2);
+    ut::expect(bytes[0] == marker[0] && bytes[1] == last);
+    ut::expect(sys_lseek(fd, position, 0, 0, 0, 0) == position);
+  };
+  const auto count = space.vmas.size();
+  const auto resident = Tables::resident_user_pages(space.pgd_phys);
+  const auto private_base = space.mmap_next;
+  const long snapshot = sys_mmap(0, page_size, prot_read, map_private, fd, 0);
+  if (ut::expect(snapshot == static_cast<long>(private_base))) {
+    ut::expect(space.mmap_next == private_base + page_size && space.vmas.size() == count + 1);
+    ut::expect(Tables::resident_user_pages(space.pgd_phys) == resident);
+    u8 byte = 0;
+    ut::expect(space.copy_from_user(&byte, private_base + position, 1) == 0 && byte == marker[0]);
+    ut::expect(sys_mprotect(snapshot, page_size, prot_rw, 0, 0, 0) == 0);
+    ut::expect(space.copy_to_user(private_base + position, &marker[1], 1) == 0);
+    ut::expect(space.copy_from_user(&byte, private_base + position, 1) == 0 && byte == marker[1]);
+    expect_file(marker[1]);
+    ut::expect(sys_munmap(snapshot, page_size, 0, 0, 0, 0) == 0);
+  }
+  const auto base = private_base + page_size;
+  ut::expect(space.mmap_next == base && space.vmas.size() == count && !space.find_vma(private_base));
+  ut::expect(Tables::resident_user_pages(space.pgd_phys) == resident);
+  ut::expect(Pfa::get_memory_stats().free_pages == free_before);
+  const auto map = [&] { return sys_mmap(0, length, prot_rw, map_shared, fd, 0); };
+  const auto expect_rollback = [&] {
+    ut::expect(space.mmap_next == base && space.vmas.size() == count);
+    ut::expect(!space.find_vma(base) && !space.find_vma(base + page_size));
+    ut::expect(Tables::resident_user_pages(space.pgd_phys) == resident);
+    expect_file(marker[1]);
+  };
+
+  {
+    PagePressure pressure;
+    if (ut::expect(pressure.acquire(2))) {
+      for (usize budget = 0; budget < 2; ++budget) {
+        ut::expect(map() == -syscall::errc::ENOMEM);
+        ut::expect(Pfa::get_memory_stats().free_pages == budget);
+        expect_rollback();
+        pressure.give_one();
+      }
+    }
+  }
+  ut::expect(Pfa::get_memory_stats().free_pages == free_before);
+  ut::expect(sys_mmap(0, page_size, prot_read, map_shared, invalid, 0) == -syscall::errc::EBADF);
+  ut::expect(sys_mmap(0, page_size, prot_read, map_shared, fd, 1) == -syscall::errc::EINVAL);
+  ut::expect(sys_mmap(0, page_size, 0x4, map_shared, fd, 0) == -syscall::errc::EACCES);
+  const long writer = vfs::syscall::do_open(table, path, vfs::O_WRONLY, 0);
+  if (ut::expect(writer >= 0)) {
+    ut::expect(sys_mmap(0, page_size, prot_read, map_shared, writer, 0) == -syscall::errc::EACCES);
+    ut::expect(sys_close(writer, 0, 0, 0, 0, 0) == 0);
+  }
+  const long reader = vfs::syscall::do_open(table, path, vfs::O_RDONLY, 0);
+  ut::expect(reader >= 0);
+  ut::expect(sys_mmap(0, page_size, prot_rw, map_shared, reader, 0) == -syscall::errc::EACCES);
+  expect_rollback();
+
+  // Failed VMA admission may leave the converted pages on the inode.
+  if (ut::expect(space.add_vma(base + page_size, base + length, process::vma_flags::READ))) {
+    ut::expect(map() == -syscall::errc::ENOMEM);
+    ut::expect(space.remove_vma(base + page_size, base + length));
+    expect_rollback();
+  }
+  const long mapped = map();
+  if (ut::expect(mapped == static_cast<long>(base))) {
+    ut::expect(space.mmap_next == base + length && space.vmas.size() == count + 1);
+    ut::expect(Tables::resident_user_pages(space.pgd_phys) == resident);
+    ut::expect(Pfa::get_memory_stats().free_pages == free_before - 2);
+    expect_file(marker[1]);
+    constexpr u8 replacement = 0x53;
+    const long alias = sys_mmap(0, page_size, prot_read, map_shared, reader, page_size);
+    if (ut::expect(alias == static_cast<long>(base + length))) {
+      u8 bytes[2]{0, 0xff};
+      ut::expect(space.copy_from_user(bytes, base + length, sizeof(bytes)) == 0 && bytes[0] == marker[1] && !bytes[1]);
+      ut::expect(sys_mprotect(alias, page_size, prot_rw, 0, 0, 0) == -syscall::errc::EACCES);
+      ut::expect(space.copy_to_user(base + length, marker, 1) == 1);
+      ut::expect(space.copy_to_user(base + page_size, &replacement, 1) == 0);
+      ut::expect(space.copy_from_user(bytes, base + length, 1) == 0 && bytes[0] == replacement);
+      ut::expect(sys_munmap(alias, page_size, 0, 0, 0, 0) == 0);
+    }
+    ut::expect(sys_ftruncate(fd, page_size, 0, 0, 0, 0) == -syscall::errc::EBUSY);
+    ut::expect(sys_munmap(mapped, length, 0, 0, 0, 0) == 0);
+    expect_file(replacement);
+  }
+  const auto expect_eof_page = [&](VirtAddr address) {
+    ut::expect(space.find_vma(address) && space.mmap_next == address + page_size);
+    u8 bytes[2]{0xff, 0xff};
+    ut::expect(space.copy_to_user(address, marker, sizeof(marker)) == sizeof(marker));
+    ut::expect(space.copy_from_user(bytes, address, sizeof(bytes)) == sizeof(bytes) && !bytes[0] && !bytes[1]);
+    const auto *pte = Tables::get_user_pte(space.pgd_phys, address);
+    ut::expect(!pte || pte->raw == 0);
+  };
+
+  // The final partial page accepts the prefix, but the next page has no backing.
+  const auto tail = space.mmap_next;
+  const long crossing = sys_mmap(0, length, prot_rw, map_shared, fd, page_size);
+  if (ut::expect(crossing == static_cast<long>(tail))) {
+    const auto boundary = tail + page_size;
+    u8 bytes[3]{0, 0xff, 0xff};
+    ut::expect(space.copy_to_user(boundary - 1, "abc", sizeof(bytes)) == 2);
+    ut::expect(space.copy_from_user(bytes, boundary - 1, sizeof(bytes)) == 2);
+    ut::expect(bytes[0] == 'a' && !bytes[1] && !bytes[2]);
+    expect_eof_page(boundary);
+    ut::expect(sys_munmap(crossing, length, 0, 0, 0, 0) == 0);
+  }
+  const auto beyond = space.mmap_next;
+  const long whole = sys_mmap(0, page_size, prot_rw, map_shared, fd, length);
+  if (ut::expect(whole == static_cast<long>(beyond))) {
+    expect_eof_page(beyond);
+    ut::expect(sys_munmap(whole, page_size, 0, 0, 0, 0) == 0);
+  }
+  ut::expect(space.vmas.size() == count && Tables::resident_user_pages(space.pgd_phys) == resident);
+  ut::expect(sys_close(reader, 0, 0, 0, 0, 0) == 0);
+  ut::expect(sys_close(fd, 0, 0, 0, 0, 0) == 0);
+  ut::expect(vfs::syscall::do_unlink(path, table) == 0);
+  ut::expect(vfs::pool_usage() == pools && Pfa::get_memory_stats().free_pages == free_before);
+}
+
+void mprotect_split_rollback(process::AddressSpace &space) {
+  using Tables = mm::PageTableManager;
+  using Pfa = mm::PageFrameAllocator;
+  constexpr long prot_read = 0x1;
+  constexpr long prot_rw = 0x3;
+  constexpr long map_private_anon = 0x22;
+  constexpr auto read_flags = process::vma_flags::READ | process::vma_flags::DEMAND_ZERO;
+  constexpr auto rw_flags = read_flags | process::vma_flags::WRITE;
+  const auto base = space.mmap_next;
+  const auto middle = base + page_size;
+  const auto end = base + 3 * page_size;
+  const auto count = space.vmas.size();
+  const auto resident = Tables::resident_user_pages(space.pgd_phys);
+  if (!ut::expect(sys_mmap(0, 3 * page_size, prot_rw, map_private_anon, -1, 0) == static_cast<long>(base)) ||
+      !ut::expect(space.copy_to_user(middle, &middle, sizeof(middle)) == 0)) {
+    return;
+  }
+  const auto *pte = Tables::get_user_pte(space.pgd_phys, middle);
+  if (!ut::expect(pte && pte->is_valid() && pte->is_writable())) {
+    return;
+  }
+  const auto original = *pte;
+  const auto protect = [&] { return sys_mprotect(static_cast<long>(middle), page_size, prot_read, 0, 0, 0); };
+  const auto expect_region = [&](VirtAddr start, VirtAddr limit, u32 flags) {
+    const auto vma = space.find_vma(start);
+    ut::expect(vma && vma->type == process::VmaType::MMAP && vma->start_addr == start && vma->end_addr == limit &&
+               vma->flags == flags);
+  };
+  const auto expect_contents = [&] {
+    ut::expect(Tables::resident_user_pages(space.pgd_phys) == resident + 1);
+    ut::expect(Pfa::page_ref_get(original.get_phys_addr()) == 1);
+    VirtAddr marker = 0;
+    ut::expect(space.copy_from_user(&marker, middle, sizeof(marker)) == 0 && marker == middle);
+  };
+  const auto expect_rollback = [&] {
+    const auto heap = mm::RuntimeHeapAllocator::get_heap_stats().allocated_bytes;
+    ut::expect(protect() == -syscall::errc::ENOMEM);
+    ut::expect(mm::RuntimeHeapAllocator::get_heap_stats().allocated_bytes == heap);
+    ut::expect(space.vmas.size() == count + 1 && space.mmap_next == end);
+    expect_region(base, end, rw_flags);
+    const auto *leaf = Tables::get_user_pte(space.pgd_phys, middle);
+    ut::expect(leaf && leaf->raw == original.raw);
+    expect_contents();
+  };
+  {
+    // Free exactly one real VMA node between attempts so only the second split allocation fails.
+    decltype(space.vmas) spare;
+    HeapPressure pressure;
+    if (!ut::expect(spare.try_push_front()) || !ut::expect(pressure.acquire(sizeof(void *)))) {
+      return;
+    }
+    expect_rollback();
+    spare.clear();
+    expect_rollback();
+    ut::expect(spare.try_push_front());
+  }
+  ut::expect(protect() == 0);
+  ut::expect(space.vmas.size() == count + 3 && space.mmap_next == end);
+  expect_region(base, middle, rw_flags);
+  expect_region(middle, middle + page_size, read_flags);
+  expect_region(middle + page_size, end, rw_flags);
+  const auto *leaf = Tables::get_user_pte(space.pgd_phys, middle);
+  ut::expect(leaf && leaf->is_valid() && !leaf->is_writable() && leaf->get_phys_addr() == original.get_phys_addr());
+  ut::expect(space.copy_to_user(middle, &base, sizeof(base)) == sizeof(base));
+  expect_contents();
+
+  ut::expect(sys_mprotect(static_cast<long>(base), 3 * page_size, prot_rw, 0, 0, 0) == 0);
+  ut::expect(space.copy_to_user(middle, &middle, sizeof(middle)) == 0);
+  expect_contents();
+  ut::expect(sys_munmap(static_cast<long>(base), 3 * page_size, 0, 0, 0, 0) == 0);
+  ut::expect(space.vmas.size() == count && Tables::resident_user_pages(space.pgd_phys) == resident);
+  ut::expect(Pfa::page_ref_get(original.get_phys_addr()) == 0);
+}
+
 void memory_allocation_matrix() {
   SyscallFixture fixture;
   if (!ut::expect(fixture.ready)) {
@@ -1318,10 +1824,14 @@ void memory_allocation_matrix() {
   constexpr VirtAddr archive_addr = code + 3 * page + 832;
   fixture.proc->designate_initial_supervisor();
 
+  shared_mmap_rollback(*fixture.address_space);
+  private_file_mmap_rollback(fixture);
+  shared_file_mmap_rollback(fixture);
+  mprotect_split_rollback(*fixture.address_space);
   {
     const long result = sys_mem_create(page, 0, 0, 0, 0, 0);
-    if (result > 0) {
-      (void)sys_cap_close(result, 0, 0, 0, 0, 0);
+    if (ut::expect(result > 0)) {
+      ut::expect(sys_cap_close(result, 0, 0, 0, 0, 0) == 0);
     }
   }
   {
@@ -1392,10 +1902,36 @@ void process_syscall_paths() {
   ut::expect(sys_geteuid(0, 0, 0, 0, 0, 0) == 0);
   ut::expect(sys_getegid(0, 0, 0, 0, 0, 0) == 0);
 
+  {
+    constexpr long limit = 8;
+    constexpr u32 groups[limit] = {42, 7, 42, 13, 17, 23, 31, 0xFFFFFFFEU};
+    constexpr u32 rejected[limit] = {99, ~0U};
+    constexpr VirtAddr end = code + 4 * page;
+    constexpr VirtAddr list = end - sizeof(groups);
+    u32 copied[limit]{};
+    ut::expect(sys_getgroups(0, 0, 0, 0, 0, 0) == 0);
+    ut::expect(put(list, groups, sizeof(groups)));
+    ut::expect(sys_setgroups(limit, list, 0, 0, 0, 0) == 0);
+    ut::expect(sys_getgroups(0, end, 0, 0, 0, 0) == limit);
+    ut::expect(sys_setgroups(limit + 1, code, 0, 0, 0, 0) == -syscall::errc::EINVAL);
+
+    ut::expect(put(code, rejected, sizeof(rejected)));
+    ut::expect(sys_getgroups(limit - 1, code, 0, 0, 0, 0) == -syscall::errc::EINVAL);
+    ut::expect(get(copied, code, sizeof(copied)) && moss::memcmp(copied, rejected, sizeof(copied)) == 0);
+    ut::expect(sys_getgroups(limit, end, 0, 0, 0, 0) == -syscall::errc::EFAULT);
+    ut::expect(sys_setgroups(2, code, 0, 0, 0, 0) == -syscall::errc::EINVAL);
+    // Only the last ID is readable before the unmapped page. Neither failure may replace the list.
+    ut::expect(sys_setgroups(2, end - sizeof(u32), 0, 0, 0, 0) == -syscall::errc::EFAULT);
+    ut::expect(sys_getgroups(limit, code, 0, 0, 0, 0) == limit);
+    ut::expect(get(copied, code, sizeof(copied)) && moss::memcmp(copied, groups, sizeof(copied)) == 0);
+    ut::expect(sys_setgroups(0, 0, 0, 0, 0, 0) == 0);
+    ut::expect(sys_getgroups(0, 0, 0, 0, 0, 0) == 0);
+  }
+
   ut::expect(sys_brk(0, 0, 0, 0, 0, 0) == static_cast<long>(process::user_layout::HEAP_START));
   ut::expect(sys_brk(static_cast<long>(process::user_layout::HEAP_START - page), 0, 0, 0, 0, 0) ==
              static_cast<long>(process::user_layout::HEAP_START));
-  ut::expect(sys_brk(static_cast<long>(process::user_layout::HEAP_START + 16 * 1024 * 1024 + page), 0, 0, 0, 0, 0) ==
+  ut::expect(sys_brk(static_cast<long>(process::user_layout::HEAP_START + 16ULL * 1024 * 1024 + page), 0, 0, 0, 0, 0) ==
              static_cast<long>(process::user_layout::HEAP_START));
   ut::expect(sys_brk(static_cast<long>(process::user_layout::HEAP_START + page), 0, 0, 0, 0, 0) ==
              static_cast<long>(process::user_layout::HEAP_START + page));
@@ -1404,9 +1940,11 @@ void process_syscall_paths() {
 
   constexpr long prot_rw = 0x1 | 0x2;
   constexpr long map_private_anon = 0x02 | 0x20;
-  const auto map1 = sys_mmap(static_cast<long>(process::user_layout::MMAP_BASE), page, prot_rw, map_private_anon, -1, 0);
+  const auto map1 =
+      sys_mmap(static_cast<long>(process::user_layout::MMAP_BASE), page, prot_rw, map_private_anon, -1, 0);
   ut::expect(map1 == static_cast<long>(process::user_layout::MMAP_BASE));
-  const auto map2 = sys_mmap(static_cast<long>(process::user_layout::MMAP_BASE), page, prot_rw, map_private_anon, -1, 0);
+  const auto map2 =
+      sys_mmap(static_cast<long>(process::user_layout::MMAP_BASE), page, prot_rw, map_private_anon, -1, 0);
   ut::expect(map2 == static_cast<long>(process::user_layout::MMAP_BASE + page));
   ut::expect(sys_mmap(0, 0, prot_rw, map_private_anon, -1, 0) < 0);
   ut::expect(sys_mmap(0, page, prot_rw, 0x02, -1, 0) < 0);
@@ -1443,9 +1981,13 @@ void process_syscall_paths() {
   ut::expect(call(27, 0, 0, 0, 0, 0, 0) >= 0);
   ut::expect(call(27, 9999, 0, 0, 0, 0, 0) < 0);
   ut::expect(call(25, 0, 0, 0, 0, 0, 0) >= 0);
+  fixture.proc->set_sid(9);
+  fixture.proc->set_pgid(9);
+  ut::expect(call(26, 0, 0, 0, 0, 0, 0) == 0);
+  ut::expect(fixture.proc->pgid() == fixture.proc->pid());
   fixture.proc->set_pgid(9);
   ut::expect(call(8, 0, 0, 0, 0, 0, 0) == static_cast<long>(fixture.proc->pid()));
-  ut::expect(call(26, 0, 0, 0, 0, 0, 0) == 0);
+  ut::expect(call(26, 0, 0, 0, 0, 0, 0) == -syscall::errc::EPERM);
 
   ut::expect(sys_kill(static_cast<long>(fixture.proc->pid()), 0, 0, 0, 0, 0) == 0);
   ut::expect(sys_kill(-1, 0, 0, 0, 0, 0) < 0);
@@ -1594,6 +2136,103 @@ void process_syscall_paths() {
   ut::expect(sys_topinfo(code, 0, 0, 0, 0, 0) == 0);
 }
 
+void mmap_range_unmap(process::AddressSpace &space) {
+  using Pfa = mm::PageFrameAllocator;
+  using Tables = mm::PageTableManager;
+  constexpr long prot_rw = 0x3;
+  constexpr long map_private_anon = 0x22;
+  const auto initial_count = space.vmas.size();
+  const auto address = [base = space.mmap_next](usize i) { return base + i * page_size; };
+  if (!ut::expect(sys_mmap(0, 4 * page_size, prot_rw, map_private_anon, -1, 0) == static_cast<long>(address(0))) ||
+      !ut::expect(sys_mmap(0, 2 * page_size, prot_rw, map_private_anon, -1, 0) == static_cast<long>(address(4)))) {
+    return;
+  }
+
+  mm::PageTableEntry original[6];
+  for (usize i = 0; i < 6; ++i) {
+    const auto marker = address(i);
+    if (!ut::expect(space.copy_to_user(marker, &marker, sizeof(marker)) == 0)) {
+      return;
+    }
+    const auto *pte = Tables::get_user_pte(space.pgd_phys, marker);
+    if (!ut::expect(pte && pte->is_valid() && pte->is_writable() && Pfa::page_ref_get(pte->get_phys_addr()) == 1)) {
+      return;
+    }
+    original[i] = *pte;
+  }
+
+  const auto expect_region = [&](usize first, usize end) {
+    constexpr auto flags = process::vma_flags::READ | process::vma_flags::WRITE | process::vma_flags::DEMAND_ZERO;
+    const auto vma = space.find_vma(address(first));
+    ut::expect(vma && vma->type == process::VmaType::MMAP && vma->flags == flags && vma->start_addr == address(first) &&
+               vma->end_addr == address(end));
+    for (usize i = first; i < end; ++i) {
+      const auto *pte = Tables::get_user_pte(space.pgd_phys, address(i));
+      ut::expect(pte && pte->raw == original[i].raw && Pfa::page_ref_get(original[i].get_phys_addr()) == 1);
+      VirtAddr marker = 0;
+      ut::expect(space.copy_from_user(&marker, address(i), sizeof(marker)) == 0 && marker == address(i));
+    }
+  };
+  const auto expect_removed = [&](usize i) {
+    const auto *pte = Tables::get_user_pte(space.pgd_phys, address(i));
+    ut::expect(!space.find_vma(address(i)) && (!pte || !pte->is_valid()));
+    ut::expect(Pfa::page_ref_get(original[i].get_phys_addr()) == 0);
+  };
+
+  // A middle cut needs a new VMA. Retry the same request after releasing heap pressure.
+  {
+    HeapPressure pressure;
+    if (!ut::expect(pressure.acquire(sizeof(process::VmaRegion)))) {
+      return;
+    }
+    ut::expect(sys_munmap(static_cast<long>(address(1)), page_size, 0, 0, 0, 0) == -syscall::errc::ENOMEM);
+  }
+  ut::expect(space.vmas.size() == initial_count + 2 && space.mmap_next == address(6));
+  expect_region(0, 4);
+  expect_region(4, 6);
+  ut::expect(sys_munmap(static_cast<long>(address(1)), page_size, 0, 0, 0, 0) == 0);
+  expect_removed(1);
+  expect_region(0, 1);
+  expect_region(2, 4);
+
+  ut::expect(sys_munmap(static_cast<long>(address(1)), page_size, 0, 0, 0, 0) == 0);
+  ut::expect(space.vmas.size() == initial_count + 3 && space.mmap_next == address(6));
+  expect_region(0, 1);
+  expect_removed(1);
+  expect_region(2, 4);
+  expect_region(4, 6);
+
+  // Unlike munmap, mprotect must reject the hole at page 1 before changing any region.
+  ut::expect(sys_mprotect(static_cast<long>(address(0)), 6 * page_size, 0x1, 0, 0, 0) == -syscall::errc::ENOMEM);
+  ut::expect(space.vmas.size() == initial_count + 3 && space.mmap_next == address(6));
+  expect_region(0, 1);
+  expect_removed(1);
+  expect_region(2, 4);
+  expect_region(4, 6);
+
+  // Rounding the length cuts the suffix of [2, 4) and the prefix of [4, 6).
+  ut::expect(sys_munmap(static_cast<long>(address(3)), page_size + 1, 0, 0, 0, 0) == 0);
+  expect_removed(3);
+  expect_removed(4);
+  // A protected range beyond a gap rejects the whole request, including the earlier mappings.
+  if (!ut::expect(space.add_vma(address(7), address(9), process::vma_flags::READ, process::VmaType::DATA))) {
+    return;
+  }
+  ut::expect(sys_munmap(static_cast<long>(address(0)), 8 * page_size, 0, 0, 0, 0) == -syscall::errc::EINVAL);
+  const auto data = space.find_vma(address(7));
+  ut::expect(data && data->start_addr == address(7) && data->end_addr == address(9));
+  space.remove_vma(address(7), address(9));
+  constexpr usize survivors[] = {0, 2, 5};
+  for (const auto i : survivors) {
+    expect_region(i, i + 1);
+  }
+  ut::expect(sys_munmap(static_cast<long>(address(0)), 6 * page_size, 0, 0, 0, 0) == 0);
+  for (const auto i : survivors) {
+    expect_removed(i);
+  }
+  ut::expect(space.vmas.size() == initial_count && space.mmap_next == address(6));
+}
+
 void syscall_edge_paths() {
   SyscallFixture fixture;
   if (!ut::expect(fixture.ready)) {
@@ -1655,8 +2294,7 @@ void syscall_edge_paths() {
              -syscall::errc::ESRCH);
   ut::expect(sys_getpriority(0, static_cast<long>(child->pid()), 0, 0, 0, 0) == -syscall::errc::ESRCH);
   ut::expect(sys_getpriority(5, 0, 0, 0, 0, 0) == -syscall::errc::EINVAL);
-  ut::expect(named("sched_getscheduler", static_cast<long>(child->pid()), 0, 0, 0, 0, 0) ==
-             -syscall::errc::ESRCH);
+  ut::expect(named("sched_getscheduler", static_cast<long>(child->pid()), 0, 0, 0, 0, 0) == -syscall::errc::ESRCH);
 
   auto orphan_result = fixture.manager.create_process(INVALID_PROCESS_ID);
   if (!ut::expect(static_cast<bool>(orphan_result))) {
@@ -1692,18 +2330,45 @@ void syscall_edge_paths() {
   ut::expect(fixture.address_space->copy_to_user(code + 3 * page + 768, debug_text, sizeof(debug_text)) == 0);
   ut::expect(sys_debug_print(code + 3 * page + 768, 0, 0, 0, 0, 0) == 0);
 
-  // Process-group admission: foreign session, non-child, missing target, and
-  // a repeated assignment that must be a no-op.
-  fixture.proc->set_sid(0);
+  // Process-group admission.
+  const auto pid = fixture.proc->pid();
+  const auto child_pid = child->pid();
+  fixture.proc->set_sid(9);
+  child->set_sid(9);
   fixture.proc->set_pgid(9);
   ut::expect(named("setpgrp", 0, 0, 0, 0, 0, 0) == 0);
-  ut::expect(named("getpgrp", 0, 0, 0, 0, 0, 0) == static_cast<long>(fixture.proc->pid()));
-  fixture.proc->set_pgid(fixture.proc->pid());
-  ut::expect(named("setsid", 0, 0, 0, 0, 0, 0) == -syscall::errc::EPERM);
-  fixture.proc->set_pgid(9);
-  ut::expect(named("setsid", 0, 0, 0, 0, 0, 0) == static_cast<long>(fixture.proc->pid()));
-  ut::expect(named("getpgrp", 0, 0, 0, 0, 0, 0) == static_cast<long>(fixture.proc->pid()));
-  ut::expect(named("getsid", 0, 0, 0, 0, 0, 0) == static_cast<long>(fixture.proc->pid()));
+  ut::expect(named("getpgrp", 0, 0, 0, 0, 0, 0) == pid);
+  ut::expect(named("setpgid", child_pid, 0, 0, 0, 0, 0) == 0);
+  auto denied = [&](const char *name, long target, long group) {
+    const auto sid = fixture.proc->sid();
+    const auto child_sid = child->sid();
+    const long result = named(name, target, group, 0, 0, 0, 0);
+    ut::expect(fixture.proc->pgid() == pid && fixture.proc->sid() == sid);
+    ut::expect(child->pgid() == child_pid && child->sid() == child_sid);
+    ut::expect(orphan->pgid() == orphan->pid() && orphan->sid() == orphan->pid());
+    return result;
+  };
+  ut::expect(denied("setpgid", child_pid, -1) == -syscall::errc::EINVAL);
+  ut::expect(denied("setpgid", orphan->pid(), pid) == -syscall::errc::ESRCH);
+  ut::expect(denied("setpgid", 9999, pid) == -syscall::errc::ESRCH);
+  ut::expect(denied("setpgid", (1L << 32) + child_pid, pid) == -syscall::errc::ESRCH);
+  ut::expect(denied("setpgid", child_pid, (1L << 32) + pid) == -syscall::errc::EINVAL);
+  ut::expect(denied("getpgid", (1L << 32) + child_pid, 0) == -syscall::errc::ESRCH);
+  ut::expect(denied("getsid", (1L << 32) + child_pid, 0) == -syscall::errc::ESRCH);
+  ut::expect(denied("setpgid", child_pid, 9999) == -syscall::errc::EPERM);
+  ut::expect(denied("setsid", 0, 0) == -syscall::errc::EPERM);
+
+  ut::expect(named("setpgid", 0, child_pid, 0, 0, 0, 0) == 0);
+  ut::expect(named("getpgrp", 0, 0, 0, 0, 0, 0) == child_pid);
+  ut::expect(named("setsid", 0, 0, 0, 0, 0, 0) == pid);
+  ut::expect(named("getpgrp", 0, 0, 0, 0, 0, 0) == pid);
+  ut::expect(named("getsid", 0, 0, 0, 0, 0, 0) == pid);
+  ut::expect(denied("setsid", 0, 0) == -syscall::errc::EPERM);
+  ut::expect(denied("setpgid", child_pid, pid) == -syscall::errc::EPERM);
+  // Only the orphan's group remains outside the new session.
+  child->set_sid(pid);
+  ut::expect(denied("setpgid", child_pid, orphan->pid()) == -syscall::errc::EPERM);
+  ut::expect(denied("setpgid", 0, child_pid) == -syscall::errc::EPERM);
   ut::expect(named("getpgid", 9999, 0, 0, 0, 0, 0) == -syscall::errc::ESRCH);
   ut::expect(named("getsid", 9999, 0, 0, 0, 0, 0) == -syscall::errc::ESRCH);
 
@@ -1720,7 +2385,7 @@ void syscall_edge_paths() {
     ut::expect(sys_kill(static_cast<long>(fixture.proc->pid()), sig::SIGCONT, 0, 0, 0, 0) == 0);
   }
 
- // Signal and alternate-stack validation.
+  // Signal and alternate-stack validation.
   u64 signal_mask = ~0ULL;
   ut::expect(named("sigprocmask", 0, code + 512, unmapped, 0, 0, 0) == -syscall::errc::EFAULT);
   ut::expect(named("sigprocmask", 0, unmapped, 0, 0, 0, 0) == -syscall::errc::EFAULT);
@@ -1778,12 +2443,14 @@ void syscall_edge_paths() {
   const auto hint_address = fixture.address_space->mmap_next;
   ut::expect(sys_mmap(static_cast<long>(code), page, 0x3, 0x22, -1, 0) == static_cast<long>(hint_address));
   ut::expect(sys_munmap(static_cast<long>(code + page), page, 0, 0, 0, 0) == -syscall::errc::EINVAL);
+  static_assert(unmapped < mm::PageTableManager::KERNEL_IDENTITY_END);
   ut::expect(sys_munmap(static_cast<long>(unmapped), page, 0, 0, 0, 0) == -syscall::errc::EINVAL);
-  ut::expect(sys_munmap(static_cast<long>(code), static_cast<long>(1ULL << 40), 0, 0, 0, 0) ==
-             -syscall::errc::EINVAL);
+  ut::expect(sys_munmap(static_cast<long>(hint_address + page), page, 0, 0, 0, 0) == 0);
+  ut::expect(sys_munmap(static_cast<long>(code), static_cast<long>(1ULL << 40), 0, 0, 0, 0) == -syscall::errc::EINVAL);
+  mmap_range_unmap(*fixture.address_space);
   // Conflicting heap range must not move brk.
   auto conflict = fixture.address_space->add_vma(user_layout::HEAP_START + page, user_layout::HEAP_START + 2 * page,
-                                                  vma_flags::READ | vma_flags::WRITE, VmaType::MMAP);
+                                                 vma_flags::READ | vma_flags::WRITE, VmaType::MMAP);
   ut::expect(conflict);
   const auto before_brk = fixture.address_space->brk_current;
   ut::expect(sys_brk(static_cast<long>(user_layout::HEAP_START + 2 * page), 0, 0, 0, 0, 0) ==
@@ -1818,23 +2485,28 @@ void syscall_edge_paths() {
   const long self = sys_domain_self(0, 0, 0, 0, 0, 0);
   ut::expect(self > 0);
   if (self > 0) {
+    ut::expect(named("domain_executed", self, 0, 0, 0, 0, 0) == 0);
     ut::expect(sys_domain_status(self, 0, 0, 0, 0, 0) == -syscall::errc::EFAULT);
     ut::expect(sys_domain_status(self, code + 3 * page + 768, 0, 0, 0, 0) == -syscall::errc::EAGAIN);
     ut::expect(sys_domain_info(self, unmapped, sizeof(moss::abi::DomainInfo), 0, 0, 0) == -syscall::errc::EFAULT);
     ut::expect(sys_domain_wait(self, 0, 0, 0, 0, 0) == -syscall::errc::EINVAL);
     const long duplicate = sys_cap_duplicate(self, capability::rights::DOMAIN_OBSERVE, 0, 0, 0, 0);
-    if (duplicate > 0) {
+    if (ut::expect(duplicate > 0)) {
+      ut::expect(named("domain_executed", duplicate, 0, 0, 0, 0, 0) == -syscall::errc::EACCES);
       Handle pair[2] = {static_cast<Handle>(self), static_cast<Handle>(duplicate)};
       ut::expect(fixture.address_space->copy_to_user(code + 3 * page + 832, pair, sizeof(pair)) == 0);
       ut::expect(sys_domain_wait_any(code + 3 * page + 832, 1, 0, 0, 0, 0) == -syscall::errc::EINVAL);
       ut::expect(sys_domain_wait_any(code + 3 * page + 832, 2, 0, 0, 0, 0) == -syscall::errc::EINVAL);
       ut::expect(sys_cap_close(duplicate, 0, 0, 0, 0, 0) == 0);
+      ut::expect(named("domain_executed", duplicate, 0, 0, 0, 0, 0) == -syscall::errc::EBADF);
     }
     ut::expect(sys_domain_wait_any(0, 1, 0, 0, 0, 0) == -syscall::errc::EFAULT);
     ut::expect(sys_domain_wait_any(code + 3 * page + 832, 0, 0, 0, 0, 0) == -syscall::errc::EINVAL);
-    ut::expect(sys_domain_wait_any(code + 3 * page + 832, static_cast<long>(capability::Table::capacity() + 1), 0,
-                                   0, 0, 0) == -syscall::errc::EINVAL);
+    ut::expect(sys_domain_wait_any(code + 3 * page + 832, static_cast<long>(capability::Table::capacity() + 1), 0, 0, 0,
+                                   0) == -syscall::errc::EINVAL);
     ut::expect(sys_domain_info(self, code + 3 * page + 896, sizeof(moss::abi::DomainInfo), 0, 0, 0) == 0);
+    fixture.manager.mark_exec_committed(*fixture.proc);
+    ut::expect(named("domain_executed", self, 0, 0, 0, 0, 0) == 1);
     ut::expect(sys_cap_close(self, 0, 0, 0, 0, 0) == 0);
   }
 
@@ -1887,9 +2559,9 @@ void ipc_edge_paths() {
   ut::expect(sys_ipc_mint_badge(endpoints[1], 5, 0, 0, 0, 0) < 0);
   const long minted = sys_ipc_mint_badge(endpoints[0], 5, 0, 0, 0, 0);
   ut::expect(minted > 0);
-  const long attenuated =
-      sys_cap_duplicate(endpoints[0], capability::rights::SEND | capability::rights::TRANSFER |
-                                       capability::rights::DUPLICATE, 0, 0, 0, 0);
+  const long attenuated = sys_cap_duplicate(
+      endpoints[0], capability::rights::SEND | capability::rights::TRANSFER | capability::rights::DUPLICATE, 0, 0, 0,
+      0);
   ut::expect(attenuated > 0);
   if (attenuated > 0) {
     ut::expect(sys_ipc_mint_badge(attenuated, 6, 0, 0, 0, 0) == -syscall::errc::EACCES);
@@ -2010,41 +2682,38 @@ void domain_spawn_edges() {
              -syscall::errc::EINVAL);
   ut::expect(with_field([](moss_domain_spawn &value) { value.capability_count = 65; }) == -syscall::errc::EINVAL);
   ut::expect(with_field([](moss_domain_spawn &value) {
-    value.capability_count = 1;
-    value.capabilities = 0;
-  }) == -syscall::errc::EINVAL);
+               value.capability_count = 1;
+               value.capabilities = 0;
+             }) == -syscall::errc::EINVAL);
   ut::expect(with_field([](moss_domain_spawn &value) { value.stack_size = process::user_layout::STACK_SIZE + 1; }) ==
              -syscall::errc::EINVAL);
   ut::expect(with_field([](moss_domain_spawn &value) { value.stack_size = 1; }) == -syscall::errc::EINVAL);
   ut::expect(with_field([](moss_domain_spawn &value) { value.stack_pointer = process::user_layout::STACK_TOP; }) ==
              -syscall::errc::EINVAL);
-  ut::expect(with_field([](moss_domain_spawn &value) {
-    value.stack_pointer = process::user_layout::STACK_TOP - 15;
-  }) == -syscall::errc::EINVAL);
-  ut::expect(with_field([](moss_domain_spawn &value) {
-    value.stack_pointer = process::user_layout::STACK_TOP - 16;
-    value.stack_size = 17;
-  }) == -syscall::errc::EINVAL);
-  ut::expect(with_field([](moss_domain_spawn &value) {
-    value.pages = ~u64{0};
-    value.page_count = 2;
-  }) == -syscall::errc::EFAULT);
-  ut::expect(with_field([](moss_domain_spawn &value) {
-    value.capabilities = ~u64{0};
-    value.capability_count = 2;
-  }) == -syscall::errc::EFAULT);
-  ut::expect(with_field([](moss_domain_spawn &value) {
-    value.stack_source = ~u64{0};
-    value.stack_size = 2;
-  }) == -syscall::errc::EFAULT);
-  ut::expect(with_field([](moss_domain_spawn &value) { value.pages = 0xdead0000ULL; }) ==
-             -syscall::errc::EFAULT);
-  ut::expect(with_field([](moss_domain_spawn &value) {
-    value.capability_count = 1;
-    value.capabilities = 0xdead0000ULL;
-  }) == -syscall::errc::EFAULT);
-  ut::expect(with_field([](moss_domain_spawn &value) { value.entry = 0xdead0000ULL; }) ==
+  ut::expect(with_field([](moss_domain_spawn &value) { value.stack_pointer = process::user_layout::STACK_TOP - 15; }) ==
              -syscall::errc::EINVAL);
+  ut::expect(with_field([](moss_domain_spawn &value) {
+               value.stack_pointer = process::user_layout::STACK_TOP - 16;
+               value.stack_size = 17;
+             }) == -syscall::errc::EINVAL);
+  ut::expect(with_field([](moss_domain_spawn &value) {
+               value.pages = ~u64{0};
+               value.page_count = 2;
+             }) == -syscall::errc::EFAULT);
+  ut::expect(with_field([](moss_domain_spawn &value) {
+               value.capabilities = ~u64{0};
+               value.capability_count = 2;
+             }) == -syscall::errc::EFAULT);
+  ut::expect(with_field([](moss_domain_spawn &value) {
+               value.stack_source = ~u64{0};
+               value.stack_size = 2;
+             }) == -syscall::errc::EFAULT);
+  ut::expect(with_field([](moss_domain_spawn &value) { value.pages = 0xdead0000ULL; }) == -syscall::errc::EFAULT);
+  ut::expect(with_field([](moss_domain_spawn &value) {
+               value.capability_count = 1;
+               value.capabilities = 0xdead0000ULL;
+             }) == -syscall::errc::EFAULT);
+  ut::expect(with_field([](moss_domain_spawn &value) { value.entry = 0xdead0000ULL; }) == -syscall::errc::EINVAL);
 
   auto try_page = [&](const moss_domain_page &candidate) {
     ut::expect(put(page_addr, &candidate, sizeof(candidate)));
@@ -2059,23 +2728,22 @@ void domain_spawn_edges() {
   ut::expect(with_page([](moss_domain_page &value) { value.address = 0; }) == -syscall::errc::EINVAL);
   ut::expect(with_page([](moss_domain_page &value) { value.flags = 0; }) == -syscall::errc::EINVAL);
   ut::expect(with_page([](moss_domain_page &value) {
-    value.flags = MOSS_DOMAIN_PAGE_READ | MOSS_DOMAIN_PAGE_WRITE | MOSS_DOMAIN_PAGE_EXEC;
-  }) == -syscall::errc::EINVAL);
+               value.flags = MOSS_DOMAIN_PAGE_READ | MOSS_DOMAIN_PAGE_WRITE | MOSS_DOMAIN_PAGE_EXEC;
+             }) == -syscall::errc::EINVAL);
   ut::expect(with_page([](moss_domain_page &value) { value.flags = 0x8; }) == -syscall::errc::EINVAL);
   ut::expect(with_page([](moss_domain_page &value) { value.size = page + 1; }) == -syscall::errc::EINVAL);
   ut::expect(with_page([](moss_domain_page &value) {
-    value.source = ~u64{0};
-    value.size = 2;
-  }) == -syscall::errc::EINVAL);
+               value.source = ~u64{0};
+               value.size = 2;
+             }) == -syscall::errc::EINVAL);
   ut::expect(with_page([](moss_domain_page &value) { value.code = 5; }) == -syscall::errc::EINVAL);
+  ut::expect(with_page([](moss_domain_page &value) { value.flags = MOSS_DOMAIN_PAGE_READ | MOSS_DOMAIN_PAGE_EXEC; }) ==
+             -syscall::errc::EINVAL);
   ut::expect(with_page([](moss_domain_page &value) {
-    value.flags = MOSS_DOMAIN_PAGE_READ | MOSS_DOMAIN_PAGE_EXEC;
-  }) == -syscall::errc::EINVAL);
-  ut::expect(with_page([](moss_domain_page &value) {
-    value.flags = MOSS_DOMAIN_PAGE_READ | MOSS_DOMAIN_PAGE_EXEC;
-    value.source = 0;
-    value.size = 0;
-  }) == -syscall::errc::EINVAL);
+               value.flags = MOSS_DOMAIN_PAGE_READ | MOSS_DOMAIN_PAGE_EXEC;
+               value.source = 0;
+               value.size = 0;
+             }) == -syscall::errc::EINVAL);
   ut::expect(with_page([](moss_domain_page &value) { value.address = process::user_layout::SIGRETURN_PAGE; }) ==
              -syscall::errc::EINVAL);
   ut::expect(with_page([](moss_domain_page &value) { value.address = process::user_layout::HEAP_START; }) ==
@@ -2261,20 +2929,34 @@ void domain_spawn_allocation_matrix() {
     return;
   }
 
+  // Distinguish inherited saved IDs from both real IDs and the effective IDs at spawn.
+  using process::CredentialId;
+  ut::expect(fixture.proc->replace_groups({.ids = {94, 94, 93}, .count = 3}));
+  ut::expect(fixture.proc->change_id(CredentialId::EffectiveGroup, 97));
+  ut::expect(fixture.proc->change_id(CredentialId::EffectiveUser, 98));
+  fixture.proc->save_exec_credentials();
+  ut::expect(fixture.proc->change_id(CredentialId::EffectiveUser, 0));
+  ut::expect(fixture.proc->change_id(CredentialId::EffectiveGroup, 95));
+  ut::expect(fixture.proc->change_id(CredentialId::EffectiveUser, 96));
+
   auto attempt = [&]() { return sys_domain_spawn(factory, image_addr, 0, 0, 0, 0); };
-  auto collect = [&](long handle) {
-    if (handle > 0) {
-      (void)sys_domain_terminate(handle, 0, 0, 0, 0, 0);
-      (void)sys_domain_wait(handle, 0, 0, 0, 0, 0);
-      ut::expect(sys_cap_close(handle, 0, 0, 0, 0, 0) == 0);
-    } else {
-      ut::expect(handle == -syscall::errc::ENOMEM || handle == -syscall::errc::EAGAIN ||
-                 handle == -syscall::errc::EACCES || handle == -syscall::errc::EFAULT ||
-                 handle == -syscall::errc::EMFILE || handle == -syscall::errc::EINVAL);
-    }
-  };
   const long handle = attempt();
-  collect(handle);
+  if (ut::expect(handle > 0)) {
+    const long pid = sys_domain_id(handle, 0, 0, 0, 0, 0);
+    if (ut::expect(pid > 0)) {
+      const auto child = fixture.manager.find_process(static_cast<ProcessId>(pid));
+      if (ut::expect(child && child->parent_pid() == INVALID_PROCESS_ID)) {
+        const auto ids = child->credentials();
+        ut::expect(ids.uid == 0 && ids.euid == 96 && ids.saved_uid == 98);
+        ut::expect(ids.gid == 0 && ids.egid == 95 && ids.saved_gid == 97);
+        ut::expect(ids.groups.count == 3 && ids.groups.ids[0] == 94 && ids.groups.ids[1] == 94 &&
+                   ids.groups.ids[2] == 93);
+      }
+    }
+    ut::expect(sys_domain_terminate(handle, 0, 0, 0, 0, 0) == 0);
+    ut::expect(sys_domain_wait(handle, 0, 0, 0, 0, 0) == 0);
+    ut::expect(sys_cap_close(handle, 0, 0, 0, 0, 0) == 0);
+  }
 
   long held[capability::Table::capacity()]{};
   usize held_count = 0;
@@ -2414,7 +3096,8 @@ void failure_paths() {
   for (usize index = 0; index < 2; ++index) {
     paired = ut::expect(sys_ipc_create(static_cast<long>(handles_addr + index * 0x40), 0, 0, 0, 0, 0) == 0) && paired;
     paired = ut::expect(fixture.address_space->copy_from_user(pairs[index], handles_addr + index * 0x40,
-                                                              sizeof(pairs[index])) == 0) && paired;
+                                                              sizeof(pairs[index])) == 0) &&
+             paired;
   }
   if (paired) {
     Handle wait_handles[2] = {static_cast<Handle>(pairs[0][1]), static_cast<Handle>(pairs[1][1])};
@@ -2646,36 +3329,107 @@ void fork_page_failure_matrix() {
   if (!ut::expect(fixture.ready)) {
     return;
   }
-  using namespace syscall::handlers;
-  constexpr usize page = moss::kernel::PAGE_SIZE;
+  using Pfa = mm::PageFrameAllocator;
+  using Tables = mm::PageTableManager;
   constexpr VirtAddr code = process::user_layout::CODE_BASE;
-  constexpr VirtAddr cap_out = code + 3 * page + 768;
   auto *thread = process::CfsScheduler::get_current_task();
-  if (!ut::expect(thread != nullptr)) {
+  if (!ut::expect(thread && process::g_scheduler)) {
     return;
   }
+  const auto cpu = arch::get_current_cpu_id();
+  thread->cpu_affinity_mask = CpuBitmap::single(cpu);
+  const auto runnable = process::g_scheduler->monitor_runnable(cpu);
   moss::abi::TrapFrame frame{};
   mark_user_frame(frame);
-  frame.pc = static_cast<u64>(code);
-  frame.sp = static_cast<u64>(code + 4 * page);
-  thread->trap_frame = &frame;
+  frame.pc = code;
+  frame.sp = code + 4 * page_size;
 
-  const long result = sys_fork_domain(cap_out, 0, 0, 0, 0, 0);
-  if (result >= 0) {
-    Handle domain = INVALID_HANDLE;
-    if (fixture.address_space->copy_from_user(&domain, cap_out, sizeof(domain)) != 0 ||
-        domain == INVALID_HANDLE) {
-      ut::expect(false);
-    }
-    (void)sys_domain_terminate(static_cast<long>(domain), 0, 0, 0, 0, 0);
-    (void)sys_domain_wait(static_cast<long>(domain), 0, 0, 0, 0, 0);
-    (void)sys_cap_close(static_cast<long>(domain), 0, 0, 0, 0, 0);
-  } else {
-    ut::expect(result == -syscall::errc::ENOMEM || result == -syscall::errc::EAGAIN ||
-               result == -syscall::errc::EFAULT);
+  u64 marker = 0x12345678;
+  if (!ut::expect(process::copy_to_user(code, &marker, sizeof(marker)) == 0)) {
+    return;
   }
-  thread->trap_frame = nullptr;
-  ut::expect(fixture.manager.total_processes() >= 1);
+  const auto root = fixture.address_space->pgd_phys;
+  const auto *pte = Tables::get_user_pte(root, code);
+  if (!ut::expect(pte && pte->is_writable() && !pte->is_cow() && Pfa::page_ref_get(pte->get_phys_addr()) == 1)) {
+    return;
+  }
+  const auto original = *pte;
+  const auto free_before = Pfa::get_memory_stats().free_pages;
+  const auto heap_before = mm::RuntimeHeapAllocator::get_heap_stats().allocated_bytes;
+  // One resident leaf needs one child table per level. Reserve the only
+  // order-4 block the child can use for its kernel stack on retry.
+  const usize table_pages = hal::mmu::g_mmu_mode == hal::mmu::MmuMode::Sv39 ? 3 : 4;
+  constexpr usize stack_order = 4;
+  constexpr usize stack_pages = usize{1} << stack_order;
+  const usize full_budget = table_pages + stack_pages;
+  const auto stack = mm::allocate_pages(stack_order);
+  if (!ut::expect(stack.has_value())) {
+    return;
+  }
+  const auto check_fork = [&](usize budget) {
+    if (!ut::expect(Pfa::get_memory_stats().free_pages == budget)) {
+      return false;
+    }
+    thread->trap_frame = &frame;
+    const long result = sys_fork(0, 0, 0, 0, 0, 0);
+    thread->trap_frame = nullptr;
+    if (result > 0) {
+      const auto pid = static_cast<ProcessId>(result);
+      auto child = fixture.manager.find_process(pid);
+      const auto *child_thread = child ? child->get_main_thread() : nullptr;
+      ut::expect(child_thread && child_thread->kernel_stack_base == *stack &&
+                 child_thread->kernel_stack_size == stack_pages * page_size);
+      ut::expect(fixture.proc->has_children() && process::g_scheduler->monitor_runnable(cpu) == runnable + 1);
+      ut::expect(Pfa::get_memory_stats().free_pages == 0 && Pfa::page_ref_get(original.get_phys_addr()) == 2);
+      fixture.proc->remove_child(pid);
+      ut::expect(fixture.manager.terminate_process(pid, -1).has_value());
+    }
+    if (!ut::expect(budget == full_budget ? result > 0 : result == -syscall::errc::ENOMEM)) {
+      return false;
+    }
+    ut::expect(fixture.manager.total_processes() == 1 && !fixture.proc->has_children());
+    ut::expect(process::g_scheduler->monitor_runnable(cpu) == runnable);
+    ut::expect(mm::RuntimeHeapAllocator::get_heap_stats().allocated_bytes == heap_before);
+    ut::expect(Pfa::get_memory_stats().free_pages == budget);
+    pte = Tables::get_user_pte(root, code);
+    if (!ut::expect(pte && pte->is_valid() && pte->get_phys_addr() == original.get_phys_addr() &&
+                    Pfa::page_ref_get(original.get_phys_addr()) == 1)) {
+      return false;
+    }
+    ut::expect(budget >= table_pages ? pte->is_cow() && !pte->is_writable() : pte->raw == original.raw);
+    u64 value = 0;
+    ut::expect(process::copy_from_user(&value, code, sizeof(value)) == 0 && value == marker);
+    ++marker;
+    ut::expect(process::copy_to_user(code, &marker, sizeof(marker)) == 0);
+    ut::expect(process::copy_from_user(&value, code, sizeof(value)) == 0 && value == marker);
+    ut::expect(pte->raw == original.raw);
+    ut::expect(Pfa::get_memory_stats().free_pages == budget);
+    return true;
+  };
+
+  PagePressure pressure;
+  bool ready = ut::expect(pressure.acquire(table_pages));
+  for (usize budget = 0; ready && budget <= table_pages; ++budget) {
+    if (budget) {
+      pressure.give_one();
+    }
+    ready = check_fork(budget);
+  }
+  if (!ut::expect(mm::free_pages(*stack, stack_order).has_value()) || !ready) {
+    return;
+  }
+  // Force the clone to split the stack block. Rollback must let the allocator
+  // reassemble it before the same parent retries with the last page restored.
+  auto withheld = mm::allocate_pages(0);
+  if (!ut::expect(withheld.has_value())) {
+    return;
+  }
+  const bool rolled_back = check_fork(full_budget - 1);
+  if (ut::expect(mm::free_pages(*withheld, 0).has_value()) && rolled_back) {
+    check_fork(full_budget);
+  }
+  pressure.release();
+  ut::expect(Pfa::get_memory_stats().free_pages == free_before);
 }
 
 void profile_budget_edges() {
@@ -2737,9 +3491,8 @@ void profile_budget_edges() {
   if (ut::expect(child_domain >= 0)) {
     Handle domain = INVALID_HANDLE;
     ut::expect(fixture.address_space->copy_from_user(&domain, cap_out, sizeof(domain)) == 0);
-    const long profile = domain == INVALID_HANDLE
-                             ? -1
-                             : sys_profile_create(static_cast<long>(domain), 1000, 10000, 0, 0, 0);
+    const long profile =
+        domain == INVALID_HANDLE ? -1 : sys_profile_create(static_cast<long>(domain), 1000, 10000, 0, 0, 0);
     const long child_pid = sys_domain_id(static_cast<long>(domain), 0, 0, 0, 0, 0);
     ut::expect(sys_domain_terminate(static_cast<long>(domain), 0, 0, 0, 0, 0) == 0);
     ut::expect(sys_domain_wait(static_cast<long>(domain), 0, 0, 0, 0, 0) == 0);
@@ -2886,7 +3639,7 @@ void syscall_state_paths() {
   (void)sys_mmap(code, page, 0x8, process::vma_flags::DEMAND_ZERO, -1, 0);
   (void)sys_mmap(code, page, process::vma_flags::READ, process::vma_flags::DEMAND_ZERO, 0, 0);
   (void)sys_brk(process::user_layout::HEAP_START - 1, 0, 0, 0, 0, 0);
-  (void)sys_brk(process::user_layout::HEAP_START + 16 * 1024 * 1024 + 1, 0, 0, 0, 0, 0);
+  (void)sys_brk(process::user_layout::HEAP_START + 16ULL * 1024 * 1024 + 1, 0, 0, 0, 0, 0);
   (void)sys_brk(0xdead0000, 0, 0, 0, 0, 0);
   ut::expect(sys_brk(process::user_layout::HEAP_START + page, 0, 0, 0, 0, 0) ==
              static_cast<long>(process::user_layout::HEAP_START + page));
@@ -2944,13 +3697,15 @@ void syscall_state_paths() {
       auto orphan = *orphan_result;
       auto *orphan_thread = new process::Thread(process::Process::allocate_thread_id(), orphan->pid());
       if (ut::expect(orphan->register_thread(orphan_thread).has_value())) {
-        ut::expect(sys_sched_setaffinity(static_cast<long>(orphan->pid()), sizeof(local_mask), static_cast<long>(scratch), 0, 0, 0) ==
-                   -syscall::errc::EPERM);
+        ut::expect(sys_sched_setaffinity(static_cast<long>(orphan->pid()), sizeof(local_mask),
+                                         static_cast<long>(scratch), 0, 0, 0) == -syscall::errc::EPERM);
       }
     }
-    ut::expect(sys_sched_setaffinity(999999, sizeof(local_mask), static_cast<long>(scratch), 0, 0, 0) == -syscall::errc::ESRCH);
+    ut::expect(sys_sched_setaffinity(999999, sizeof(local_mask), static_cast<long>(scratch), 0, 0, 0) ==
+               -syscall::errc::ESRCH);
     process::g_process_manager = nullptr;
-    (void)sys_sched_setaffinity(static_cast<long>(fixture.proc->pid()), sizeof(local_mask), static_cast<long>(scratch), 0, 0, 0);
+    (void)sys_sched_setaffinity(static_cast<long>(fixture.proc->pid()), sizeof(local_mask), static_cast<long>(scratch),
+                                0, 0, 0);
     process::g_process_manager = saved_manager;
   }
 
@@ -2975,6 +3730,18 @@ void syscall_state_paths() {
 }
 
 } // namespace
+
+void observe_io_page(PhysAddr root, VirtAddr address, bool write) noexcept {
+  auto *change = pending_io_switch;
+  if (!change || root != change->fixture.address_space->pgd_phys || address != change->address ||
+      write != change->writing) {
+    return;
+  }
+  pending_io_switch = nullptr;
+  // Both roots stay owned by the fixture while the first copy holds its VM transaction.
+  ut::expect(change->fixture.proc->set_address_space(change->replacement).has_value());
+  process::CfsScheduler::use_address_space(change->replacement);
+}
 
 void register_syscall_cases() {
   ut::register_suite("syscall_contracts", [] {

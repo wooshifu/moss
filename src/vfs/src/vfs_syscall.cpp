@@ -15,20 +15,20 @@ extern "C" [[gnu::weak, gnu::noinline]] void moss_validation_dup_selected(void *
 
 namespace moss::kernel::vfs::syscall {
 
-static long create_node_locked(const char *path, FileType type, u32 mode, u32 uid, u32 gid, Dentry *&created,
+static long create_node_locked(const char *path, FileType type, u32 mode, AccessIdentity identity, Dentry *&created,
                                Dentry *base) noexcept;
 
 static Dentry *working_directory(void *table) noexcept {
   return table ? static_cast<FdTable *>(table)->working_directory() : nullptr;
 }
 
-long do_access(void *fd_table_ptr, const char *path, long mode, u32 uid, u32 gid) noexcept {
+long do_access(void *fd_table_ptr, const char *path, long mode, AccessIdentity identity) noexcept {
   if (mode < 0 || mode > 7) {
     return -static_cast<long>(VfsError::InvalidArg);
   }
   containers::LockGuard<containers::IrqSpinLock> guard(namespace_lock);
   VfsError error = VfsError::NoEntry;
-  auto *entry = resolve_path_locked(path, &error, working_directory(fd_table_ptr), uid, gid);
+  auto *entry = resolve_path_locked(path, &error, working_directory(fd_table_ptr), identity);
   if (!entry || !entry->inode) {
     return -static_cast<long>(error);
   }
@@ -37,23 +37,23 @@ long do_access(void *fd_table_ptr, const char *path, long mode, u32 uid, u32 gid
   if ((mode & 2) && inode.is_regular() && !inode.ramfs_mutable) {
     return -static_cast<long>(VfsError::PermDenied);
   }
-  return can_access(inode, uid, gid, static_cast<u32>(mode)) ? 0 : -static_cast<long>(VfsError::PermDenied);
+  return can_access(inode, identity, static_cast<u32>(mode)) ? 0 : -static_cast<long>(VfsError::PermDenied);
 }
 
-long do_chdir(void *fd_table_ptr, const char *path, u32 uid, u32 gid) noexcept {
+long do_chdir(void *fd_table_ptr, const char *path, AccessIdentity identity) noexcept {
   if (!fd_table_ptr) {
     return -static_cast<long>(VfsError::InvalidArg);
   }
   containers::LockGuard<containers::IrqSpinLock> guard(namespace_lock);
   VfsError error = VfsError::NoEntry;
-  auto *directory = resolve_path_locked(path, &error, working_directory(fd_table_ptr), uid, gid);
+  auto *directory = resolve_path_locked(path, &error, working_directory(fd_table_ptr), identity);
   if (!directory) {
     return -static_cast<long>(error);
   }
   if (!directory->inode || !directory->inode->is_directory()) {
     return -static_cast<long>(VfsError::NotDirectory);
   }
-  if (!can_search(*directory->inode, uid, gid)) {
+  if (!can_search(*directory->inode, identity)) {
     return -static_cast<long>(VfsError::PermDenied);
   }
   static_cast<FdTable *>(fd_table_ptr)->set_working_directory(directory);
@@ -106,14 +106,16 @@ long do_getcwd(void *fd_table_ptr, OutputBuffer buffer) noexcept {
   return buffer.copy_from(0, path + begin, size) != size ? -static_cast<long>(VfsError::BadAddress) : 0;
 }
 
-long do_open(void *fd_table_ptr, const char *path, u32 flags, u32 mode, u32 uid, u32 gid) noexcept {
+static constexpr u32 OPEN_FLAGS = O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND | O_NONBLOCK | O_CLOEXEC;
+
+long do_open(void *fd_table_ptr, const char *path, u32 flags, u32 mode, AccessIdentity identity) noexcept {
   if (fd_table_ptr == nullptr || path == nullptr) {
     return -static_cast<long>(VfsError::InvalidArg);
   }
   if ((flags & O_ACCMODE) == O_ACCMODE) {
     return -static_cast<long>(VfsError::InvalidArg);
   }
-  if (flags & ~(O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND | O_CLOEXEC)) {
+  if (flags & ~OPEN_FLAGS) {
     return -static_cast<long>(VfsError::NotSupported);
   }
   if ((flags & O_TRUNC) && (flags & O_ACCMODE) == O_RDONLY) {
@@ -137,7 +139,7 @@ long do_open(void *fd_table_ptr, const char *path, u32 flags, u32 mode, u32 uid,
   {
     containers::LockGuard<containers::IrqSpinLock> guard(namespace_lock);
     VfsError error = VfsError::NoEntry;
-    Dentry *dentry = resolve_path_locked(path, &error, fdt->working_directory(), uid, gid);
+    Dentry *dentry = resolve_path_locked(path, &error, fdt->working_directory(), identity);
     if (!dentry && error != VfsError::NoEntry) {
       free_file(file);
       return -static_cast<long>(error);
@@ -155,12 +157,12 @@ long do_open(void *fd_table_ptr, const char *path, u32 flags, u32 mode, u32 uid,
     } else if ((flags & O_ACCMODE) == O_WRONLY) {
       requested = 2;
     }
-    if (dentry && dentry->inode && !can_access(*dentry->inode, uid, gid, requested)) {
+    if (dentry && dentry->inode && !can_access(*dentry->inode, identity, requested)) {
       free_file(file);
       return -static_cast<long>(VfsError::PermDenied);
     }
     if (!dentry && (flags & O_CREAT)) {
-      const long result = create_node_locked(path, FileType::Regular, mode, uid, gid, dentry, fdt->working_directory());
+      const long result = create_node_locked(path, FileType::Regular, mode, identity, dentry, fdt->working_directory());
       if (result < 0) {
         free_file(file);
         return result;
@@ -259,6 +261,40 @@ long do_lseek(void *fd_table_ptr, long fd, i64 offset, u32 whence) noexcept {
   return file->f_ops->lseek(file.get(), offset, static_cast<SeekWhence>(whence));
 }
 
+long do_truncate(void *fd_table_ptr, const char *path, i64 length, AccessIdentity identity) noexcept {
+  if (length < 0) {
+    return -static_cast<long>(VfsError::InvalidArg);
+  }
+  containers::LockGuard<containers::IrqSpinLock> guard(namespace_lock);
+  VfsError error = VfsError::NoEntry;
+  auto *entry = resolve_path_locked(path, &error, working_directory(fd_table_ptr), identity);
+  if (!entry || !entry->inode) {
+    return -static_cast<long>(error);
+  }
+  auto &inode = *entry->inode;
+  if (inode.is_directory()) {
+    return -static_cast<long>(VfsError::IsDirectory);
+  }
+  if (inode.is_regular() && !can_access(inode, identity, 2)) {
+    return -static_cast<long>(VfsError::PermDenied);
+  }
+  return ramfs::resize_locked(inode, static_cast<usize>(length));
+}
+
+long do_ftruncate(void *fd_table_ptr, long fd, i64 length) noexcept {
+  auto *fdt = static_cast<FdTable *>(fd_table_ptr);
+  auto file = fdt ? fdt->acquire_file(fd) : FileRef{};
+  if (!file) {
+    return -static_cast<long>(VfsError::BadFd);
+  }
+  const auto access = file->flags & O_ACCMODE;
+  if (length < 0 || !file->inode || (access != O_WRONLY && access != O_RDWR)) {
+    return -static_cast<long>(VfsError::InvalidArg);
+  }
+  containers::LockGuard<containers::IrqSpinLock> guard(namespace_lock);
+  return ramfs::resize_locked(*file->inode, static_cast<usize>(length));
+}
+
 static void inode_stat(const Inode &inode, Stat &st) noexcept {
   st = {};
   st.st_ino = inode.ino;
@@ -271,13 +307,13 @@ static void inode_stat(const Inode &inode, Stat &st) noexcept {
   st.st_dev = inode.sb ? inode.sb->device : NO_DEVICE;
 }
 
-long do_stat(const char *path, void *stat_buf, void *fd_table_ptr, u32 uid, u32 gid) noexcept {
+long do_stat(const char *path, void *stat_buf, void *fd_table_ptr, AccessIdentity identity) noexcept {
   if (!path || !stat_buf) {
     return -static_cast<long>(VfsError::InvalidArg);
   }
   containers::LockGuard<containers::IrqSpinLock> guard(namespace_lock);
   VfsError error = VfsError::NoEntry;
-  auto *dentry = resolve_path_locked(path, &error, working_directory(fd_table_ptr), uid, gid);
+  auto *dentry = resolve_path_locked(path, &error, working_directory(fd_table_ptr), identity);
   if (!dentry || !dentry->inode) {
     return -static_cast<long>(error);
   }
@@ -286,7 +322,7 @@ long do_stat(const char *path, void *stat_buf, void *fd_table_ptr, u32 uid, u32 
 }
 
 static long resolve_parent_locked(const char *path, Dentry *&parent, char *name, u32 &name_length, bool &trailing_slash,
-                                  Dentry *base, u32 uid, u32 gid) noexcept {
+                                  Dentry *base, AccessIdentity identity) noexcept {
   if (!path || !*path) {
     return -static_cast<long>(VfsError::NoEntry);
   }
@@ -318,7 +354,7 @@ static long resolve_parent_locked(const char *path, Dentry *&parent, char *name,
   __builtin_memcpy(name, parent_path + name_start, name_length + 1);
   parent_path[name_start] = 0;
   VfsError error = VfsError::NoEntry;
-  parent = resolve_path_locked(name_start ? parent_path : ".", &error, base, uid, gid);
+  parent = resolve_path_locked(name_start ? parent_path : ".", &error, base, identity);
   if (!parent || !parent->inode) {
     return -static_cast<long>(error);
   }
@@ -330,7 +366,7 @@ static long resolve_parent_locked(const char *path, Dentry *&parent, char *name,
     return -static_cast<long>(VfsError::NotDirectory);
   }
   // Both callers modify a child entry: creation and rename require W+X here.
-  if (!can_access(*dir, uid, gid, 3)) {
+  if (!can_access(*dir, identity, 3)) {
     return -static_cast<long>(VfsError::PermDenied);
   }
   if ((name_length == 1 && name[0] == '.') || (name_length == 2 && name[0] == '.' && name[1] == '.')) {
@@ -339,13 +375,13 @@ static long resolve_parent_locked(const char *path, Dentry *&parent, char *name,
   return 0;
 }
 
-static long create_node_locked(const char *path, FileType type, u32 mode, u32 uid, u32 gid, Dentry *&created,
+static long create_node_locked(const char *path, FileType type, u32 mode, AccessIdentity identity, Dentry *&created,
                                Dentry *base) noexcept {
   Dentry *parent = nullptr;
   char name[MAX_NAME_LEN + 1];
   u32 name_length = 0;
   bool trailing_slash = false;
-  long resolved = resolve_parent_locked(path, parent, name, name_length, trailing_slash, base, uid, gid);
+  long resolved = resolve_parent_locked(path, parent, name, name_length, trailing_slash, base, identity);
   if (resolved == -static_cast<long>(VfsError::Busy) || resolved == -static_cast<long>(VfsError::InvalidArg)) {
     return -static_cast<long>(VfsError::FileExists);
   }
@@ -362,33 +398,38 @@ static long create_node_locked(const char *path, FileType type, u32 mode, u32 ui
   long result = dir->inode_ops->create(dir, name, name_length, type, mode);
   if (!result) {
     created = dir->inode_ops->lookup(dir, name, name_length);
-    created->inode->uid = uid;
-    created->inode->gid = gid;
+    created->inode->uid = identity.uid;
+    created->inode->gid = identity.gid;
   }
   return result;
 }
 
-long do_rename(const char *old_path, const char *new_path, void *fd_table_ptr, u32 uid, u32 gid) noexcept {
+static bool sticky_allows_removal(const Dentry &entry, u32 uid) noexcept {
+  const auto &dir = *entry.parent->inode;
+  return !(dir.mode & S_ISVTX) || uid == 0 || uid == dir.uid || uid == entry.inode->uid;
+}
+
+long do_rename(const char *old_path, const char *new_path, void *fd_table_ptr, AccessIdentity identity) noexcept {
   containers::LockGuard<containers::IrqSpinLock> guard(namespace_lock);
   Dentry *old_parent = nullptr, *new_parent = nullptr;
   char old_name[MAX_NAME_LEN + 1], new_name[MAX_NAME_LEN + 1];
   u32 old_length = 0, new_length = 0;
   bool old_slash = false, new_slash = false;
   auto *base = working_directory(fd_table_ptr);
-  long result = resolve_parent_locked(old_path, old_parent, old_name, old_length, old_slash, base, uid, gid);
+  long result = resolve_parent_locked(old_path, old_parent, old_name, old_length, old_slash, base, identity);
   if (result < 0) {
     return result;
   }
-  result = resolve_parent_locked(new_path, new_parent, new_name, new_length, new_slash, base, uid, gid);
+  result = resolve_parent_locked(new_path, new_parent, new_name, new_length, new_slash, base, identity);
   if (result < 0) {
     return result;
   }
   VfsError error = VfsError::NoEntry;
-  auto *source = resolve_path_locked(old_path, &error, base, uid, gid);
+  auto *source = resolve_path_locked(old_path, &error, base, identity);
   if (!source || !source->inode) {
     return -static_cast<long>(error);
   }
-  auto *target = resolve_path_locked(new_path, &error, base, uid, gid);
+  auto *target = resolve_path_locked(new_path, &error, base, identity);
   if (!target && error != VfsError::NoEntry) {
     return -static_cast<long>(error);
   }
@@ -402,6 +443,9 @@ long do_rename(const char *old_path, const char *new_path, void *fd_table_ptr, u
   if (source->inode->sb != new_parent->inode->sb) {
     return -static_cast<long>(VfsError::CrossDevice);
   }
+  if (!sticky_allows_removal(*source, identity.uid) || (target && !sticky_allows_removal(*target, identity.uid))) {
+    return -static_cast<long>(VfsError::PermDenied);
+  }
   const auto *ops = old_parent->inode->inode_ops;
   if (!ops || !ops->rename) {
     return -static_cast<long>(VfsError::NotSupported);
@@ -409,13 +453,13 @@ long do_rename(const char *old_path, const char *new_path, void *fd_table_ptr, u
   return ops->rename(source, new_parent, new_name, new_length);
 }
 
-long do_mkdir(const char *path, u32 mode, u32 uid, u32 gid, void *fd_table_ptr) noexcept {
+long do_mkdir(const char *path, u32 mode, AccessIdentity identity, void *fd_table_ptr) noexcept {
   containers::LockGuard<containers::IrqSpinLock> guard(namespace_lock);
   Dentry *created = nullptr;
-  return create_node_locked(path, FileType::Directory, mode, uid, gid, created, working_directory(fd_table_ptr));
+  return create_node_locked(path, FileType::Directory, mode, identity, created, working_directory(fd_table_ptr));
 }
 
-static long remove_node(const char *path, bool directory, void *fd_table_ptr, u32 uid, u32 gid) noexcept {
+static long remove_node(const char *path, bool directory, void *fd_table_ptr, AccessIdentity identity) noexcept {
   if (!path || !*path) {
     return -static_cast<long>(VfsError::NoEntry);
   }
@@ -434,7 +478,7 @@ static long remove_node(const char *path, bool directory, void *fd_table_ptr, u3
   }
   containers::LockGuard<containers::IrqSpinLock> guard(namespace_lock);
   VfsError error = VfsError::NoEntry;
-  auto *dentry = resolve_path_locked(path, &error, working_directory(fd_table_ptr), uid, gid);
+  auto *dentry = resolve_path_locked(path, &error, working_directory(fd_table_ptr), identity);
   if (!dentry || !dentry->inode) {
     return -static_cast<long>(error);
   }
@@ -448,17 +492,17 @@ static long remove_node(const char *path, bool directory, void *fd_table_ptr, u3
   if (!dir || !dir->inode_ops || !dir->inode_ops->remove) {
     return -static_cast<long>(VfsError::NotSupported);
   }
-  if (!can_access(*dir, uid, gid, 3)) {
+  if (!can_access(*dir, identity, 3) || !sticky_allows_removal(*dentry, identity.uid)) {
     return -static_cast<long>(VfsError::PermDenied);
   }
   return dir->inode_ops->remove(dir, dentry);
 }
 
-long do_rmdir(const char *path, void *fd_table_ptr, u32 uid, u32 gid) noexcept {
-  return remove_node(path, true, fd_table_ptr, uid, gid);
+long do_rmdir(const char *path, void *fd_table_ptr, AccessIdentity identity) noexcept {
+  return remove_node(path, true, fd_table_ptr, identity);
 }
-long do_unlink(const char *path, void *fd_table_ptr, u32 uid, u32 gid) noexcept {
-  return remove_node(path, false, fd_table_ptr, uid, gid);
+long do_unlink(const char *path, void *fd_table_ptr, AccessIdentity identity) noexcept {
+  return remove_node(path, false, fd_table_ptr, identity);
 }
 
 long do_getdents(void *fd_table_ptr, long fd, OutputBuffer buffer) noexcept {
@@ -481,33 +525,51 @@ long do_getdents(void *fd_table_ptr, long fd, OutputBuffer buffer) noexcept {
   if (file->pos < 0) {
     return -static_cast<long>(VfsError::InvalidArg);
   }
+  // Reserve the final cookies for static mounts. Inodes from separate filesystems can coincide.
+  constexpr i64 mount_base = 0x7fffffffffffffffLL - MAX_MOUNTS;
+  DirEntry entry{};
   Dentry *child = nullptr;
-  // Cookies 0/1 emit "."/"..". Real children use inode + 2, and the next
-  // cookie adds 3 so the next search starts at inode + 1 without revisiting it.
   if (file->pos < 2) {
-    child = file->pos == 1 && file->dentry->parent ? file->dentry->parent : file->dentry;
-  } else {
-    // ponytail: inode cookies suit this bounded tree without hard links; use
-    // per-dentry cookies if hard links are added. Array indices skip siblings
-    // when recursive removal compacts the children during enumeration.
+    child = file->dentry;
+    entry.name[0] = '.';
+    if (file->pos == 1) {
+      auto *parent = child->parent ? child->parent : g_mount_table.parent_of_root(child);
+      child = parent ? parent : child;
+      entry.name[1] = '.';
+    }
+    entry.offset = file->pos + 1;
+  } else if (file->pos < mount_base) {
+    // Inode cookies survive compaction of the children array after a removal.
     const auto first_ino = static_cast<u64>(file->pos - 2);
     for (u32 index = 0; index < dir->child_count; ++index) {
       auto *candidate = dir->children[index];
-      if (candidate->inode->ino >= first_ino && (!child || candidate->inode->ino < child->inode->ino)) {
+      if (candidate->inode->ino >= first_ino && (!child || candidate->inode->ino < child->inode->ino) &&
+          !g_mount_table.child_mount(file->dentry, candidate->name, candidate->name_len)) {
         child = candidate;
       }
     }
-    if (!child) {
-      return 0;
-    }
-    // 2^63 - 4 leaves room for the +3 cookie in a signed 64-bit file position.
-    if (child->inode->ino > 0x7ffffffffffffffcULL) {
-      return -static_cast<long>(VfsError::Overflow);
+    if (child) {
+      if (child->inode->ino > static_cast<u64>(mount_base - 3)) {
+        return -static_cast<long>(VfsError::Overflow);
+      }
+      entry.offset = static_cast<i64>(child->inode->ino + 3);
+      __builtin_memcpy(entry.name, child->name, child->name_len + 1);
     }
   }
-  DirEntry entry{};
+  if (!child) {
+    u32 slot = file->pos < mount_base ? 0 : static_cast<u32>(file->pos - mount_base);
+    const auto *mount = g_mount_table.next_child(file->dentry, slot);
+    if (!mount) {
+      return 0;
+    }
+    if (mount->name_len > MAX_NAME_LEN) {
+      return -static_cast<long>(VfsError::Overflow);
+    }
+    child = mount->root;
+    entry.offset = mount_base + slot;
+    __builtin_memcpy(entry.name, mount->path + mount->path_len - mount->name_len, mount->name_len);
+  }
   entry.ino = child->inode->ino;
-  entry.offset = file->pos < 2 ? file->pos + 1 : static_cast<i64>(child->inode->ino + 3);
   entry.record_size = sizeof(entry);
   // DT_* wire values match the pinned mlibc dirent prefix; the internal
   // FileType enum has different ordinals and must be translated explicitly.
@@ -535,14 +597,6 @@ long do_getdents(void *fd_table_ptr, long fd, OutputBuffer buffer) noexcept {
     break;
   default:
     return -static_cast<long>(VfsError::IoError);
-  }
-  if (file->pos < 2) {
-    entry.name[0] = '.';
-    if (file->pos == 1) {
-      entry.name[1] = '.';
-    }
-  } else {
-    __builtin_memcpy(entry.name, child->name, child->name_len + 1);
   }
   if (buffer.copy_from(0, &entry, sizeof(entry)) != sizeof(entry)) {
     return -static_cast<long>(VfsError::BadAddress);
@@ -610,6 +664,15 @@ long do_fcntl(void *fd_table_ptr, long fd, long command, long argument) noexcept
     return fdt->set_descriptor_flags(fd, argument);
   case 3: // F_GETFL
     return file->flags & (O_ACCMODE | O_APPEND | O_NONBLOCK);
+  case 4: { // F_SETFL
+    constexpr u32 mutable_flags = O_APPEND | O_NONBLOCK;
+    if (argument & ~static_cast<long>(OPEN_FLAGS)) {
+      return -static_cast<long>(VfsError::InvalidArg);
+    }
+    const u32 immutable = file->flags.load(memory_order_relaxed) & ~mutable_flags;
+    file->flags.store(immutable | (static_cast<u32>(argument) & mutable_flags), memory_order_relaxed);
+    return 0;
+  }
   default:
     return -static_cast<long>(VfsError::NotImplemented);
   }
@@ -646,8 +709,8 @@ long do_pipe(void *fd_table_ptr, long *pipefd) noexcept {
   return do_pipe(fd_table_ptr, OutputBuffer::kernel(pipefd, 2 * sizeof(long)));
 }
 
-long do_pipe(void *fd_table_ptr, OutputBuffer buffer) noexcept {
-  if (!fd_table_ptr || buffer.size() < 2 * sizeof(long)) {
+template <typename Descriptor> static long make_pipe(void *fd_table_ptr, OutputBuffer buffer, long flags) noexcept {
+  if ((flags & ~static_cast<long>(O_NONBLOCK | O_CLOEXEC)) || !fd_table_ptr || buffer.size() < 2 * sizeof(Descriptor)) {
     return -static_cast<long>(VfsError::InvalidArg);
   }
   if (!buffer.valid()) {
@@ -670,20 +733,31 @@ long do_pipe(void *fd_table_ptr, OutputBuffer buffer) noexcept {
   if (ret < 0) {
     return ret;
   }
+  if (flags & O_NONBLOCK) {
+    read_file->flags |= O_NONBLOCK;
+    write_file->flags |= O_NONBLOCK;
+  }
 
-  // The native pipe ABI copies two 64-bit longs (read end, write end), not
-  // libc's two ints. Reservations remain invisible until the full copy succeeds;
-  // a partial copy may expose numbers in user memory but installs neither fd.
-  const long ends[2] = {first.fd(), second.fd()};
+  // A partial copy may expose numbers in user memory but installs neither fd.
+  const Descriptor ends[2] = {static_cast<Descriptor>(first.fd()), static_cast<Descriptor>(second.fd())};
   moss_validation_pipe_copyout(fdt, ends[0], ends[1]);
-  ret = buffer.copy_from(0, ends, sizeof(ends)) == sizeof(ends) ? first.install_pair(second, read_file, write_file)
-                                                                : -static_cast<long>(VfsError::BadAddress);
+  ret = buffer.copy_from(0, ends, sizeof(ends)) == sizeof(ends)
+            ? first.install_pair(second, read_file, write_file, (flags & O_CLOEXEC) != 0)
+            : -static_cast<long>(VfsError::BadAddress);
   release_file(read_file);
   release_file(write_file);
   if (ret == 0) {
     moss_validation_pipe_published(fdt);
   }
   return ret;
+}
+
+long do_pipe(void *fd_table_ptr, OutputBuffer buffer, long flags) noexcept {
+  return make_pipe<long>(fd_table_ptr, buffer, flags);
+}
+
+long do_pipe2(void *fd_table_ptr, OutputBuffer buffer, long flags) noexcept {
+  return make_pipe<int>(fd_table_ptr, buffer, flags);
 }
 
 } // namespace moss::kernel::vfs::syscall

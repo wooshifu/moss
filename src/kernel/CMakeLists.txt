@@ -2,7 +2,13 @@
 
 add_library(moss_kernel OBJECT)
 
-set(KERNEL_SOURCES src/kernel_main.cpp src/runtime_support.cpp src/syscall_table.cpp src/control_ipc.cpp)
+set(KERNEL_SOURCES
+    src/kernel_main.cpp
+    src/runtime_support.cpp
+    src/syscall_table.cpp
+    src/control_ipc.cpp
+    src/memory_mapping.cpp
+)
 
 # Architecture-specific assembly files
 if(MOSS_TARGET_ARCH STREQUAL "ARM64")

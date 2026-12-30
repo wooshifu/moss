@@ -16,6 +16,7 @@ moss_validation_address_space_allocation(bool /*entering*/, bool /*control_block
 extern "C" [[gnu::weak, gnu::noinline]] void moss_validation_vm_contended(moss::kernel::PhysAddr /*root*/) noexcept {}
 extern "C" [[gnu::weak, gnu::noinline]] void
 moss_validation_address_space_retiring(moss::kernel::PhysAddr /*root*/) noexcept {}
+extern "C" [[gnu::weak, gnu::noinline]] void moss_validation_process_published(moss::kernel::u32 /*pid*/) noexcept {}
 // Validation observes an actual child-exit wakeup before wait registers.
 extern "C" [[gnu::weak, gnu::noinline]] void
 moss_validation_child_exit_notified(moss::kernel::u32 /*child_pid*/, moss::kernel::u32 /*parent_pid*/) noexcept {}
@@ -36,35 +37,185 @@ AddressSpace::VmTransaction::VmTransaction(AddressSpace &owner) noexcept : owner
 
 AddressSpace::VmTransaction::~VmTransaction() noexcept { owner_.vm_lock_.unlock(); }
 
-bool AddressSpace::resolve_fault(VirtAddr address, mm::UserFaultAccess access, bool cow_only,
-                                 VirtAddr *grown_stack) noexcept {
+static void for_each_resident_page(PhysAddr root, VirtAddr start, VirtAddr end, auto visit) noexcept {
+  using Tables = mm::PageTableManager;
+  // Unmapping can prune the entire path, so resume by address from the root.
+  for (auto va = Tables::next_resident_user_page(root, start, end); va < end;
+       va = Tables::next_resident_user_page(root, va + PAGE_SIZE, end)) {
+    visit(root, va);
+  }
+}
+
+VoidResult AddressSpace::unmap_range(VirtAddr start, VirtAddr end) noexcept {
+  if (!valid_vma_range(start, end, VmaType::MMAP)) {
+    return VoidResult{ErrorCode::InvalidArgument};
+  }
   auto transaction = lock_vm();
-  return resolve_fault_locked(address, access, cow_only, grown_stack);
+  const auto intersects = [start, end](const VmaRegion &vma) {
+    return vma.start_addr < vma.end_addr && vma.start_addr < end && start < vma.end_addr;
+  };
+  // Reject protected regions before changing any page, even beyond a gap.
+  if (vmas.find_if([&](const VmaRegion &vma) {
+        return intersects(vma) && vma.type != VmaType::MMAP &&
+               (vma.type == VmaType::STACK || vma.start_addr != start || vma.end_addr != end);
+      })) {
+    return VoidResult{ErrorCode::InvalidArgument};
+  }
+
+  // Only an interior cut needs storage, and that case necessarily touches a single region.
+  while (const auto region = vmas.find_if(intersects)) {
+    const auto from = region->start_addr;
+    const auto to = region->end_addr;
+    const auto matches = [&](const VmaRegion &vma) { return vma == *region; };
+    if (from < start && end < to) {
+      if (!vmas.try_split_if(matches, [&](VmaRegion &left, VmaRegion &right) {
+            right = left;
+            right.trim(end, to);
+            left.trim(from, start);
+          })) {
+        return VoidResult{ErrorCode::OutOfMemory};
+      }
+    } else if (from < start) {
+      vmas.update_if(matches, [&](VmaRegion &vma) { vma.trim(from, start); });
+    } else if (end < to) {
+      vmas.update_if(matches, [&](VmaRegion &vma) { vma.trim(end, to); });
+    } else {
+      remove_vma(from, to);
+    }
+    for_each_resident_page(pgd_phys, from < start ? start : from, end < to ? end : to,
+                           mm::PageTableManager::unmap_user_page);
+  }
+  return {};
+}
+
+VoidResult AddressSpace::discard_range(VirtAddr start, VirtAddr end) noexcept {
+  if (!valid_vma_range(start, end, VmaType::MMAP)) {
+    return VoidResult{ErrorCode::InvalidArgument};
+  }
+  auto transaction = lock_vm();
+  // A late gap or shared mapping must not discard earlier private data.
+  for (auto cursor = start; cursor < end;) {
+    const auto region = find_vma(cursor);
+    if (!region) {
+      return VoidResult{ErrorCode::NotFound};
+    }
+    if (region->type != VmaType::MMAP || !region->is_demand_zero() || region->memory_object || region->backing_data) {
+      return VoidResult{ErrorCode::InvalidArgument};
+    }
+    cursor = region->end_addr;
+  }
+  for_each_resident_page(pgd_phys, start, end, mm::PageTableManager::unmap_user_page);
+  return {};
+}
+
+VoidResult AddressSpace::protect_range(VirtAddr start, VirtAddr end, u32 access) noexcept {
+  constexpr u32 permissions = vma_flags::READ | vma_flags::WRITE;
+  if (!valid_vma_range(start, end, VmaType::MMAP) || (access & ~permissions) != 0) {
+    return VoidResult{ErrorCode::InvalidArgument};
+  }
+  auto transaction = lock_vm();
+  const bool writable = (access & vma_flags::WRITE) != 0;
+  if (writable) {
+    access |= vma_flags::READ;
+  }
+  bool changed = false;
+  for (auto cursor = start; cursor < end;) {
+    const auto region = find_vma(cursor);
+    if (!region) {
+      return VoidResult{ErrorCode::NotFound};
+    }
+    if (region->type != VmaType::MMAP || (region->flags & vma_flags::EXEC) ||
+        (writable && (region->flags & vma_flags::READ_ONLY_ALIAS))) {
+      return VoidResult{ErrorCode::PermissionDenied};
+    }
+    changed |= (region->flags & permissions) != access;
+    cursor = region->end_addr;
+  }
+  if (!changed) {
+    return {};
+  }
+
+  // Reserve both possible fragments before editing either boundary.
+  containers::LockedList<VmaRegion> prepared;
+  const auto preserve = [&](VirtAddr edge, bool prefix) {
+    auto region = find_vma(prefix ? edge : edge - 1);
+    if ((region->flags & permissions) == access || edge == region->start_addr || edge == region->end_addr) {
+      return true;
+    }
+    region->trim(prefix ? region->start_addr : edge, prefix ? edge : region->end_addr);
+    return prepared.try_push_front(*region);
+  };
+  if (!preserve(start, true) || !preserve(end, false)) {
+    return VoidResult{ErrorCode::OutOfMemory};
+  }
+  vmas.update_and_splice(prepared, [&](VmaRegion &region) {
+    if (region.type == VmaType::MMAP && region.start_addr < end && start < region.end_addr &&
+        (region.flags & permissions) != access) {
+      region.trim(region.start_addr < start ? start : region.start_addr, end < region.end_addr ? end : region.end_addr);
+      region.flags = (region.flags & ~permissions) | access;
+    }
+  });
+  for_each_resident_page(pgd_phys, start, end, [access, writable](PhysAddr root, VirtAddr va) {
+    mm::PageTableManager::protect_user_page(root, va, access != 0, writable);
+  });
+  return {};
+}
+
+bool AddressSpace::resolve_fault(VirtAddr address, mm::UserFaultAccess access, bool cow_only, VirtAddr *grown_stack,
+                                 bool *past_eof) noexcept {
+  auto transaction = lock_vm();
+  return resolve_fault_locked(address, access, cow_only, grown_stack, past_eof);
 }
 
 bool AddressSpace::resolve_fault_locked(VirtAddr address, mm::UserFaultAccess access, bool cow_only,
-                                        VirtAddr *grown_stack) noexcept {
+                                        VirtAddr *grown_stack, bool *past_eof) noexcept {
   static_assert(static_cast<u32>(mm::UserFaultAccess::Read) == vma_flags::READ);
   static_assert(static_cast<u32>(mm::UserFaultAccess::Write) == vma_flags::WRITE);
   static_assert(static_cast<u32>(mm::UserFaultAccess::Execute) == vma_flags::EXEC);
   if (grown_stack) {
     *grown_stack = 0;
   }
-  auto vma = find_vma(address);
+  if (past_eof) {
+    *past_eof = false;
+  }
+  const auto vma = find_vma(address);
   if (!vma && !cow_only) {
     const VirtAddr new_start = address & ~(static_cast<VirtAddr>(PAGE_SIZE) - 1);
-    const VirtAddr limit = user_layout::STACK_TOP - user_layout::STACK_MAX;
-    if (address < limit || !valid_vma_range(new_start, user_layout::STACK_TOP, VmaType::STACK) ||
-        !vmas.update_if([&](const VmaRegion &v) { return v.type == VmaType::STACK && address < v.start_addr; },
-                        [&](VmaRegion &v) { v.start_addr = new_start; })) {
+    const VirtAddr top = user_layout::STACK_TOP;
+    if (new_start < top - user_layout::STACK_MAX || !valid_vma_range(new_start, top, VmaType::STACK)) {
       return false;
     }
-    if (grown_stack) {
+    // Check the entire extension plus one guard page, including nonresident mappings.
+    bool resolved = false;
+    vmas.update_if_unless(
+        [=](const VmaRegion &v) {
+          return v.type == VmaType::STACK && v.end_addr == top && new_start < v.start_addr && !v.has_backing() &&
+                 (v.flags & vma_flags::EXEC) == 0;
+        },
+        [=](const VmaRegion &v) { return vma_conflicts(new_start, top, VmaType::STACK, v); },
+        [&](VmaRegion &v) {
+          mm::UserFaultContext stack{};
+          stack.root = pgd_phys;
+          stack.flags = v.flags;
+          stack.start = new_start;
+          resolved = mm::resolve_user_demand_fault(stack, address, access);
+          if (resolved) {
+            v.start_addr = new_start;
+          }
+        });
+    if (resolved && grown_stack) {
       *grown_stack = new_start;
     }
-    vma = find_vma(address);
+    return resolved;
   }
   if (!vma) {
+    return false;
+  }
+  if (vma->past_file_end(address)) {
+    // Protection failures take precedence. Kernel copies stop at the same boundary.
+    if (past_eof && !cow_only && (vma->flags & static_cast<u32>(access))) {
+      *past_eof = true;
+    }
     return false;
   }
   const mm::UserFaultContext context{.root = pgd_phys,
@@ -349,13 +500,30 @@ void Process::record_page_fault(bool major) noexcept {
   }
 }
 
+bool Process::change_id(CredentialId kind, u32 id) noexcept {
+  containers::LockGuard<containers::IrqSpinLock> guard(monitor_lock_);
+  const bool user = kind == CredentialId::User || kind == CredentialId::EffectiveUser;
+  auto &real = user ? credentials_.uid : credentials_.gid;
+  auto &saved = user ? credentials_.saved_uid : credentials_.saved_gid;
+  auto &effective = user ? credentials_.euid : credentials_.egid;
+  if (credentials_.euid == 0) {
+    if (kind == CredentialId::User || kind == CredentialId::Group) {
+      real = saved = id;
+    }
+  } else if (id != real && id != saved) {
+    return false;
+  }
+  effective = id;
+  return true;
+}
+
 void Process::monitor_snapshot(moss::abi::DomainInfo &info) const noexcept {
   info = {};
   info.sampled_ns = timer::TimerSubsystem::instance().now_ns();
-  info.uid = uid_;
-  info.gid = gid_;
   {
     containers::LockGuard<containers::IrqSpinLock> guard(monitor_lock_);
+    info.uid = credentials_.uid;
+    info.gid = credentials_.gid;
     __builtin_memcpy(info.name, name_, sizeof(info.name));
     __builtin_memcpy(info.command, command_, sizeof(info.command));
   }
@@ -492,7 +660,9 @@ ProcessId Process::find_zombie_child(i64 wait_pid, ProcessId target_pgid) const 
 
 // ProcessManager类方法实现
 KernelResult<shared_ptr<Process>> ProcessManager::create_process(ProcessId parent_pid,
-                                                                 shared_ptr<capability::Object> domain_scope) noexcept {
+                                                                 shared_ptr<capability::Object> domain_scope,
+                                                                 const Process *credential_source,
+                                                                 bool inherit_group) noexcept {
   ProcessId new_pid = allocate_pid();
   if (new_pid == INVALID_PROCESS_ID) {
     return KernelResult<shared_ptr<Process>>{ErrorCode::ResourceExhausted};
@@ -504,12 +674,73 @@ KernelResult<shared_ptr<Process>> ProcessManager::create_process(ProcessId paren
     return KernelResult<shared_ptr<Process>>{ErrorCode::OutOfMemory};
   }
 
-  if (!processes_.try_insert_or_update(new_pid, process)) {
-    return KernelResult<shared_ptr<Process>>{ErrorCode::OutOfMemory};
+  // Native domains inherit credentials even without a POSIX parent.
+  if (credential_source) {
+    process->inherit_credentials(*credential_source);
   }
+  {
+    // Publish before the last member can leave the inherited group.
+    containers::LockGuard<containers::IrqSpinLock> guard(job_control_lock_);
+    if (credential_source && inherit_group) {
+      process->set_pgid(credential_source->pgid());
+      process->set_sid(credential_source->sid());
+    }
+    if (!processes_.try_insert_or_update(new_pid, process)) {
+      return KernelResult<shared_ptr<Process>>{ErrorCode::OutOfMemory};
+    }
+  }
+  moss_validation_process_published(new_pid);
 
   record_fork();
   return KernelResult<shared_ptr<Process>>{process};
+}
+
+void ProcessManager::mark_exec_committed(Process &process) noexcept {
+  containers::LockGuard<containers::IrqSpinLock> guard(job_control_lock_);
+  process.exec_committed_.store(true);
+}
+
+bool ProcessManager::group_exists_locked(ProcessId pgid, ProcessId sid) const noexcept {
+  bool found = false;
+  processes_.for_each([&](const auto &entry) {
+    if (entry.value->pgid() == pgid && (sid == INVALID_PROCESS_ID || entry.value->sid() == sid)) {
+      found = true;
+    }
+  });
+  return found;
+}
+
+KernelResult<bool> ProcessManager::set_process_group(const Process &caller, Process &target, ProcessId pgid) noexcept {
+  containers::LockGuard<containers::IrqSpinLock> guard(job_control_lock_);
+  if (&target != &caller) {
+    if (target.parent_pid() != caller.pid() || !caller.is_child(target.pid())) {
+      return KernelResult<bool>{ErrorCode::NotFound};
+    }
+    if (target.has_executed()) {
+      return KernelResult<bool>{ErrorCode::InvalidState};
+    }
+  }
+  if (target.sid() != caller.sid() || target.sid() == target.pid()) {
+    return KernelResult<bool>{ErrorCode::PermissionDenied};
+  }
+  if (target.pgid() == pgid) {
+    return KernelResult<bool>{false};
+  }
+  if (pgid != target.pid() && !group_exists_locked(pgid, caller.sid())) {
+    return KernelResult<bool>{ErrorCode::PermissionDenied};
+  }
+  target.set_pgid(pgid);
+  return KernelResult<bool>{true};
+}
+
+bool ProcessManager::create_session(Process &caller) noexcept {
+  containers::LockGuard<containers::IrqSpinLock> guard(job_control_lock_);
+  if (group_exists_locked(caller.pid(), INVALID_PROCESS_ID)) {
+    return false;
+  }
+  caller.set_sid(caller.pid());
+  caller.set_pgid(caller.pid());
+  return true;
 }
 
 VoidResult ProcessManager::terminate_process(ProcessId pid, i32 exit_code) noexcept {

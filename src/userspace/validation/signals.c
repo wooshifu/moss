@@ -393,8 +393,9 @@ static int test_stop_continue(void) {
   return 0;
 }
 
+enum { WAIT_NOHANG = 1, WAIT_UNTRACED = 2, WAIT_CONTINUED = 8 };
+
 static int run_wait_job_status(int no_cldstop, int group_wait) {
-  enum { WAIT_NOHANG = 1, WAIT_UNTRACED = 2, WAIT_CONTINUED = 8 };
   long ready[2];
   if (pipe(ready) != 0) {
     return 1;
@@ -497,6 +498,179 @@ static int test_wait_process_group(void) {
   }
   int status = 0;
   return child < 0 || waitpid(0, &status, 0) != child || status != (37 << 8);
+}
+
+static int wait_group_pair(long selector, const long children[2], int options, int expected) {
+  long previous = 0;
+  for (int i = 0; i < 2; ++i) {
+    int status = 0;
+    const long pid = waitpid(selector, &status, options);
+    if ((pid != children[0] && pid != children[1]) || pid == previous || status != expected) {
+      return 1;
+    }
+    previous = pid;
+  }
+  int status = 0x12345678;
+  const long remaining = waitpid(selector, &status, WAIT_NOHANG | WAIT_UNTRACED | WAIT_CONTINUED);
+  return remaining != (options == 0 ? -10 : 0) || status != 0x12345678;
+}
+
+static int group_signal_permissions(long group, long children[3]) {
+  // Stop after changing IDs so both targets are ready before either sender runs.
+  for (int i = 0; i < 2; ++i) {
+    children[i] = fork();
+    if (children[i] == 0) {
+      const struct sigaction_t terminate = {SIG_DFL, 0, 0};
+      const long uid = 98 + i;
+      if (moss_sigaction(SIGTERM, &terminate, 0) != 0 || syscall1(SYS_SETUID, uid) != 0 ||
+          syscall0(SYS_GETUID) != uid || syscall0(SYS_GETEUID) != uid || kill(getpid(), SIGSTOP) != 0) {
+        _exit(98);
+      }
+      _exit(42);
+    }
+    if (children[i] <= 1) {
+      return 1;
+    }
+  }
+  if (wait_group_pair(0, children, WAIT_UNTRACED, (SIGSTOP << 8) | 0x7f)) {
+    return 1;
+  }
+
+  // Outside the session every group member denies UID 97, even for SIGCONT.
+  children[2] = fork();
+  if (children[2] == 0) {
+    if (syscall0(SYS_SETSID) != getpid() || syscall1(SYS_SETUID, 97) != 0 || kill(-group, 0) != -1 ||
+        kill(-group, SIGTERM) != -1 || kill(-group, SIGCONT) != -1 || kill(children[1], SIGCONT) != -1) {
+      _exit(98);
+    }
+    _exit(42);
+  }
+  if (!wait_exit(children[2], 42) || waitpid(0, 0, WAIT_NOHANG | WAIT_CONTINUED) != 0) {
+    return 1;
+  }
+
+  // Leave the group but stay in its session. Real UID 0 matches the parent and
+  // effective UID 98 matches only the first child.
+  children[2] = fork();
+  if (children[2] == 0) {
+    if (syscall0(SYS_SETPGRP) != 0 || syscall1(SYS_SETEUID, 98) != 0 || syscall0(SYS_GETUID) != 0 ||
+        syscall0(SYS_GETEUID) != 98 || kill(group, 0) != 0 || kill(children[0], 0) != 0 || kill(children[1], 0) != -1) {
+      _exit(98);
+    }
+    // With both IDs set to 98, only the first child can receive SIGTERM.
+    // SIGCONT resumes both so their exit statuses expose any misdelivery.
+    if (syscall1(SYS_SETEUID, 0) != 0 || syscall1(SYS_SETUID, 98) != 0 || syscall0(SYS_GETUID) != 98 ||
+        syscall0(SYS_GETEUID) != 98 || kill(group, 0) != -1 || kill(children[1], SIGTERM) != -1 ||
+        kill(-group, 0) != 0 || kill(-group, SIGTERM) != 0 || kill(children[1], SIGCONT) != 0 ||
+        kill(children[0], SIGCONT) != 0) {
+      _exit(98);
+    }
+    _exit(42);
+  }
+  return !wait_exit(children[2], 42) || !wait_signal(children[0], SIGTERM) || !wait_exit(children[1], 42);
+}
+
+static int wait_group_status(long selector, long child, int expected) {
+  // A missed stop or resume must still reach the fixture's per-PID cleanup.
+  for (unsigned attempt = 0; attempt < 4096; ++attempt) {
+    int status = 0;
+    const long pid = waitpid(selector, &status, WAIT_NOHANG | WAIT_UNTRACED);
+    if (pid != 0) {
+      return pid != child || status != expected;
+    }
+    sched_yield();
+  }
+  return 1;
+}
+
+static int group_without_leader(long group, long children[3]) {
+  for (int i = 0; i < 3; ++i) {
+    children[i] = fork();
+    if (children[i] == 0) {
+      if (kill(getpid(), SIGSTOP) != 0 || (i == 0 && syscall0(SYS_SETSID) != -1)) {
+        _exit(98);
+      }
+      _exit(42);
+    }
+    if (children[i] <= 1 || wait_group_status(0, children[i], (SIGSTOP << 8) | 0x7f)) {
+      return 1;
+    }
+  }
+
+  // Only the former leader resumes to try setsid while the stopped member holds its PGID.
+  const long leader = children[0], member = children[1], joiner = children[2];
+  if (syscall2(SYS_SETPGID, leader, 0) != 0 || syscall1(SYS_GETPGID, leader) != leader ||
+      syscall2(SYS_SETPGID, member, leader) != 0 || syscall2(SYS_SETPGID, leader, group) != 0 ||
+      syscall1(SYS_GETPGID, leader) != group || syscall1(SYS_GETPGID, member) != leader) {
+    return 1;
+  }
+  if (kill(leader, SIGCONT) != 0 || wait_group_status(0, leader, 42 << 8)) {
+    return 1;
+  }
+
+  // With the leader reaped, only the remaining member can establish that the group exists.
+  if (syscall2(SYS_SETPGID, joiner, leader) != 0 || syscall1(SYS_GETPGID, joiner) != leader) {
+    return 1;
+  }
+  return kill(member, SIGCONT) != 0 || wait_group_status(-leader, member, 42 << 8) || kill(joiner, SIGCONT) != 0 ||
+         wait_group_status(-leader, joiner, 42 << 8);
+}
+
+static int test_group_signal_wait(void) {
+  const long group = getpid();
+  if (group <= 1 || syscall0(SYS_SETPGRP) != 0 || syscall0(SYS_GETPGRP) != group) {
+    return 1;
+  }
+  long children[3] = {0};
+  for (int i = 0; i < 3; ++i) {
+    children[i] = fork();
+    if (children[i] == 0) {
+      if (i == 2) {
+        _exit(syscall0(SYS_SETPGRP) == 0 && kill(getpid(), SIGSTOP) == 0 ? 42 : 98);
+      }
+      for (;;) {
+        sched_yield();
+      }
+    }
+    if (children[i] <= 1) {
+      goto cleanup;
+    }
+  }
+
+  // Only the sender ignores its own group broadcasts. EFAULT leaves the other
+  // group's stop pending throughout both waits, independent of scheduling order.
+  const struct sigaction_t ignore = {SIG_IGN, 0, 0};
+  const long other = children[2];
+  if (moss_sigaction(SIGTSTP, &ignore, 0) != 0 || moss_sigaction(SIGTERM, &ignore, 0) != 0 ||
+      waitpid(other, (int *)1, WAIT_UNTRACED) != -14 || syscall1(SYS_GETPGID, other) != other ||
+      kill(-group, SIGTSTP) != 0 || wait_group_pair(0, children, WAIT_UNTRACED, (SIGTSTP << 8) | 0x7f) ||
+      kill(0, SIGCONT) != 0 || wait_group_pair(-group, children, WAIT_CONTINUED, 0xffff)) {
+    goto cleanup;
+  }
+
+  // The outsider must still be stopped. Leave its normal exit waitable while
+  // collecting both signal deaths so the group filter must also skip a zombie.
+  int status = 0;
+  if (waitpid(-other, &status, WAIT_NOHANG | WAIT_UNTRACED) != other || status != ((SIGSTOP << 8) | 0x7f) ||
+      kill(-group, SIGTERM) != 0 || kill(-other, SIGCONT) != 0 || waitpid(-other, (int *)1, 0) != -14 ||
+      wait_group_pair(0, children, 0, SIGTERM) || waitpid(-other, &status, 0) != other || status != (42 << 8)) {
+    goto cleanup;
+  }
+  status = 0x12345678;
+  if (waitpid(-1, &status, WAIT_NOHANG) != -10 || status != 0x12345678 || kill(-other, 0) != -3 ||
+      group_signal_permissions(group, children) || group_without_leader(group, children)) {
+    goto cleanup;
+  }
+  return 0;
+
+cleanup:
+  for (int i = 0; i < 3; ++i) {
+    if (children[i] > 1 && waitpid(children[i], 0, WAIT_NOHANG) == 0) {
+      kill(children[i], SIGKILL);
+      waitpid(children[i], 0, 0);
+    }
+  }
+  return 1;
 }
 
 static int test_wait_group_change(void) {
@@ -1177,6 +1351,47 @@ static int test_exec_reset(void) {
          stack.ss_flags != SS_DISABLE;
 }
 
+static volatile long handler_child = -1;
+
+#if defined(__x86_64__)
+// Masked MXCSR round-down/up values double as exact x87 integer markers.
+enum { INTERRUPTED_FP = 0x3f80, HANDLER_FP = 0x5f80 };
+
+static void set_signal_fp(unsigned marker) {
+  asm volatile("fninit; fildl %0; ldmxcsr %0" : : "m"(marker) : "st", "memory");
+}
+
+static int check_signal_fp(unsigned marker) {
+  unsigned value, mxcsr;
+  asm volatile("fistpl %0; stmxcsr %1" : "=m"(value), "=m"(mxcsr) : : "st", "memory");
+  return value == marker && mxcsr == marker;
+}
+#endif
+
+static void fork_in_handler(int signo) {
+#if defined(__x86_64__)
+  set_signal_fp(HANDLER_FP);
+#elif defined(__riscv)
+  // frame_register_probe checks that sigreturn restores its interrupted tp in both processes.
+  asm volatile("mv tp, %0" : : "r"(frame_stack) : "memory");
+#endif
+  handler_child = fork();
+#if defined(__x86_64__)
+  const int inherited = check_signal_fp(HANDLER_FP);
+#elif defined(__riscv)
+  unsigned char *tp;
+  asm volatile("mv %0, tp" : "=r"(tp) : : "memory");
+  const int inherited = tp == frame_stack;
+#else
+  const int inherited = 1;
+#endif
+  struct stack_t current;
+  unsigned long mask = 0;
+  const unsigned long expected = (1UL << SIGHUP) | (1UL << SIGUSR1) | (1UL << SIGUSR2);
+  handler_called = signo == SIGUSR1 && sigprocmask(SIG_SETMASK, 0, &mask) == 0 && mask == expected &&
+                   sigaltstack(0, &current) == 0 && current.ss_flags == SS_ONSTACK && inherited;
+}
+
 static int test_inheritance(void) {
   struct sigaction_t sa = {(unsigned long)sigusr1_handler, 0, 0};
   struct sigaction_t ignore = {SIG_IGN, 0, 0};
@@ -1211,7 +1426,34 @@ static int test_inheritance(void) {
     return 1;
   }
   handler_called = 0;
-  return sigprocmask(SIG_UNBLOCK, &mask, 0) != 0 || !handler_called;
+  if (sigprocmask(SIG_UNBLOCK, &mask, 0) != 0 || !handler_called) {
+    return 1;
+  }
+
+  const unsigned long initial_mask = 1UL << SIGHUP;
+  const struct sigaction_t active = {(unsigned long)fork_in_handler, 1UL << SIGUSR2, SA_ONSTACK};
+  if (moss_sigaction(SIGUSR1, &active, 0) != 0 || sigprocmask(SIG_SETMASK, &initial_mask, 0) != 0) {
+    return 1;
+  }
+  // Both processes must return through their own sigreturn to the interrupted register probe.
+  handler_called = 0;
+  const long parent = getpid();
+#if defined(__x86_64__)
+  set_signal_fp(INTERRUPTED_FP);
+#endif
+  int errors = frame_register_probe(SYS_KILL, parent) != 0 || !handler_called;
+#if defined(__x86_64__)
+  errors |= !check_signal_fp(INTERRUPTED_FP);
+#endif
+  unsigned long restored = 0;
+  struct stack_t current;
+  errors |= sigprocmask(SIG_SETMASK, 0, &restored) != 0 || restored != initial_mask;
+  errors |= sigaltstack(0, &current) != 0 || current.ss_flags != 0;
+  if (getpid() != parent) {
+    _exit(!errors && handler_child == 0 && getppid() == parent ? 42 : 74);
+  }
+  errors |= !wait_exit(handler_child, 42) || waitpid(handler_child, 0, WAIT_NOHANG) != -10;
+  return errors;
 }
 
 static void quiet_handler(int signo) { handler_called = signo == SIGUSR1; }
@@ -1226,7 +1468,22 @@ static int test_pipe_sigpipe(void) {
   const unsigned char byte = 37; // Nonzero payload distinguishes delivery from an untouched buffer.
   struct sigaction_t action = {(unsigned long)sigpipe_handler, 0, 0};
   handler_called = 0;
-  int errors = close((int)ends[0]) != 0 || moss_sigaction(SIGPIPE, &action, 0) != 0;
+  int errors = moss_sigaction(SIGPIPE, &action, 0) != 0 || write((int)ends[1], &byte, 1) != 1;
+  const long parent = getpid();
+  long reader = errors ? -1 : fork();
+  if (reader == 0) {
+    long ready;
+    while ((ready = syscall3(511, 39, parent, ends[1])) == 0) {
+      sched_yield();
+    }
+    _exit((ready == 1 || ready == -38) && close((int)ends[0]) == 0 ? 0 : 1);
+  }
+  errors |= close((int)ends[0]) != 0;
+  // The marker keeps a full-size write blocked until the last reader closes.
+  int reader_status = -1;
+  errors |= reader < 0 || write((int)ends[1], vm_rodata, sizeof(vm_rodata)) != -32 || handler_called != 1;
+  errors |= reader < 0 || waitpid(reader, &reader_status, 0) != reader || reader_status != 0;
+  handler_called = 0;
   errors |= write((int)ends[1], &byte, 1) != -32 || handler_called != 1;
   unsigned long mask = 1UL << SIGPIPE;
   errors |= sigprocmask(SIG_BLOCK, &mask, 0) != 0;
@@ -1843,7 +2100,8 @@ int signal_case(const char *name) {
                {"console_interrupted", test_console_interrupted},
                {"console_partial_interrupt", test_console_partial_interrupt},
                {"console_restarted", test_console_restarted},
-               {"console_multi_reader", test_console_multi_reader}};
+               {"console_multi_reader", test_console_multi_reader},
+               {"group_signal_wait", test_group_signal_wait}};
   if (streq(name, "exec_reset")) {
     return test_exec_reset();
   }

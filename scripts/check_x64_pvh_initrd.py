@@ -75,6 +75,7 @@ PVH_MEMORY_ENTRY_BYTES = 24
 # PVH memory-map type 1 identifies usable RAM.
 PVH_RAM_TYPE = 1
 PVH_BOOT_ADDRESS_LIMIT = 1 << 32
+X64_PAGE_BYTES = 4096
 # Match the production PVH admission bound before requesting the GDB packet.
 PVH_MAX_MEMORY_ENTRIES = 128
 # Adding two bytes to the final 64-bit address must be rejected as overflow.
@@ -89,6 +90,7 @@ FIXTURE_INODE = 1
 
 INITRD_RANGE = re.compile(rb"initramfs: found at 0x([0-9a-f]+)-0x([0-9a-f]+) \(([0-9]+) bytes\)")
 BOOT_COMPLETED = b"[boot] MOSS kernel boot completed"
+MEMORY_SETUP_FAILED = b"Error: Memory management setup failed"
 PANIC_MARKERS = (b"KERNEL PANIC", b"KERNEL PAGE FAULT", b"=== x64 PANIC ===")
 
 
@@ -213,6 +215,7 @@ def mutate_pvh_boot_info(
             "reserved-overlap",
             "reserved-overflow",
             "reserved-initrd",
+            "reserved-cross-limit",
             "ram-overlap",
             "entry-reserved",
             "ram-above-limit",
@@ -230,12 +233,7 @@ def mutate_pvh_boot_info(
             entries = [
                 struct.unpack_from("<QQII", memory_map, index * PVH_MEMORY_ENTRY_BYTES) for index in range(count)
             ]
-            reserved = next((index for index, (_, _, kind, _) in enumerate(entries) if kind != PVH_RAM_TYPE), None)
-            if reserved is None:
-                raise RuntimeError("QEMU did not provide a non-RAM entry for the memory-map check")
-            entry_address = map_address + reserved * PVH_MEMORY_ENTRY_BYTES
-            reserved_kind = entries[reserved][2]
-            if mutation in ("reserved-overlap", "reserved-initrd"):
+            if mutation in ("reserved-overlap", "reserved-initrd", "reserved-cross-limit"):
                 if not module_count or not module_list:
                     raise RuntimeError("QEMU did not provide the expected PVH module descriptor")
                 module_bytes = PVH_MODULE_SIZE_OFFSET + PVH_MODULE_SIZE_BYTES
@@ -249,6 +247,15 @@ def mutate_pvh_boot_info(
                 module_base, module_size = struct.unpack("<QQ", module)
                 if not module_base or not module_size:
                     raise RuntimeError("QEMU supplied an empty PVH module")
+            non_ram = [index for index, (_, _, kind, _) in enumerate(entries) if kind != PVH_RAM_TYPE]
+            if mutation == "reserved-cross-limit":
+                # Keep the low firmware reservations intact.
+                non_ram = [i for i in non_ram if entries[i][0] >= module_base + module_size]
+            if not non_ram:
+                raise RuntimeError("QEMU did not provide a suitable non-RAM entry for the memory-map check")
+            reserved = non_ram[0]
+            entry_address = map_address + reserved * PVH_MEMORY_ENTRY_BYTES
+            reserved_kind = entries[reserved][2]
             if mutation in ("reserved-overlap", "ram-overlap"):
                 usable = [
                     (size, base)
@@ -282,7 +289,7 @@ def mutate_pvh_boot_info(
                     "reserved_entry": reserved,
                     "reserved_type": reserved_kind,
                 }
-            elif mutation == "reserved-initrd":
+            elif mutation in ("reserved-initrd", "reserved-cross-limit"):
                 base, size = module_base, module_size
                 details = {
                     "module_base": base,
@@ -290,6 +297,14 @@ def mutate_pvh_boot_info(
                     "reserved_entry": reserved,
                     "reserved_type": reserved_kind,
                 }
+                if mutation == "reserved-cross-limit":
+                    # Clipping at 4 GiB must retain the overlap with the last initrd page.
+                    module_end = module_base + module_size
+                    base = (module_end - 1) & -X64_PAGE_BYTES
+                    if not module_base < base < module_end <= PVH_BOOT_ADDRESS_LIMIT:
+                        raise RuntimeError("Expected a multi-page PVH module below 4 GiB")
+                    size = PVH_BOOT_ADDRESS_LIMIT + X64_PAGE_BYTES - base
+                    details.update(reserved_base=base, reserved_size=size)
             elif mutation == "ram-above-limit":
                 base, size = PVH_BOOT_ADDRESS_LIMIT, 1
                 details = {"ram_base": base, "ram_size": size, "replaced_entry": reserved}
@@ -329,6 +344,13 @@ def run_case(
         if gdb_socket is None:
             raise ValueError("PVH mutation requires a GDB socket")
         args += ["-S", "-gdb", server_socket(gdb_socket)]
+    marker = re.escape(expected)
+    if expected.startswith(b"BOOT ERROR: "):
+        # SeaBIOS can leave "Booting from ROM.." on the same line as the first kernel diagnostic.
+        marker += rb"\r?\nError: Hardware init failed\r?\n"
+    elif expected == MEMORY_SETUP_FAILED:
+        # Both overlap cases fail in the allocator, immediately after successful MMU setup.
+        marker = rb"(?:^|\n)  Phase 1 complete: kernel PGD initialized\r?\n" + marker + rb"\r?\n"
     serial = output / "serial.log"
     qemu_log = output / "qemu.log"
     started = time.monotonic()
@@ -351,13 +373,13 @@ def run_case(
                 if len(evidence) > MAX_SERIAL_BYTES:
                     observed = "serial_limit"
                     break
-                if expected in evidence:
+                if mutation_error is not None:
+                    break
+                if re.search(marker, evidence):
                     observed = "expected_marker"
                     break
                 if child.poll() is not None:
                     observed = "unexpected_exit"
-                    break
-                if mutation_error:
                     break
                 time.sleep(POLL_INTERVAL_SECONDS)
     finally:
@@ -439,7 +461,7 @@ def main() -> int:
             "reserved-overlap",
             base,
             BASE_MEMORY_MIB,
-            b"Error: Memory management setup failed",
+            MEMORY_SETUP_FAILED,
             False,
             "reserved-overlap",
         ),
@@ -460,10 +482,18 @@ def main() -> int:
             "reserved-initrd",
         ),
         (
+            "reserved-cross-limit",
+            base,
+            BASE_MEMORY_MIB,
+            b"BOOT ERROR: invalid PVH initrd module",
+            False,
+            "reserved-cross-limit",
+        ),
+        (
             "ram-overlap",
             base,
             BASE_MEMORY_MIB,
-            b"Error: Memory management setup failed",
+            MEMORY_SETUP_FAILED,
             False,
             "ram-overlap",
         ),
@@ -518,9 +548,10 @@ def main() -> int:
     base_768 = results["base-768"]["initrd_range"]
     range_checks = bool(base_512 and padded_512 and base_768)
     if range_checks:
-        for item, expected_size in ((base_512, base.stat().st_size), (padded_512, padded.stat().st_size)):
+        base_size = base.stat().st_size
+        for item, expected_size in ((base_512, base_size), (padded_512, padded.stat().st_size), (base_768, base_size)):
             range_checks &= item["size"] == expected_size and item["end"] - item["start"] == expected_size
-        range_checks &= (base_512["start"], base_512["end"]) != (padded_512["start"], padded_512["end"])
+        range_checks &= base_512["start"] != padded_512["start"]
         range_checks &= base_512["start"] != base_768["start"]
 
     final_source_hashes = {"kernel": sha256(source_kernel), "initramfs": sha256(source_initrd)}

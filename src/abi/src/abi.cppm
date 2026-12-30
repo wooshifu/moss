@@ -116,7 +116,8 @@ extern "C" [[noreturn]] void secondary_cpu_entry() noexcept;
 // ============================================================================
 extern "C" {
 // mm <-> kernel bridge
-int resolve_current_user_fault(unsigned long long fault_addr, unsigned int access, bool cow_only) noexcept;
+int resolve_current_user_fault(unsigned long long fault_addr, unsigned int access, bool cow_only,
+                               bool from_user = false) noexcept;
 unsigned long long get_current_pgd_phys() noexcept;
 [[noreturn]] void terminate_current_user_process(int signal_number) noexcept;
 

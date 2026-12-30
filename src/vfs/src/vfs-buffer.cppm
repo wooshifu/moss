@@ -6,20 +6,31 @@ export namespace moss::kernel::vfs {
 // syscall callers supply the shared user-copy policy. A policy returns bytes
 // NOT copied, whereas these views return bytes copied. No raw pointer escapes
 // to a file operation. Views do not pin memory or synchronize file state.
+// The caller keeps any copy context alive until synchronous I/O returns.
 class InputBuffer {
 public:
   using UserCopy = usize (*)(void *, u64, usize) noexcept;
+  using ContextCopy = usize (*)(void *, void *, u64, usize) noexcept;
   static InputBuffer kernel(const void *source, usize size) noexcept {
     return {reinterpret_cast<u64>(source), size, nullptr};
   }
   // A missing user-copy policy must invalidate the view, never enable the
   // raw kernel-pointer path and bypass fault containment.
   static InputBuffer user(u64 source, usize size, UserCopy copy) noexcept { return {copy ? source : 0, size, copy}; }
+  static InputBuffer user(u64 address, usize size, void *context, ContextCopy copy) noexcept {
+    if (!context || !copy) {
+      return {0, size, nullptr};
+    }
+    return {address, size, context, copy};
+  }
   usize size() const noexcept { return size_; }
   bool valid() const noexcept { return address_ && size_ <= ~u64{0} - address_; }
   usize copy_to(usize offset, void *destination, usize count) const noexcept {
     if (!valid() || offset > size_ || count > size_ - offset) {
       return 0;
+    }
+    if (context_) {
+      return count - context_copy_(context_, destination, address_ + offset, count);
     }
     if (copy_) {
       return count - copy_(destination, address_ + offset, count);
@@ -34,14 +45,21 @@ public:
 
 private:
   InputBuffer(u64 address, usize size, UserCopy copy) noexcept : address_(address), size_(size), copy_(copy) {}
+  InputBuffer(u64 address, usize size, void *context, ContextCopy copy) noexcept
+      : address_(address), size_(size), context_(context), context_copy_(copy) {}
   u64 address_;
   usize size_;
-  UserCopy copy_;
+  void *context_ = nullptr;
+  union {
+    UserCopy copy_;
+    ContextCopy context_copy_;
+  };
 };
 
 class OutputBuffer {
 public:
   using UserCopy = usize (*)(u64, const void *, usize) noexcept;
+  using ContextCopy = usize (*)(void *, u64, const void *, usize) noexcept;
   static OutputBuffer kernel(void *destination, usize size) noexcept {
     return {reinterpret_cast<u64>(destination), size, nullptr};
   }
@@ -49,11 +67,20 @@ public:
   static OutputBuffer user(u64 destination, usize size, UserCopy copy) noexcept {
     return {copy ? destination : 0, size, copy};
   }
+  static OutputBuffer user(u64 address, usize size, void *context, ContextCopy copy) noexcept {
+    if (!context || !copy) {
+      return {0, size, nullptr};
+    }
+    return {address, size, context, copy};
+  }
   usize size() const noexcept { return size_; }
   bool valid() const noexcept { return address_ && size_ <= ~u64{0} - address_; }
   usize copy_from(usize offset, const void *source, usize count) const noexcept {
     if (!valid() || offset > size_ || count > size_ - offset) {
       return 0;
+    }
+    if (context_) {
+      return count - context_copy_(context_, address_ + offset, source, count);
     }
     if (copy_) {
       return count - copy_(address_ + offset, source, count);
@@ -68,8 +95,14 @@ public:
 
 private:
   OutputBuffer(u64 address, usize size, UserCopy copy) noexcept : address_(address), size_(size), copy_(copy) {}
+  OutputBuffer(u64 address, usize size, void *context, ContextCopy copy) noexcept
+      : address_(address), size_(size), context_(context), context_copy_(copy) {}
   u64 address_;
   usize size_;
-  UserCopy copy_;
+  void *context_ = nullptr;
+  union {
+    UserCopy copy_;
+    ContextCopy context_copy_;
+  };
 };
 } // namespace moss::kernel::vfs

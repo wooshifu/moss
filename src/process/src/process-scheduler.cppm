@@ -162,6 +162,9 @@ public:
       return;
     }
     containers::LockGuard<containers::IrqSpinLock> guard(lock_);
+    if (thread->rt_on_rq || thread->se.rb_on_rq) {
+      return;
+    }
 
     u32 prio = thread->effective_rt_priority();
     if (prio == 0 || prio >= NUM_PRIORITIES) {
@@ -440,21 +443,16 @@ public:
       return;
     }
     containers::LockGuard<containers::IrqSpinLock> guard(lock_);
+    if (thread->se.rb_on_rq || thread->rt_on_rq) {
+      return;
+    }
 
     if (thread->se.vruntime == 0) {
       thread->se.vruntime = calc_initial_vruntime();
     }
 
-    // Use the RbNode embedded in thread->se (no pool allocation needed).
-    RbNode<Thread> *node = thread_to_node(thread);
-    node->data = thread;
-    node->left = nullptr;
-    node->right = nullptr;
-    node->parent = nullptr;
-    node->red = true;
     thread->se.rb_on_rq = true;
-
-    rb_insert(node);
+    rb_insert(thread_to_node(thread));
     nr_running_++;
     total_weight_ += thread->se.weight;
 
@@ -806,29 +804,28 @@ private:
 
     RbNode<Thread> **new_node = &rb_root_;
     RbNode<Thread> *parent = nullptr;
-    u64 vruntime = node->data->se.vruntime;
+    const u64 vruntime = node->data->se.vruntime;
+    bool leftmost = true;
 
     while (*new_node != nullptr) {
       parent = *new_node;
 
-      if (vruntime < parent->data->se.vruntime) {
+      if (vruntime < parent->data->se.vruntime ||
+          (vruntime == parent->data->se.vruntime && node->data->tid < parent->data->tid)) {
         new_node = &parent->left;
       } else {
+        leftmost = false;
         new_node = &parent->right;
       }
     }
 
-    *new_node = node;
+    // A vruntime update reinserts the same node, possibly a former internal node.
+    node->left = nullptr;
+    node->right = nullptr;
     node->parent = parent;
-
-    bool should_update_leftmost = false;
-
-    if (rb_leftmost_ == nullptr || vruntime < rb_leftmost_->data->se.vruntime ||
-        (vruntime == rb_leftmost_->data->se.vruntime && node->data->tid < rb_leftmost_->data->tid)) {
-      should_update_leftmost = true;
-    }
-
-    if (should_update_leftmost) {
+    node->red = true;
+    *new_node = node;
+    if (leftmost) {
       rb_leftmost_ = node;
     }
 
@@ -1255,8 +1252,23 @@ public:
   // Call while holding sleep_lock when changing a live task's affinity.
   // Budget refill reads the mask under this same transition lock.
   void set_task_affinity_mask(Thread *thread, u32 mask) noexcept {
-    containers::LockGuard<containers::IrqSpinLock> guard(task_transition_lock_);
-    thread->cpu_affinity_mask.set_from_u32(mask);
+    u32 destination;
+    {
+      containers::LockGuard<containers::IrqSpinLock> guard(task_transition_lock_);
+      thread->cpu_affinity_mask.set_from_u32(mask);
+      if (thread->cpu_affinity_mask.test(thread->cpu)) {
+        return;
+      }
+      if (thread->state == ProcessState::Running) {
+        thread->need_resched = true;
+        destination = thread->cpu;
+      } else if (thread->se.rb_on_rq || thread->rt_on_rq) {
+        destination = redirect_queued_task_unlocked(thread);
+      } else {
+        return;
+      }
+    }
+    send_reschedule_ipi(destination);
   }
 
   void enqueue_task(Thread *thread, u32 cpu) noexcept {
@@ -1265,6 +1277,10 @@ public:
     }
     {
       containers::LockGuard<containers::IrqSpinLock> guard(task_transition_lock_);
+      // Reject duplicates before changing either the owner CPU or the intrusive links.
+      if (thread->se.rb_on_rq || thread->rt_on_rq || thread->budget_parked) {
+        return;
+      }
       thread->state = ProcessState::Ready;
       enqueue_task_unlocked(thread, cpu);
     }
@@ -1390,18 +1406,10 @@ public:
           link = &task->budget_next_;
           continue;
         }
-        u32 target_cpu = task->cpu;
-        if (!task->cpu_affinity_mask.test(target_cpu)) {
-          // A remote affinity change can exclude the CPU on which this task
-          // exhausted its budget. Keep it parked if no online CPU is allowed.
-          target_cpu = 0;
-          while (target_cpu < g_num_cpus && !task->cpu_affinity_mask.test(target_cpu)) {
-            ++target_cpu;
-          }
-          if (target_cpu == g_num_cpus) {
-            link = &task->budget_next_;
-            continue;
-          }
+        const u32 target_cpu = allowed_cpu(task, task->cpu);
+        if (target_cpu == g_num_cpus) {
+          link = &task->budget_next_;
+          continue;
         }
         unlink_budget_waiter_unlocked(link);
         enqueue_task_unlocked(task, target_cpu);
@@ -1431,25 +1439,40 @@ public:
     if (cpu >= g_num_cpus) {
       return nullptr;
     }
-    containers::LockGuard<containers::IrqSpinLock> guard(task_transition_lock_);
-    for (auto *task = pick_next_task_unlocked(cpu); task; task = pick_next_task_unlocked(cpu)) {
-      dequeue_task_unlocked(task);
-      if (task->budget_profile_pending.load(moss::memory_order_relaxed)) {
-        const u64 now = get_current_time();
-        if (get_current_task_on_cpu(cpu) == task) {
-          (void)task->se.charge_runtime(now);
+    for (;;) {
+      u32 destination;
+      {
+        containers::LockGuard<containers::IrqSpinLock> guard(task_transition_lock_);
+        auto *task = pick_next_task_unlocked(cpu);
+        if (!task) {
+          return nullptr;
         }
-        install_pending_budget_unlocked(task, now);
+        if (!task->cpu_affinity_mask.test(cpu)) {
+          // A yield can publish Ready before bootstrap releases the outgoing CPU.
+          destination = redirect_queued_task_unlocked(task);
+          if (destination == g_num_cpus) {
+            return nullptr;
+          }
+        } else {
+          dequeue_task_unlocked(task);
+          if (task->budget_profile_pending.load(moss::memory_order_relaxed)) {
+            const u64 now = get_current_time();
+            if (get_current_task_on_cpu(cpu) == task) {
+              (void)task->se.charge_runtime(now);
+            }
+            install_pending_budget_unlocked(task, now);
+          }
+          // A yield can publish Ready before switch_to_bootstrap charges its
+          // final sub-tick interval. Check again at the dispatch boundary.
+          if (task->se.cpu_budget.configured() && task->se.cpu_budget.exhausted(get_current_time())) {
+            park_budget_unlocked(task);
+            continue;
+          }
+          return task;
+        }
       }
-      // A yield can publish Ready before switch_to_bootstrap charges its
-      // final sub-tick interval. Check again at the dispatch boundary.
-      if (task->se.cpu_budget.configured() && task->se.cpu_budget.exhausted(get_current_time())) {
-        park_budget_unlocked(task);
-        continue;
-      }
-      return task;
+      send_reschedule_ipi(destination);
     }
-    return nullptr;
   }
 
   bool migrate_ready_task(u32 source, u32 destination) noexcept {
@@ -2020,6 +2043,30 @@ private:
     thread->budget_profile_pending.store(false, moss::memory_order_release);
   }
 
+  static u32 allowed_cpu(const Thread *task, u32 preferred) noexcept {
+    if (task->cpu_affinity_mask.test(preferred)) {
+      return preferred;
+    }
+    u32 cpu = 0;
+    while (cpu < g_num_cpus && !task->cpu_affinity_mask.test(cpu)) {
+      ++cpu;
+    }
+    return cpu;
+  }
+
+  // Unlike balancing, affinity enforcement must move even the last runnable task.
+  u32 redirect_queued_task_unlocked(Thread *task) noexcept {
+    if (task->state != ProcessState::Ready || get_current_task_on_cpu(task->cpu) == task) {
+      return g_num_cpus;
+    }
+    const u32 destination = allowed_cpu(task, task->cpu);
+    if (destination < g_num_cpus) {
+      dequeue_task_unlocked(task);
+      enqueue_task_unlocked(task, destination);
+    }
+    return destination;
+  }
+
   void dequeue_task_unlocked(Thread *thread) noexcept {
     unpark_budget_unlocked(thread);
     const u32 cpu = thread->cpu;
@@ -2268,14 +2315,9 @@ public:
 
     // A task may have excluded its old CPU before blocking. All wake sources
     // must select an allowed CPU, not just the load balancer's migrations.
-    if (!task->cpu_affinity_mask.test(target_cpu)) {
-      target_cpu = 0;
-      while (target_cpu < g_num_cpus && !task->cpu_affinity_mask.test(target_cpu)) {
-        ++target_cpu;
-      }
-      if (target_cpu == g_num_cpus) {
-        return;
-      }
+    target_cpu = allowed_cpu(task, target_cpu);
+    if (target_cpu == g_num_cpus) {
+      return;
     }
 
     // Several child exits, signals or timer callbacks may wake the same task.
@@ -2567,7 +2609,7 @@ private:
       containers::LockGuard<containers::IrqSpinLock> guard(task_transition_lock_);
       current->state = ProcessState::Ready;
       enqueue_task_unlocked(current, cpu);
-      if (pick_next_task_unlocked(cpu) == current) {
+      if (current->cpu_affinity_mask.test(cpu) && pick_next_task_unlocked(cpu) == current) {
         // Self-selection must remove the node before the next yield inserts
         // it again, but needs no assembly save or ownership transfer.
         dequeue_task_unlocked(current);
@@ -2857,6 +2899,67 @@ private:
     }
   }
 
+public:
+  // Bootstrap holds IRQs masked from selection through the switch. Remote affinity
+  // and budget changes can still arrive while the selected task is off both queues.
+  [[nodiscard]] bool try_dispatch_task(Thread *task) noexcept {
+    u32 destination;
+    {
+      containers::LockGuard<containers::IrqSpinLock> guard(task_transition_lock_);
+      if (!task || task->state != ProcessState::Ready) {
+        return false;
+      }
+      const u32 cpu = get_current_cpu_id();
+      if (!task->cpu_affinity_mask.test(cpu)) {
+        destination = allowed_cpu(task, cpu);
+        if (destination == g_num_cpus) {
+          return false;
+        }
+        enqueue_task_unlocked(task, destination);
+      } else {
+        const u64 now = get_current_time();
+        install_pending_budget_unlocked(task, now);
+        if (task->se.cpu_budget.configured() && task->se.cpu_budget.exhausted(now)) {
+          park_budget_unlocked(task);
+          return false;
+        }
+        // A new reschedule request published after this transition survives.
+        task->need_resched.store(false, moss::memory_order_relaxed);
+        set_current_task(task);
+        task->state = ProcessState::Running;
+        task->se.exec_start = now;
+        return true;
+      }
+    }
+    send_reschedule_ipi(destination);
+    return false;
+  }
+
+  // Called on bootstrap after the assembly save, with IRQs still masked.
+  void finish_task_switch() noexcept {
+    auto *outgoing = get_current_task();
+    if (!outgoing || outgoing->state != ProcessState::Ready) {
+      set_current_task(nullptr);
+      return;
+    }
+    u32 destination;
+    {
+      containers::LockGuard<containers::IrqSpinLock> guard(task_transition_lock_);
+      // Unlock will see an empty CPU slot. Balance this lock's preemption guard first.
+      if (containers::g_preempt_enable_fn) {
+        containers::g_preempt_enable_fn();
+      }
+      set_current_task(nullptr);
+      if (outgoing->budget_parked || outgoing->cpu_affinity_mask.test(outgoing->cpu)) {
+        return;
+      }
+      // A higher-priority peer may prevent another source selection indefinitely.
+      destination = redirect_queued_task_unlocked(outgoing);
+    }
+    send_reschedule_ipi(destination);
+  }
+
+private:
   void context_switch_to_task(Thread *task) noexcept {
     if (task == nullptr) {
       return;
@@ -2869,37 +2972,7 @@ private:
     // the incoming task's initial user context as its trap frame.
     const bool restore_irqs = arch::interrupts_enabled();
     arch::disable_interrupts();
-
-    // A requester can publish while the task is selected but off both queues.
-    // Join that publication with the final dispatch state transition, before
-    // either accounting or executing the task under its new allowance.
-    // ponytail: this global lock serializes final dispatch; use an owner-CPU
-    // request handshake if measured SMP contention makes that cost material.
-    bool skip_dispatch = false;
-    {
-      containers::LockGuard<containers::IrqSpinLock> guard(task_transition_lock_);
-      if (task->state == ProcessState::Terminated) {
-        skip_dispatch = true;
-      } else {
-        const u64 now = get_current_time();
-        install_pending_budget_unlocked(task, now);
-        if (task->se.cpu_budget.configured() && task->se.cpu_budget.exhausted(now)) {
-          task->state = ProcessState::Ready;
-          park_budget_unlocked(task);
-          skip_dispatch = true;
-        } else {
-          // Dispatch runs on bootstrap: every outgoing task returns there before
-          // the next selection. No continuation is replaced before its save.
-          // Selection consumes requests from the previous run. Queue/priority
-          // publishers take this lock, so a new request after dispatch survives.
-          task->need_resched.store(false, moss::memory_order_relaxed);
-          CfsScheduler::set_current_task(task);
-          task->state = ProcessState::Running;
-          task->se.exec_start = now; // Start both CPU-time and CFS accounting at dispatch.
-        }
-      }
-    }
-    if (skip_dispatch) {
+    if (!try_dispatch_task(task)) {
       if (restore_irqs) {
         arch::enable_interrupts();
       }
@@ -3012,9 +3085,7 @@ private:
       }
 
       context_switch(prev_ctx, &task->context);
-      // Bootstrap has resumed after the task's assembly save. Release the
-      // outgoing owner only now; a Ready node may then migrate safely.
-      CfsScheduler::set_current_task(nullptr);
+      finish_task_switch();
       if (auto *sleeper = sleeping_tasks_.get_local()) {
         sleeping_tasks_.get_local() = nullptr;
         // The continuation is now saved; release publication to a waking CPU.

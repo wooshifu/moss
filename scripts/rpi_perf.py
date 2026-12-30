@@ -22,7 +22,7 @@ if __package__ in (None, ""):
 
 from scripts.artifacts import Artifacts
 from scripts.gen_initramfs import align4, make_cpio_entry, make_cpio_trailer
-from scripts.rpi import OpenOCD, run, serial_port, tool, uart, write_all
+from scripts.rpi import PROMPT, OpenOCD, run, serial_port, tool, uart, write_all
 
 ROOT = Path(__file__).resolve().parents[1]
 # Exploratory batches: cheap calls need more iterations; fork/exec and page
@@ -315,7 +315,7 @@ def measure(port: str | None, output: Path, selected: list[str] | None, pmu: boo
                 # Three minutes bounds unusually slow service/fork cases; this is a host
                 # liveness deadline, never a guest latency or regression threshold.
                 deadline = time.monotonic() + 180
-                while b"\nRPI_COMMAND_STATUS=" not in data.replace(b"\r\n", b"\n") or not data.endswith(b"moss$ "):
+                while True:
                     if time.monotonic() >= deadline:
                         raise TimeoutError(f"Timed out: {name}/{size}")
                     # One-second polls enforce the host deadline without busy waiting.
@@ -326,14 +326,14 @@ def measure(port: str | None, output: Path, selected: list[str] | None, pmu: boo
                             raise ConnectionError("Serial adapter disconnected")
                         log.write(block)
                         data.extend(block)
+                        # A service log may follow the shell prompt in the same read.
+                        status = data.find(b"\nRPI_COMMAND_STATUS=")
+                        if status >= 0 and data.find(b"\n" + PROMPT, status + 1) >= 0:
+                            break
                 lines = data.decode(errors="replace").replace("\r\n", "\n").splitlines()
                 rows = [json.loads(line.removeprefix("RPI_PERF ")) for line in lines if line.startswith("RPI_PERF {")]
-                # Require the full protocol and child exit status; echoed commands cannot pass.
-                if (
-                    "RPI_COMMAND_STATUS=0" not in lines
-                    or "RPI_PERF_DONE" not in lines
-                    or any("RPI_PERF_ERROR" in line for line in lines)
-                ):
+                completion = [line for line in lines if line.startswith(("RPI_PERF_DONE", "RPI_COMMAND_STATUS="))]
+                if completion != ["RPI_PERF_DONE", "RPI_COMMAND_STATUS=0"] or b"RPI_PERF_ERROR" in data:
                     raise RuntimeError(data.decode(errors="replace"))
                 retained = [row for row in rows if not row["warmup"]]
                 # Match the guest's two warmups and seven retained batches.

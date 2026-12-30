@@ -57,8 +57,8 @@ using moss::test::validation::kernel_isolation_cases;
 using moss::test::validation::map_allocation_rollback;
 using moss::test::validation::map_preserves_existing;
 using moss::test::validation::map_rejects_blocks;
-using moss::test::validation::process_heap_rollback;
 using moss::test::validation::process_edges;
+using moss::test::validation::process_heap_rollback;
 using moss::test::validation::raw_user_copy_fixup;
 using moss::test::validation::resources;
 using moss::test::validation::timer_capacity;
@@ -100,6 +100,9 @@ void failing_case() { ut::expect(false); }
 void declare_cases() {
   moss::test::validation::register_driver_cases();
   ut::register_suite("resources", [] { ut::register_test("cpu_memory", resources); });
+  ut::register_suite("storage", [] { ut::register_test("sdhost", moss::test::validation::sdhost_contracts); });
+  ut::register_suite("storage.virtio",
+                     [] { ut::register_test("sector_io", moss::test::validation::virtio_block_contracts); });
   moss::test::validation::register_fdt_cases();
   moss::test::validation::register_internals_cases();
   moss::test::validation::register_irqchip_cases();
@@ -138,6 +141,8 @@ void declare_cases() {
     ut::register_test("mmap_heap_rollback", empty_case);
     ut::register_test("fork_process_allocation_rollback", empty_case);
     ut::register_test("fork_metadata_allocation_rollback", empty_case);
+    ut::register_test("pipe_atomic_write", empty_case);
+    ut::register_test("pipe_multi_reader", empty_case);
   });
   ut::register_suite("users.frame", [] {
     ut::register_test("native_frame", empty_case);
@@ -156,6 +161,9 @@ void declare_cases() {
     ut::register_test("access_permissions", empty_case);
     ut::register_test("brk_lifecycle", empty_case);
     ut::register_test("instruction_publication", empty_case);
+    ut::register_test("fork_inheritance", empty_case);
+    ut::register_test("partial_unmap", empty_case);
+    ut::register_test("shared_anonymous", empty_case);
     for (const auto *name : kernel_isolation_cases) {
       ut::register_test(name, empty_case);
     }
@@ -197,6 +205,7 @@ void declare_cases() {
     ut::register_test("code_revocation", empty_case);
     ut::register_test("code_service_survival", empty_case);
     ut::register_test("sched_profile", empty_case);
+    ut::register_test("queued_reply_exit", empty_case);
   });
   ut::register_suite("users.libc", [] {
     ut::register_test("static_runtime", empty_case);
@@ -308,6 +317,7 @@ void declare_cases() {
     ut::register_test("console_partial_interrupt", empty_case);
     ut::register_test("console_restarted", empty_case);
     ut::register_test("console_multi_reader", empty_case);
+    ut::register_test("group_signal_wait", empty_case);
   });
 #if defined(MOSS_ARCH_ARM64) || defined(MOSS_ARCH_X64)
   ut::register_suite("users.console_irq", [] { ut::register_test("irq_before_registration", empty_case); });
@@ -329,6 +339,7 @@ void declare_cases() {
     ut::register_test("vma_heap_rollback", vma_heap_rollback);
     ut::register_test("asid_leases", asid_leases);
     ut::register_test("unmap_reclaims_tables", unmap_reclaims_tables);
+    ut::register_test("pte_ppn_roundtrip", pte_ppn_roundtrip);
   });
   moss::test::validation::register_self_cases();
   ut::register_suite("self.fail", [] {

@@ -1,5 +1,6 @@
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <mlibc/all-sysdeps.hpp>
 #include <mlibc/arch-defs.hpp>
@@ -7,6 +8,7 @@
 #include <stddef.h>
 #include <string.h>
 #include <sys/auxv.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/sysinfo.h>
 #include <sys/utsname.h>
@@ -85,6 +87,8 @@ int process_status_error(unsigned char status) {
     return EINVAL;
   case MOSS_PROCESS_DENIED:
     return EPERM;
+  case MOSS_PROCESS_CHILD_EXECUTED:
+    return EACCES;
   case MOSS_PROCESS_RUNNING:
     return EAGAIN;
   case MOSS_PROCESS_BUSY:
@@ -141,7 +145,7 @@ int process_identity(unsigned long session, unsigned long &id,
   return id <= INT_MAX && parent <= INT_MAX ? 0 : EOVERFLOW;
 }
 
-bool process_child_request(unsigned long session, unsigned char operation,
+int process_child_request(unsigned long session, unsigned char operation,
                            unsigned long child_id, unsigned long domain) {
   moss_ipc_message request{};
   request.size = MOSS_PROCESS_REPLY_VALUE_BYTES;
@@ -153,8 +157,28 @@ bool process_child_request(unsigned long session, unsigned char operation,
   moss_process_put_u64(request.payload + 1, child_id);
   moss_ipc_message response{};
   long result = process_call(session, request, response);
-  return no_capability(response) && result == 1 &&
-         response.payload[0] == MOSS_PROCESS_OK;
+  if (!no_capability(response))
+    return EIO;
+  if (result != 1)
+    return result < 0 ? error(result) : EIO;
+  return process_status_error(response.payload[0]);
+}
+
+// Parent and child can submit the same idempotent attachment concurrently.
+// A full IPC queue rejects the request before delivery. Keep both handles
+// alive while retrying, without creating another child or reservation.
+int attach_child(unsigned long session, unsigned long id, unsigned long domain) {
+  for (unsigned int attempt = 0; ; ++attempt) {
+    long handle = domain ? static_cast<long>(domain) : syscall0(SYS_DOMAIN_SELF);
+    int result = handle > 0 ? process_child_request(session, MOSS_PROCESS_ATTACH_CHILD, id, handle)
+                            : handle < 0 ? error(handle) : EIO;
+    if (!domain && handle > 0)
+      syscall1(SYS_CAP_CLOSE, handle);
+    if (!result || (domain && result != EAGAIN) || attempt + 1 == FORK_ATTACH_RETRIES)
+      return result;
+    unsigned long delay = fork_attach_retry_ns;
+    syscall1(SYS_NANOSLEEP, reinterpret_cast<long>(&delay));
+  }
 }
 
 // The pinned mlibc ABI uses bit signo-1 in a 128-byte set. Moss uses bit
@@ -290,8 +314,23 @@ int Sysdeps<Read>::operator()(int fd, void *buffer, size_t size, ssize_t *read) 
 }
 int Sysdeps<Open>::operator()(const char *path, int flags, mode_t mode, int *fd) {
   static_assert(O_CREAT == 0x40 && O_EXCL == 0x80 && O_TRUNC == 0x200 && O_APPEND == 0x400 && O_CLOEXEC == 0x80000);
-  if (flags & ~(O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND | O_CLOEXEC))
-    return ENOSYS;
+  constexpr auto moss_flags = [](int bits) {
+    // Moss has no symlinks. Enforce O_NOFOLLOW in VFS before introducing them (ADR-0054).
+    bits &= ~O_NOFOLLOW;
+    if (bits & ~(O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND | O_NONBLOCK | O_CLOEXEC))
+      return -ENOSYS;
+    // mlibc includes O_PATH in O_ACCMODE. Preserve VFS's invalid-mode check before EOPNOTSUPP.
+    if (bits & O_PATH)
+      return (bits & O_ACCMODE) == O_ACCMODE ? -EINVAL : -EOPNOTSUPP;
+    return bits;
+  };
+  constexpr int shm_create = O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NONBLOCK;
+  static_assert(moss_flags(shm_create | O_NOFOLLOW) == shm_create);
+  static_assert(moss_flags(O_NOFOLLOW | O_DIRECTORY) == -ENOSYS);
+  static_assert(moss_flags(O_PATH) == -EOPNOTSUPP && moss_flags(O_ACCMODE) == -EINVAL);
+  flags = moss_flags(flags);
+  if (flags < 0)
+    return -flags;
   long result = syscall3(SYS_OPEN, reinterpret_cast<long>(path), flags, mode);
   if (result >= 0)
     *fd = result;
@@ -300,6 +339,11 @@ int Sysdeps<Open>::operator()(const char *path, int flags, mode_t mode, int *fd)
 int Sysdeps<Close>::operator()(int fd) { return error(syscall1(SYS_CLOSE, fd)); }
 int Sysdeps<Access>::operator()(const char *path, int mode) {
   return error(syscall2(SYS_ACCESS, reinterpret_cast<long>(path), mode));
+}
+int Sysdeps<Faccessat>::operator()(int dirfd, const char *path, int mode, int flags) {
+  if (flags || (dirfd != AT_FDCWD && (!path || *path != '/')))
+    return ENOSYS;
+  return Sysdeps<Access>{}(path, mode);
 }
 int Sysdeps<Uname>::operator()(struct utsname *out) {
   // The pinned public layout matches Moss's six fixed-width native fields.
@@ -395,6 +439,16 @@ int Sysdeps<Rmdir>::operator()(const char *path) { return error(syscall1(SYS_RMD
 int Sysdeps<Rename>::operator()(const char *old_path, const char *new_path) {
   return error(syscall2(SYS_RENAME, reinterpret_cast<long>(old_path), reinterpret_cast<long>(new_path)));
 }
+int Sysdeps<Truncate>::operator()(const char *path, off_t length) {
+  static_assert(SYS_TRUNCATE == 54);
+  return error(syscall2(SYS_TRUNCATE, reinterpret_cast<long>(path), length));
+}
+int Sysdeps<Ftruncate>::operator()(int fd, size_t size) {
+  static_assert(SYS_FTRUNCATE == 55);
+  // mlibc passes the signed off_t through size_t. Preserve negative lengths for kernel validation.
+  static_assert(sizeof(off_t) == sizeof(size_t) && sizeof(size_t) == sizeof(long));
+  return error(syscall2(SYS_FTRUNCATE, fd, static_cast<long>(size)));
+}
 int Sysdeps<Unlinkat>::operator()(int dirfd, const char *path, int flags) {
   if (flags & ~AT_REMOVEDIR)
     return EINVAL;
@@ -456,28 +510,20 @@ int Sysdeps<Stat>::operator()(fsfd_target target, int fd, const char *path, int 
   return 0;
 }
 int Sysdeps<Fcntl>::operator()(int fd, int command, va_list args, int *out) {
-  if (command != F_GETFL && command != F_GETFD && command != F_SETFD && command != F_DUPFD &&
-      command != F_DUPFD_CLOEXEC)
+  if (command != F_GETFL && command != F_SETFL && command != F_GETFD && command != F_SETFD &&
+      command != F_DUPFD && command != F_DUPFD_CLOEXEC)
     return ENOSYS;
-  static_assert(F_DUPFD == 0 && F_GETFD == 1 && F_SETFD == 2 && F_GETFL == 3 && F_DUPFD_CLOEXEC == 1030 &&
-                FD_CLOEXEC == 1);
-  int argument = command == F_SETFD || command == F_DUPFD || command == F_DUPFD_CLOEXEC ? va_arg(args, int) : 0;
+  static_assert(F_DUPFD == 0 && F_GETFD == 1 && F_SETFD == 2 && F_GETFL == 3 && F_SETFL == 4 &&
+                F_DUPFD_CLOEXEC == 1030 && FD_CLOEXEC == 1);
+  int argument = command == F_GETFD || command == F_GETFL ? 0 : va_arg(args, int);
   long result = syscall3(SYS_FCNTL, fd, command, argument);
   if (result >= 0)
     *out = result;
   return error(result);
 }
 int Sysdeps<Pipe>::operator()(int *fds, int flags) {
-  if (flags)
-    return ENOSYS;
-  // Moss returns two longs; POSIX pipe() exposes two ints.
-  long native_fds[2];
-  long result = syscall1(SYS_PIPE, reinterpret_cast<long>(native_fds));
-  if (result >= 0) {
-    fds[0] = native_fds[0];
-    fds[1] = native_fds[1];
-  }
-  return error(result);
+  static_assert(sizeof(int) == 4 && O_NONBLOCK == 0x800 && O_CLOEXEC == 0x80000);
+  return error(syscall2(SYS_PIPE2, reinterpret_cast<long>(fds), flags));
 }
 int Sysdeps<Dup>::operator()(int fd, int flags, int *newfd) {
   if (flags)
@@ -499,15 +545,23 @@ int Sysdeps<Seek>::operator()(int fd, off_t offset, int whence, off_t *position)
   return error(result);
 }
 int Sysdeps<VmMap>::operator()(void *hint, size_t size, int prot, int flags, int fd, off_t offset, void **out) {
-  if (flags != (MAP_PRIVATE | MAP_ANONYMOUS) || fd != -1 || offset)
-    return ENOSYS;
-  long result = syscall6(SYS_MMAP, reinterpret_cast<long>(hint), size, prot, 0x22, -1, 0);
+  static_assert(MAP_PRIVATE == 0x02 && MAP_SHARED == 0x01 && MAP_ANONYMOUS == 0x20);
+  long result = syscall6(SYS_MMAP, reinterpret_cast<long>(hint), size, prot, flags, fd, offset);
   if (result >= 0)
     *out = reinterpret_cast<void *>(result);
   return error(result);
 }
 int Sysdeps<VmUnmap>::operator()(void *address, size_t size) {
   return error(syscall2(SYS_MUNMAP, reinterpret_cast<long>(address), size));
+}
+int Sysdeps<VmProtect>::operator()(void *address, size_t size, int prot) {
+  static_assert(PROT_NONE == 0 && PROT_READ == 1 && PROT_WRITE == 2 && PROT_EXEC == 4);
+  return error(syscall3(SYS_MPROTECT, reinterpret_cast<long>(address), size, prot));
+}
+int Sysdeps<Madvise>::operator()(void *address, size_t size, int advice) {
+  static_assert(SYS_MADVISE == 67);
+  static_assert(MADV_DONTNEED == 4);
+  return error(syscall3(SYS_MADVISE, reinterpret_cast<long>(address), size, advice));
 }
 int Sysdeps<AnonAllocate>::operator()(size_t size, void **out) {
   return sysdep<VmMap>(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, out);
@@ -601,8 +655,7 @@ int Sysdeps<GetSid>::operator()(pid_t pid, pid_t *sid) {
 int Sysdeps<SetPgid>::operator()(pid_t pid, pid_t group) {
   unsigned long session = process_session();
   if (!session) {
-    // The legacy kernel ABI only provides setpgrp(0, 0); it ignores arguments.
-    return pid || group ? ENOSYS : error(syscall0(SYS_SETPGRP));
+    return error(syscall2(SYS_SETPGID, pid, group));
   }
   if (pid < 0 || group < 0)
     return EINVAL;
@@ -654,6 +707,20 @@ uid_t Sysdeps<GetUid>::operator()() { return syscall0(SYS_GETUID); }
 uid_t Sysdeps<GetEuid>::operator()() { return syscall0(SYS_GETEUID); }
 gid_t Sysdeps<GetGid>::operator()() { return syscall0(SYS_GETGID); }
 gid_t Sysdeps<GetEgid>::operator()() { return syscall0(SYS_GETEGID); }
+int Sysdeps<GetGroups>::operator()(size_t size, gid_t *list, int *ret) {
+  static_assert(NGROUPS_MAX == 8 && sizeof(gid_t) == 4);
+  long result = syscall2(SYS_GETGROUPS, size, reinterpret_cast<long>(list));
+  if (result >= 0)
+    *ret = static_cast<int>(result);
+  return error(result);
+}
+int Sysdeps<SetUid>::operator()(uid_t uid) { return error(syscall1(SYS_SETUID, uid)); }
+int Sysdeps<SetEuid>::operator()(uid_t uid) { return error(syscall1(SYS_SETEUID, uid)); }
+int Sysdeps<SetGid>::operator()(gid_t gid) { return error(syscall1(SYS_SETGID, gid)); }
+int Sysdeps<SetEgid>::operator()(gid_t gid) { return error(syscall1(SYS_SETEGID, gid)); }
+int Sysdeps<SetGroups>::operator()(size_t size, const gid_t *list) {
+  return error(syscall2(SYS_SETGROUPS, size, reinterpret_cast<long>(list)));
+}
 int Sysdeps<Kill>::operator()(pid_t pid, int signo) {
   // A compatibility PID is never a native PID; forwarding it could signal an
   // unrelated domain. The badged session limits this route to self and
@@ -754,31 +821,18 @@ int Sysdeps<Fork>::operator()(pid_t *child) {
       syscall1(SYS_CAP_CLOSE, session);
       forked_session = child_session;
       __atomic_store_n(&cached_pid, id, __ATOMIC_RELAXED);
-        bool attached = false;
-        for (unsigned int retry_index = 0; retry_index < FORK_ATTACH_RETRIES; ++retry_index) {
-          long self = syscall0(SYS_DOMAIN_SELF);
-          if (self > 0) {
-            attached = process_child_request(child_session, MOSS_PROCESS_ATTACH_CHILD, id, self);
-            syscall1(SYS_CAP_CLOSE, self);
-            if (attached)
-              break;
-          }
-          unsigned long delay = fork_attach_retry_ns;
-          syscall1(SYS_NANOSLEEP, reinterpret_cast<long>(&delay));
-        }
-        if (!attached) {
-          static const char message[] = "MOSS_FORK_ATTACH_FAILED\n";
-          syscall3(SYS_WRITE, STDERR_FILENO, reinterpret_cast<long>(message), sizeof(message) - 1);
+      if (attach_child(child_session, id, 0)) {
+        static const char message[] = "MOSS_FORK_ATTACH_FAILED\n";
+        syscall3(SYS_WRITE, STDERR_FILENO, reinterpret_cast<long>(message), sizeof(message) - 1);
         sysdep<Exit>(127);
-        }
+      }
       *child = 0;
       return 0;
     }
     syscall2(SYS_CAP_SET_INHERIT, child_session, 0);
-    int attached =
-        result > 0 && domain &&
-        process_child_request(session, MOSS_PROCESS_ATTACH_CHILD, id, domain);
-    if (!attached) {
+    int attach_error = result > 0 && domain ? attach_child(session, id, domain)
+                                             : result < 0 ? error(result) : EIO;
+    if (attach_error) {
       if (result > 0 && domain) {
         syscall1(SYS_DOMAIN_TERMINATE, domain);
         syscall1(SYS_DOMAIN_WAIT, domain);
@@ -788,8 +842,8 @@ int Sysdeps<Fork>::operator()(pid_t *child) {
     if (domain)
       syscall1(SYS_CAP_CLOSE, domain);
     syscall1(SYS_CAP_CLOSE, child_session);
-    if (!attached)
-      return result < 0 ? error(result) : EIO;
+    if (attach_error)
+      return attach_error;
     *child = static_cast<pid_t>(id);
     return 0;
   }

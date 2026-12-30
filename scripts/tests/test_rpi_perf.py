@@ -4,6 +4,8 @@ import json
 import os
 import select
 import threading
+from contextlib import nullcontext
+from types import SimpleNamespace
 
 import pytest
 
@@ -13,15 +15,19 @@ pty = pytest.importorskip("pty", reason="Serial collector tests require a PTY")
 from scripts import rpi_perf  # noqa: E402
 
 
-@pytest.mark.parametrize("failure", [None, "missing_sample", "duplicate_sample", "wrong_warmup", "guest_error"])
-def test_measure_requires_complete_guest_results_and_success(tmp_path, monkeypatch, failure):
-    master, slave = pty.openpty()
+@pytest.fixture
+def rows(tmp_path, monkeypatch):
     monkeypatch.setattr(rpi_perf, "CASES", [("clock", 2, 1)])
     (tmp_path / "rpi-perf.elf").write_bytes(b"test probe identity")
-    rows = [
+    return [
         {"workload": "clock", "sample": i, "warmup": i < 2, "iterations": 2, "bytes": 1, "ns": 100, "switches": 0}
         for i in range(9)
     ]
+
+
+@pytest.mark.parametrize("failure", [None, "missing_sample", "duplicate_sample", "wrong_warmup", "guest_error"])
+def test_measure_requires_complete_guest_results_and_success(tmp_path, rows, failure):
+    master, slave = pty.openpty()
     if failure == "missing_sample":
         rows.pop()
     elif failure == "duplicate_sample":
@@ -58,6 +64,37 @@ def test_measure_requires_complete_guest_results_and_success(tmp_path, monkeypat
     finally:
         os.close(master)
         os.close(slave)
+
+
+@pytest.mark.parametrize(
+    ("completion", "passed"),
+    [
+        pytest.param(
+            (b"RPI_PERF_DONE\r\nRPI_COMMAND_STA", b"TUS=0\r\nmos", b"s$ service restarted\r\n"), True, id="trailing_log"
+        ),
+        pytest.param(
+            (b"RPI_PERF_DONE\nRPI_COMMAND_STATUS=1\n", b"RPI_COMMAND_STATUS=0\nmoss$ "), False, id="conflicting_status"
+        ),
+        pytest.param(
+            (b"RPI_PERF_DONE\nRPI_COMMAND_STATUS=0\nRPI_COMMAND_STATUS=0\nmoss$ ",), False, id="duplicate_status"
+        ),
+        pytest.param((b"RPI_COMMAND_STATUS=0\nRPI_PERF_DONE\nmoss$ ",), False, id="early_status"),
+        pytest.param((b"RPI_PERF_DONE\nRPI_PERF_DONE\nRPI_COMMAND_STATUS=0\nmoss$ ",), False, id="duplicate_done"),
+    ],
+)
+def test_measure_replays_completion_in_order(tmp_path, monkeypatch, rows, completion, passed):
+    samples = "".join("RPI_PERF " + json.dumps(row) + "\r\n" for row in rows).encode()
+    blocks = (b"moss$ /rpi-perf.elf clock 2 1; echo RPI_COMMAND_STATUS=$?\r\n", samples, *completion)
+    replay = iter(blocks)
+    monkeypatch.setattr(rpi_perf, "uart", lambda port: nullcontext(0))
+    monkeypatch.setattr(rpi_perf, "write_all", lambda fd, data: None)
+    monkeypatch.setattr(rpi_perf, "select", SimpleNamespace(select=lambda *args: ([0], [], [])))
+    monkeypatch.setattr(rpi_perf, "os", SimpleNamespace(read=lambda fd, size: next(replay, b"")))
+    with nullcontext() if passed else pytest.raises(RuntimeError):
+        rpi_perf.measure("replay", tmp_path, None)
+    result = json.loads(next(tmp_path.glob("measurements-*.json")).read_text())
+    assert result["status"] == ("passed" if passed else "failed")
+    assert next(tmp_path.glob("measurements-*.log")).read_bytes() == b"".join(blocks)
 
 
 def pmu_lines(iterations=2):

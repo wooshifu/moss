@@ -48,13 +48,135 @@ Upstream Meson, Make/Kbuild, wrap files and download helpers remain in the compl
 
 ## Native Build Contract
 
-The supported profile is ARM64, x64 and RV64, with static mlibc and 23 BusyBox applets: `ash`, `sh`, `ls`, `cat`, `mkdir`, `cp`, `mv`, `rm`, `grep`, `wc`, `head`, `cut`, `sort`, `uniq`, `tr`, `tee`, `cmp`, `basename`, `dirname`, `rmdir`, `uname`, `kill` and restricted `find`. `find` supports name/path/type/size filters, depth bounds, Boolean expressions and NUL-delimited output; time filters, execution and deletion are disabled. `sed` is not integrated. Uncompressed verbose command help is enabled.
+The [Moss mlibc adapter](../third_party/mlibc/sysdeps/moss/sysdeps.cpp) passes file status changes through
+`F_SETFL`. Both `pipe` and `pipe2` use the two-int copyout in
+[ADR-0037](adr/0037-publish-pipe-flags-with-descriptors.md) so a failed user copy rolls back the pair.
+The [mlibc wrappers](../third_party/mlibc/options/posix/generic/unistd.cpp) pass zero flags for `pipe` and
+the caller's flags for `pipe2` to `SYS_PIPE2`. The [kernel VFS](../src/vfs/src/vfs_syscall.cpp) accepts
+`O_NONBLOCK` and `O_CLOEXEC` separately or together, applies them to both ends and rejects other pipe flags
+with `EINVAL`. `F_SETFL` updates `O_APPEND` and `O_NONBLOCK` on the shared open file description.
+`F_SETFD` controls `FD_CLOEXEC` per descriptor.
+
+The `setuid`, `setgid`, `seteuid` and `setegid` adapters use the production syscall slots in
+[ADR-0038](adr/0038-keep-posix-credentials-in-process.md). The kernel retains the saved IDs across effective-only changes.
+`access` calls `SYS_ACCESS` to check path permissions using the caller's real user and group IDs.
+`faccessat` requires zero flags and either an absolute path or `AT_FDCWD`. It delegates these checks to
+`access` and returns `ENOSYS` for other requests.
+
+[Ordinary process groups](adr/0056-control-ordinary-process-groups-in-the-kernel.md) use
+`SYS_SETPGID` (slot 188) for both arguments. Slot 26 keeps its zero-argument behavior.
+Callers with a managed session send the existing Process Service request. Under
+[ADR-0057](adr/0057-observe-committed-exec-through-domain-inspection.md), the adapter translates
+`MOSS_PROCESS_CHILD_EXECUTED` to `EACCES` and retains `EPERM` for session restrictions.
+
+Under [ADR-0049](adr/0049-include-supplementary-groups-in-access-checks.md), `getgroups` uses
+`SYS_GETGROUPS` (slot 186) and `setgroups` uses `SYS_SETGROUPS` (slot 187). The list starts empty and holds
+up to eight 32-bit group IDs (`NGROUPS_MAX`). It preserves order and duplicates. The kernel never adds the
+primary group implicitly. `getgroups(0, NULL)` returns the count. A short nonzero buffer fails with `EINVAL`
+before any copy. Replacing the list or clearing it with `setgroups(0, NULL)` requires effective UID zero
+(`EPERM` otherwise). An oversized list or the reserved all-ones ID yields `EINVAL`. A failed update leaves
+the list intact. Fork and native spawn copy the list. Ordinary `exec` and primary ID changes preserve it.
+
+VFS includes supplementary groups alongside real IDs for `access` and effective IDs for other path operations.
+At each directory and at the target, VFS selects owner bits first, then group bits for any matching group,
+then other bits. New files take the creator's primary group.
+
+The [ramfs resize contract](adr/0053-resize-mutable-ramfs-files.md) uses slots 54 and 55
+for `truncate` and `ftruncate`. The first checks the path with effective credentials.
+The second uses a writable open description, including after unlink. Both keep file offsets,
+zero newly visible bytes and preserve contents on allocation failure. BusyBox redirection
+uses the same resize operation through `O_TRUNC`.
+
+The `mmap` adapter forwards all six arguments to the [kernel](../src/kernel/src/memory_mapping.cpp).
+Private file mappings require readable regular files and a page-aligned nonnegative offset.
+[Archive mappings](adr/0052-map-private-initramfs-files.md) borrow reserved bytes.
+[Mutable private mappings](adr/0055-snapshot-private-ramfs-mappings.md) snapshot the selected
+range at admission. A private write changes only the caller's copy. The last page is zero-filled
+past EOF. Accessing [a whole page past EOF](adr/0058-fault-on-whole-pages-past-end-of-file.md)
+raises `SIGBUS` if the mapping permits the access. Shared archive mappings and devices yield
+`ENODEV`. A private snapshot survives file resize, unlink and descriptor reuse.
+
+[Shared ramfs mappings](adr/0054-share-ramfs-pages-with-mappings.md) require a readable
+description. A read-only descriptor also limits later `mprotect` requests. The mlibc
+`shm_open` and `shm_unlink` wrappers use the volatile `/dev/shm` mount. Moss preserves
+`O_CLOEXEC` and `O_NONBLOCK`. Its open adapter consumes `O_NOFOLLOW` because the VFS
+has no symbolic links. [Live shared mappings](adr/0059-resize-the-final-shared-ramfs-page-in-place.md) allow size changes
+within the final page. Changes to the page count return `EBUSY`. Unlink and
+name reuse leave the original mapping intact.
+
+Anonymous mappings require fd `-1` and offset zero.
+The kernel accepts `MAP_PRIVATE | MAP_ANONYMOUS` or
+`MAP_SHARED | MAP_ANONYMOUS` through `SYS_MMAP` and rejects `PROT_EXEC` with `EACCES`. For shared mappings it
+allocates and zeroes an unnamed set of shared frames up front. Parent and child share those pages
+across `fork`, including pages first touched after the fork. `munmap` uses `SYS_MUNMAP` and can remove part of
+any mapping. [Sparse requests](adr/0047-ignore-holes-when-unmapping-anonymous-memory.md) skip
+unmapped pages inside a valid user interval.
+
+The `VmProtect` adapter forwards `mprotect(address, length, prot)` to `SYS_MPROTECT` (slot 62).
+The [mlibc wrapper](../third_party/mlibc/options/posix/generic/sys-mman.cpp) returns zero on success
+or `-1` with `errno` set on failure.
+[ADR-0050](adr/0050-change-anonymous-mapping-permissions.md) requires a page-aligned start and rounds a
+positive length up to whole pages. Private and shared anonymous mappings allow `PROT_NONE`, `PROT_READ`
+and `PROT_WRITE`. Write implies read. Invalid ranges or unknown flags yield `EINVAL`. Holes and allocation
+failures yield `ENOMEM`. `PROT_EXEC`, non-`mmap` regions and requests exceeding a Memory Object alias's
+original permissions yield `EACCES`. A failed request leaves the whole range unchanged.
+
+`PROT_NONE` preserves resident pages without faulting in absent pages. Restoring write access after
+`fork` preserves copy-on-write for private pages and sharing for shared pages.
+
+The static profile enables `__MLIBC_MADVISE_OPTION` in the public
+[`sys/mman.h`](../third_party/mlibc/options/posix/include/sys/mman.h) and its generic wrapper.
+With `_DEFAULT_SOURCE`, [`MADV_DONTNEED`](adr/0051-discard-private-anonymous-pages.md)
+uses slot 67 to discard private anonymous pages. The next access receives zeroes.
+Other advice, shared objects and file mappings return `EINVAL`. Gaps return `ENOMEM`.
+`posix_madvise` remains separate and cannot discard private data.
+
+The [group checks](../moss-todo.md#3122-supplementary-groups-and-production-recovery-2026-12-30)
+and [anonymous protection checks](../moss-todo.md#3123-anonymous-mapping-permissions-2026-12-30)
+passed on QEMU. Physical Raspberry Pi 3B+ acceptance remains open.
+
+On managed fork the parent retries a transient `EAGAIN` from child attachment with the same
+reservation and domain. Retries are bounded. A failed attachment retains the existing cleanup
+path. The [host test](../scripts/tests/test_userspace_build.py) injects the transient error.
+
+ARM64, x64 and RV64 use static mlibc. The [BusyBox configuration](../third_party/busybox/moss.config) and
+[CMake source list](../third_party/busybox/moss-sources.cmake) select 28 BusyBox applets including both shell names
+(`ash` and `sh`), `basename`, `cat`, `cmp`, `cp`, `cut`, `dirname`, `find`, `free`, `grep`, `head`, `kill`, `ls`,
+`mkdir`, `mv`, `nproc`, `ps`, `rm`, `rmdir`, `sleep`, `sort`, `tee`, `top`, `tr`, `uname`, `uniq` and `wc`.
+Ash supplies `echo`, `printf` and `test` as builtins. `find` supports name, path, type and size filters, depth
+bounds, Boolean expressions and NUL-delimited output. Time filters, execution, deletion and the `sed` applet
+are disabled. Verbose command help is uncompressed.
+
+`nproc` counts CPUs in the caller's affinity mask. `nproc --all` uses `sysconf(_SC_NPROCESSORS_CONF)`.
+The mlibc `sysconf` CPU and page counts and the `sysinfo` memory figures used by `free` come from `SYS_SYSTEM_INFO`.
+`ps` and `top` use the [Moss monitoring adapters](../src/abi/include/moss/monitor.h) to query the Process Service
+for process data. `top` also reads system counters and console input through these adapters. `sleep` uses
+the mlibc adapter for `SYS_NANOSLEEP`.
 
 The production initramfs contains `/init.elf`, `/code-authority-service.elf`, `/file-service.elf`, `/namespace-service.elf`, `/process-service.elf`, `/pipe-service.elf`, `/console-service.elf`, `/moss-file.elf`, `/moss-process.elf`, `/moss-domain.elf` and `/busybox.elf`. The embedded init trampoline starts `/init.elf`, which launches the capability-backed services and supervises interactive ash with `PATH=/`. `/moss-file.elf` opens `/scratch` through the namespace service and reads or writes through the returned file endpoint, independently of the kernel VFS. The Code Authority Service receives only delegated approval rights and requests from the supervisor; executable policy for ordinary programs remains pending. The validation initramfs instead provides `/validation.elf`, including the signal regression cases, which the same trampoline selects first. Standalone shell applet lookup re-executes `/busybox.elf`, so selected commands and `sh` work without applet symlinks or `/proc/self/exe`. Job control and a terminal line editor remain disabled. RV64 uses `rv64imac/lp64`; builtins supply compiler-generated arithmetic helpers, including the soft-float helpers needed by mlibc. There is no dynamic linker or Linux binary-compatibility promise.
 
-The namespace service resolves flat root names and delegates per-file SEND authority; an unknown path fails lookup. The initial supervisor receives a read-only Memory Object containing the raw boot archive and passes reduced authority to the file service. That service parses the archive and publishes its regular root files as read-only File Objects, rejecting writable path opens before returning authority, while retaining a separate limit of 16 volatile files and 64 KiB of mutable content. The Loader probe image is seeded from a boot File Object instead of the kernel VFS. Positional reads and writes still transfer one-page Memory Objects with attenuated mapping rights, although Memory Objects can span multiple pages. Restarting the namespace service preserves file objects; restarting the file service reloads boot files and loses volatile contents. The supervisor restarts dependent services and shell with new endpoint capabilities when either service dies. Kernel VFS still loads ordinary executables and handles BusyBox file operations. A general namespace, larger service transfers and POSIX file compatibility remain to be migrated.
+The namespace service resolves flat root names and delegates per-file SEND authority. Lookup of a missing name
+fails unless the client requests creation. The supervisor passes the file service read-only access to the boot
+archive through a Memory Object. The [file service](../src/userspace/moss_file_service.c) enforces separate
+[protocol limits](../src/userspace/moss_file_protocol.h) for boot files and volatile storage.
 
-The checked-in mlibc source/header lists were derived once from the pinned static profile; the BusyBox list and fully resolved configuration were taken from the same previously validated profile on all three architectures. Builds do not regenerate these lists from Meson or Kbuild. Enabling an additional libc option or applet requires deliberately updating the profile, selected sources, generated-header dependencies and runtime coverage together. Arbitrary BusyBox `.config` files are not supported.
+- Up to 64 read-only regular files map directly into the boot archive. Writable opens fail.
+- The 16 volatile File Object slots include `/scratch`, unlisted objects and sealed snapshots. A snapshot of
+  a boot file uses a slot but shares the archive bytes.
+- The 16 MiB content budget covers all volatile files. The service charges each file's allocated capacity
+  in 4 KiB pages. Boot archive bytes consume none of this budget. Each positional read or write transfers
+  at most one 4 KiB page through a Memory Object with restricted mapping rights.
+
+The Loader self-test uses snapshots of boot File Objects for its probes. Restarting the namespace service
+preserves file objects. Restarting the file service reloads boot files and loses volatile contents. The
+supervisor restarts dependent services and the shell with new endpoint capabilities after either failure.
+Ordinary executable loading and BusyBox file operations use the kernel VFS under
+[ADR-0036](adr/0036-develop-a-general-purpose-hybrid-kernel.md).
+
+The checked-in [mlibc source and header lists](../third_party/mlibc/moss-sources.cmake) derive from the
+pinned static profile. Builds do not regenerate the mlibc or BusyBox source lists from Meson or Kbuild.
+Enabling an additional libc option or applet requires updating the profile, selected sources, generated-header
+dependencies and runtime coverage together. Arbitrary BusyBox `.config` files are unsupported.
 
 mlibc headers and configuration are generated/copied into the build sysroot. Its math, regex and static-runtime objects feed `libc.a`. Two host-native BusyBox generators produce the applet and usage tables using the upstream generation code. BusyBox and the libc probe link real CMake libraries, then produce the existing stripped validation ELF paths. All generated files stay in the build tree; compiler dependency files drive rebuilds after direct edits to vendored source.
 

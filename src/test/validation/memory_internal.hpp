@@ -5,6 +5,8 @@
 namespace moss::test::validation {
 constexpr usize page_size = moss::kernel::PAGE_SIZE;
 
+void observe_io_page(PhysAddr root, VirtAddr address, bool write) noexcept;
+
 // Inspect the real kernel/user tables without exposing kernel pointers to EL0.
 struct KernelPermissions {
   // Four-level tables start at VA bit 39; Sv39 uses bit 30. Each 512-entry

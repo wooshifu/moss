@@ -36,7 +36,16 @@ namespace bench = moss::bench;
 namespace moss::test::validation {
 long FileReferences::peer() {
   peer_cpu = arch::get_current_cpu_id();
+  auto proc = process::current_process();
+  native_table = proc ? static_cast<vfs::FdTable *>(proc->fd_table()) : nullptr;
   __atomic_store_n(&arrived, 1U, __ATOMIC_RELEASE);
+  wait_for_phase(offset_phase, 1);
+  shared_read_result = vfs::syscall::do_read(native_table, shared_read_fd, vfs::OutputBuffer::kernel(&shared_byte, 1));
+  __atomic_store_n(&offset_phase, 2U, __ATOMIC_RELEASE);
+  wait_for_phase(offset_phase, 3);
+  auto output = vfs::OutputBuffer::user(reinterpret_cast<u64>(&shared_byte), 1, copy_after_reuse);
+  shared_read_result = vfs::syscall::do_read(native_table, shared_read_fd, output);
+  __atomic_store_n(&offset_phase, 6U, __ATOMIC_RELEASE);
   for (u32 cycle = 0; cycle < cycles; ++cycle) {
     const u32 start = 2 * cycle + 1;
     wait_for_phase(phase, start);
@@ -46,6 +55,13 @@ long FileReferences::peer() {
     copy->close_all();
     delete copy;
     __atomic_store_n(&arrived, start + 2, __ATOMIC_RELEASE);
+  }
+  for (u32 round = 1; round <= pipe_rounds; ++round) {
+    if (!wait_for_pressure(pipe_round, round)) {
+      return 0;
+    }
+    race_pipe(writers[1], round);
+    __atomic_store_n(&peer_done, round, __ATOMIC_RELEASE);
   }
   wait_for_phase(phase, 2 * cycles + 1);
   writers[1].close_all();
@@ -78,9 +94,9 @@ long FileReferences::peer() {
   shared_pipe_result = vfs::syscall::do_pipe(&reader, shared_pipe_fds);
   __atomic_store_n(&arrived, 2 * cycles + 14, __ATOMIC_RELEASE);
   wait_for_phase(phase, 2 * cycles + 14);
-  auto proc = process::current_process();
-  require(proc && proc->fd_table());
-  native_table = static_cast<vfs::FdTable *>(proc->fd_table());
+  shared_pipe_result = vfs::syscall::do_pipe(
+      &reader, vfs::OutputBuffer::kernel(shared_pipe_fds, sizeof(shared_pipe_fds)), vfs::O_CLOEXEC | vfs::O_NONBLOCK);
+  __atomic_store_n(&flagged_phase, 5U, __ATOMIC_RELEASE);
   __atomic_store_n(&arrived, 2 * cycles + 15, __ATOMIC_RELEASE);
   wait_for_phase(phase, 2 * cycles + 15);
   return 2; // Continue through the real userspace pipe syscall, not a mock.
@@ -109,6 +125,160 @@ bool FileReferences::dup_peer() {
 
 FileReferences *file_references = nullptr;
 
+bool FileReferences::wait_for_pressure(const u32 &progress, u32 milestone) {
+  const auto timeout = hal::timer::frequency(); // One second per acknowledgement.
+  const auto start = hal::timer::read_counter();
+  while (__atomic_load_n(&progress, __ATOMIC_ACQUIRE) < milestone) {
+    if (hal::timer::read_counter() - start >= timeout) {
+      logging::klog::error("File ownership stalled at milestone {}", milestone);
+      return false;
+    }
+    arch::cpu_yield();
+  }
+  return true;
+}
+
+void FileReferences::race_pipe(Writer &writer, u32 round) {
+  // Keep the last PipeState allocated and both FDs unpublished until the other syscall rolls back.
+  auto held_copy = [](u64 destination, const void *source, usize count) noexcept -> usize {
+    auto &fixture = *file_references;
+    const auto current = __atomic_load_n(&fixture.pipe_round, __ATOMIC_ACQUIRE);
+    if (!wait_for_pressure(fixture.pipe_failed, current)) {
+      return count;
+    }
+    __builtin_memcpy(reinterpret_cast<void *>(destination), source, count);
+    return 0;
+  };
+  writer.pipe_fds[0] = -37;
+  writer.pipe_fds[1] = -73;
+  auto output = vfs::OutputBuffer::user(reinterpret_cast<u64>(writer.pipe_fds), sizeof(writer.pipe_fds), held_copy);
+  // A leaked writer must fail the EOF check without putting the owner to sleep.
+  writer.pipe_result = vfs::syscall::do_pipe(&writer.table, output, vfs::O_NONBLOCK);
+  if (writer.pipe_result == -static_cast<long>(vfs::VfsError::NoMemory)) {
+    __atomic_store_n(&pipe_failed, round, __ATOMIC_RELEASE);
+  }
+}
+
+usize FileReferences::copy_first(u64 destination, const void *source, usize count) noexcept {
+  auto &fixture = *file_references;
+  auto shared = fixture.native_table->acquire_file(fixture.shared_read_fd);
+  // Two inherited descriptors, CPU0's read and this probe. Let CPU1 pin the
+  // same File before ramfs commits CPU0's offset; do not wait for its read to finish.
+  if (count != 2 || !shared || shared->ref_count.load() != 4) {
+    return count;
+  }
+  __atomic_store_n(&fixture.offset_phase, 1U, __ATOMIC_RELEASE);
+  while (shared->ref_count.load() != 5) {
+    if (__atomic_load_n(&fixture.offset_phase, __ATOMIC_ACQUIRE) == 2) {
+      return count;
+    }
+    arch::cpu_yield();
+  }
+  // A short copy advances the shared position by one, despite the two-byte request.
+  __builtin_memcpy(reinterpret_cast<void *>(destination), source, 1);
+  return count - 1;
+}
+
+usize FileReferences::copy_after_reuse(u64 destination, const void *source, usize count) noexcept {
+  auto &fixture = *file_references;
+  __atomic_store_n(&fixture.offset_phase, 4U, __ATOMIC_RELEASE);
+  wait_for_phase(fixture.offset_phase, 5);
+  __builtin_memcpy(reinterpret_cast<void *>(destination), source, count);
+  return 0;
+}
+
+// The four dup variants use milestones 18 through 29 after the clone cycles.
+static constexpr u32 console_phase = 2 * FileReferences::cycles + 30;
+static constexpr u32 native_copyout = console_phase + 1;
+static constexpr u32 native_published = native_copyout + 1;
+static constexpr u32 native_returned = native_published + 1;
+
+static usize copy_after_writer_blocks(void *target, u64 source, usize count) noexcept {
+  auto &fixture = *file_references;
+  auto *peer = fixture.peer_thread;
+  // CPU0 owns the console here. Wait for CPU1's saved continuation before releasing it.
+  const auto timeout = hal::timer::frequency();
+  const auto start = hal::timer::read_counter();
+  __atomic_store_n(&fixture.phase, console_phase, __ATOMIC_RELEASE);
+  for (;;) {
+    {
+      containers::LockGuard<containers::IrqSpinLock> guard(peer->sleep_lock);
+      if (peer->state == process::ProcessState::Sleeping && peer->sleep_handoff.load() == 0 && peer->wake_cpu == 1) {
+        break;
+      }
+    }
+    const bool returned = __atomic_load_n(&fixture.arrived, __ATOMIC_ACQUIRE) >= console_phase;
+    if (returned || hal::timer::read_counter() - start >= timeout) {
+      logging::klog::error("CPU1 console writer failed to block, returned early={}", returned);
+      return count;
+    }
+    arch::cpu_yield();
+  }
+  // The sleeping write must keep its own File alive after losing the descriptor.
+  FileReferences::require(ut::eq(fixture.reader.close_fd(fixture.shared_write_fd), 0L));
+  FileReferences::require(ut::eq(vfs::file_pool_usage(), fixture.before_fork.files + 2U));
+  __builtin_memcpy(target, reinterpret_cast<const void *>(source), count);
+  return 0;
+}
+
+static void console_writer_handoff() {
+  auto &fixture = *file_references;
+  const long owner_fd = vfs::syscall::do_open(&fixture.reader, "/dev/console", vfs::O_WRONLY, 0);
+  fixture.shared_write_fd = vfs::syscall::do_open(&fixture.reader, "/dev/console", vfs::O_WRONLY, 0);
+  FileReferences::require(owner_fd >= 0 && fixture.shared_write_fd >= 0 && owner_fd != fixture.shared_write_fd);
+  auto input = vfs::InputBuffer::user(reinterpret_cast<u64>("\n"), 1, copy_after_writer_blocks);
+  FileReferences::require(ut::eq(vfs::syscall::do_write(&fixture.reader, owner_fd, input), 1L));
+  const auto timeout = hal::timer::frequency();
+  const auto start = hal::timer::read_counter();
+  while (__atomic_load_n(&fixture.arrived, __ATOMIC_ACQUIRE) < console_phase) {
+    if (hal::timer::read_counter() - start >= timeout) {
+      logging::klog::error("CPU1 console writer stalled after CPU0 released the console");
+      FileReferences::require(false);
+    }
+    arch::cpu_yield();
+  }
+  FileReferences::require(ut::eq(fixture.shared_write_result, 1L));
+  FileReferences::require(ut::eq(fixture.reader.close_fd(owner_fd), 0L));
+  FileReferences::require(vfs::pool_usage() == fixture.before_fork);
+  __atomic_store_n(&fixture.phase, native_copyout, __ATOMIC_RELEASE);
+}
+
+static void native_flagged_pipe() {
+  auto &fixture = *file_references;
+  wait_for_phase(fixture.arrived, native_copyout);
+  FileReferences::require(__atomic_load_n(&fixture.arrived, __ATOMIC_ACQUIRE) == native_copyout);
+  FileReferences::require(fixture.native_fds[0] == 3 && fixture.native_fds[1] == 4);
+  auto &table = *fixture.native_table;
+  auto *before = table.clone();
+  FileReferences::require(before != nullptr);
+  for (const long fd : fixture.native_fds) {
+    FileReferences::require(!table.get_file(fd) && !before->get_file(fd));
+  }
+  __atomic_store_n(&fixture.phase, native_published, __ATOMIC_RELEASE);
+
+  wait_for_phase(fixture.arrived, native_published);
+  FileReferences::require(__atomic_load_n(&fixture.arrived, __ATOMIC_ACQUIRE) == native_published);
+  auto *after = table.clone();
+  FileReferences::require(after != nullptr);
+  for (const long fd : fixture.native_fds) {
+    FileReferences::require(!before->get_file(fd));
+    FileReferences::require(table.get_file(fd) && after->get_file(fd) == table.get_file(fd));
+    FileReferences::require(table.descriptor_flags(fd) == 1 && after->descriptor_flags(fd) == 1);
+    const long status = (fd == fixture.native_fds[0] ? vfs::O_RDONLY : vfs::O_WRONLY) | vfs::O_NONBLOCK;
+    FileReferences::require(vfs::syscall::do_fcntl(&table, fd, 3) == status);
+    FileReferences::require(vfs::syscall::do_fcntl(after, fd, 3) == status);
+  }
+  after->close_on_exec();
+  for (const long fd : fixture.native_fds) {
+    FileReferences::require(!after->get_file(fd) && table.descriptor_flags(fd) == 1);
+  }
+  before->close_all();
+  delete before;
+  after->close_all();
+  delete after;
+  __atomic_store_n(&fixture.phase, native_returned, __ATOMIC_RELEASE);
+}
+
 static void empty_case() {}
 
 void register_vfs_smp_cases() {
@@ -121,6 +291,11 @@ long start_vfs_smp_suite() {
     start_case("shared_references");
     FileReferences::require(g_num_cpus >= 2);
     file_references = new FileReferences();
+    auto proc = process::current_process();
+    FileReferences::require(proc && proc->fd_table());
+    file_references->before_fork = vfs::pool_usage();
+    file_references->shared_read_fd = vfs::syscall::do_open(proc->fd_table(), "/fixture.bin", vfs::O_RDONLY, 0);
+    FileReferences::require(file_references->shared_read_fd >= 0);
     return 3; // Reuse the existing CPU0/CPU1 fork, control and reap protocol.
   }
   return 0;
@@ -139,16 +314,31 @@ long vfs_smp_control(long op, long arg1, long arg2) {
       __atomic_store_n(&file_references->arrived, 2 * FileReferences::cycles + 17, __ATOMIC_RELEASE);
       arch::enable_interrupts();
       wait_for_phase(file_references->phase, 2 * FileReferences::cycles + 17);
-      return file_references->dup_peer();
+      const bool dup_ok = file_references->dup_peer();
+      auto &fixture = *file_references;
+      wait_for_phase(fixture.phase, console_phase);
+      fixture.shared_write_result =
+          vfs::syscall::do_write(&fixture.reader, fixture.shared_write_fd, vfs::InputBuffer::kernel("\n", 1));
+      __atomic_store_n(&fixture.arrived, console_phase, __ATOMIC_RELEASE);
+      wait_for_phase(fixture.phase, native_copyout);
+      return dup_ok && arch::get_current_cpu_id() == 1;
+    }
+    if (op == 7 && arg1 == 2) {
+      // A syscall that skips either hook must wake CPU0 and fail its exact phase check.
+      __atomic_store_n(&file_references->arrived, native_returned, __ATOMIC_RELEASE);
+      return arg2 == 0 && arch::get_current_cpu_id() == 1;
     }
     if (op == 8) {
       FileReferences::require(arg1 && affinity_valid());
       arch::enable_interrupts();
       file_references->owner();
+      console_writer_handoff();
+      native_flagged_pipe();
       return 0;
     }
     if (op == 9) {
       ut::expect(arg1 && affinity_valid());
+      ut::expect(vfs::pool_usage() == file_references->before_fork);
       delete file_references;
       file_references = nullptr;
       end_case();
@@ -159,10 +349,21 @@ long vfs_smp_control(long op, long arg1, long arg2) {
 }
 
 extern "C" void moss_validation_pipe_published(void *table) noexcept {
+  if (file_references && table == file_references->native_table &&
+      __atomic_load_n(&file_references->phase, __ATOMIC_ACQUIRE) == native_published) {
+    __atomic_store_n(&file_references->arrived, native_published, __ATOMIC_RELEASE);
+    wait_for_phase(file_references->phase, native_returned);
+    return;
+  }
   if (!file_references || table != &file_references->reader) {
     return;
   }
   const u32 phase = __atomic_load_n(&file_references->phase, __ATOMIC_ACQUIRE);
+  if (phase == 2 * FileReferences::cycles + 14) {
+    __atomic_store_n(&file_references->flagged_phase, 3U, __ATOMIC_RELEASE);
+    wait_for_phase(file_references->flagged_phase, 4);
+    return;
+  }
   if (phase != 2 * FileReferences::cycles + 9 && phase != 2 * FileReferences::cycles + 12) {
     return;
   }
@@ -171,14 +372,27 @@ extern "C" void moss_validation_pipe_published(void *table) noexcept {
 }
 
 extern "C" void moss_validation_pipe_copyout(void *table, long first, long second) noexcept {
-  if (!file_references || table != file_references->native_table ||
-      __atomic_load_n(&file_references->phase, __ATOMIC_ACQUIRE) != 2 * FileReferences::cycles + 15) {
+  if (file_references && table == &file_references->reader &&
+      __atomic_load_n(&file_references->phase, __ATOMIC_ACQUIRE) == 2 * FileReferences::cycles + 14) {
+    __atomic_store_n(&file_references->flagged_phase, 1U, __ATOMIC_RELEASE);
+    wait_for_phase(file_references->flagged_phase, 2);
+    return;
+  }
+  if (!file_references || table != file_references->native_table) {
+    return;
+  }
+  const u32 phase = __atomic_load_n(&file_references->phase, __ATOMIC_ACQUIRE);
+  if (phase != 2 * FileReferences::cycles + 15 && phase != native_copyout) {
     return;
   }
   file_references->native_fds[0] = first;
   file_references->native_fds[1] = second;
-  __atomic_store_n(&file_references->copyout_ready, 1U, __ATOMIC_RELEASE);
-  wait_for_phase(file_references->phase, 2 * FileReferences::cycles + 16);
+  if (phase == native_copyout) {
+    __atomic_store_n(&file_references->arrived, native_copyout, __ATOMIC_RELEASE);
+  } else {
+    __atomic_store_n(&file_references->copyout_ready, 1U, __ATOMIC_RELEASE);
+  }
+  wait_for_phase(file_references->phase, phase + 1);
 }
 
 extern "C" void moss_validation_dup_selected(void *table) noexcept {

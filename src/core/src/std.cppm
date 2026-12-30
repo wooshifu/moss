@@ -41,7 +41,7 @@ using PageFrame = u64;
 enum class byte : unsigned char {};
 
 // Null pointer and max alignment types
-using nullptr_t = decltype(nullptr);
+using nullptr_t = decltype(nullptr); // NOLINT(modernize-use-nullptr): 内核不依赖提供 std::nullptr_t 的 <cstddef>。
 using max_align_t = long double;
 
 // Unsigned N-bit limits are 2^N - 1; suffixes keep large literals unsigned before

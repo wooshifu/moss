@@ -249,6 +249,19 @@ static SbiResult sbi_hart_start(u64 hartid, u64 start_addr, u64 opaque) noexcept
 
   moss::boot::early_print("=== RISC-V 64 Interrupts and Exceptions Setup ===\n");
 
+  moss::kernel::hal::timer::disable();
+  const auto timer = moss::kernel::hal::timer::prepare_sbi_time(moss::boot::sbi_call);
+  if (!timer) {
+    if (timer.error() == moss::kernel::ErrorCode::NotSupported) {
+      moss::boot::early_print("BOOT ERROR: SBI TIME extension unavailable\n");
+    } else if (timer.error() == moss::kernel::ErrorCode::DeviceError) {
+      moss::boot::early_print("BOOT ERROR: SBI TIME probe failed\n");
+    } else {
+      moss::boot::early_print("BOOT ERROR: SBI TIME set_timer failed\n");
+    }
+    return timer;
+  }
+
   // 1. Set stvec to point to the trap handler (direct mode)
   u64 trap_addr = reinterpret_cast<u64>(&moss::abi::syscall_entry_point);
   asm volatile("csrw stvec, %0" ::"r"(trap_addr));
@@ -377,11 +390,11 @@ void activate_secondary_cpus() noexcept {
 extern "C" [[noreturn]] void riscv64_secondary_entry() noexcept {
   u64 trap = reinterpret_cast<u64>(&moss::abi::syscall_entry_point);
   asm volatile("csrw stvec, %0; csrw sscratch, zero" ::"r"(trap) : "memory");
-  // Enable supervisor software IPIs and timer interrupts on this hart.
-  asm volatile("csrs sie, %0" ::"r"((1ULL << 1) | (1ULL << 5)));
   // 100000 is time-counter ticks, not ns; delay=100000/timebase_frequency s.
   // This initial scheduling compare has no recorded tuning rationale.
   moss::kernel::hal::timer::set_compare(moss::kernel::hal::timer::read_counter() + 100000);
+  // Enable supervisor software IPIs and timer interrupts only after the first successful arm.
+  asm volatile("csrs sie, %0" ::"r"((1ULL << 1) | (1ULL << 5)));
   moss::boot::record_cpu_online();
   moss::kernel::process::secondary_cpu_schedule_loop(moss::kernel::arch::get_current_cpu_id());
 }

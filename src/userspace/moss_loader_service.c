@@ -173,9 +173,14 @@ static int prepare_startup(const struct moss_ipc_message *request, const struct 
 static int plan_elf(size_t size, const struct moss_domain_layout *layout, size_t *page_count, size_t *code_count,
                     uint64_t *entry) {
   if (size < sizeof(Elf64_Ehdr) || layout->page_size != MOSS_MEM_OBJECT_BYTES ||
-      layout->stack_top < layout->stack_size || layout->user_begin >= layout->user_end) {
+      layout->stack_top < layout->stack_size || layout->stack_top > layout->user_end) {
     return 0;
   }
+  const uint64_t stack_bottom = layout->stack_top - layout->stack_size;
+  if (stack_bottom < layout->user_begin || stack_bottom - layout->user_begin < layout->page_size) {
+    return 0;
+  }
+  const uint64_t guard_start = stack_bottom - layout->page_size;
   Elf64_Ehdr header;
   memcpy(&header, file_bytes, sizeof(header));
 #if defined(__x86_64__)
@@ -184,6 +189,10 @@ static int plan_elf(size_t size, const struct moss_domain_layout *layout, size_t
   const unsigned int machine = EM_AARCH64;
 #else
   const unsigned int machine = EM_RISCV;
+  const unsigned int float_abi_mask = 0x6U; // EF_RISCV_FLOAT_ABI excludes the RVC bit.
+  if ((header.e_flags & float_abi_mask) != 0) {
+    return 0;
+  }
 #endif
   if (memcmp(header.e_ident, ELFMAG, SELFMAG) || header.e_ident[EI_CLASS] != ELFCLASS64 ||
       header.e_ident[EI_DATA] != ELFDATA2LSB || header.e_ident[EI_VERSION] != EV_CURRENT ||
@@ -240,7 +249,7 @@ static int plan_elf(size_t size, const struct moss_domain_layout *layout, size_t
     uint64_t page_end = (memory_end + MOSS_MEM_OBJECT_BYTES - 1) & ~(uint64_t)(MOSS_MEM_OBJECT_BYTES - 1);
     uint64_t prefix = segment.p_vaddr - page_start;
     if (page_start < layout->user_begin || page_end > layout->user_end || segment.p_offset < prefix ||
-        overlaps(page_start, page_end, layout->stack_top - layout->stack_size, layout->stack_top) ||
+        overlaps(page_start, page_end, guard_start, layout->stack_top) ||
         overlaps(page_start, page_end, layout->sigreturn_page, layout->sigreturn_page + MOSS_MEM_OBJECT_BYTES) ||
         overlaps(page_start, page_end, layout->heap_start, layout->heap_start + layout->heap_reserve) ||
         (page_end - page_start) / MOSS_MEM_OBJECT_BYTES > LOADER_MAX_PAGES - *page_count) {

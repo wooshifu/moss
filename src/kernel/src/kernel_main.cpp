@@ -292,16 +292,8 @@ void irq_handler_c(void) noexcept {
     return;
   }
 
-  // Non-timer, non-SGI IRQ (e.g. UART SPI 33): dispatch via GIC's
-  // registered interrupt handler table.  ACK + EOI already done above.
-  if (::moss::kernel::interrupts::g_gic) {
-    // Look up the registered handler for this IRQ and call it directly.
-    // We cannot call g_gic->handle_interrupt() because it would do its
-    // own ACK+EOI (already done above).  Instead, look up and invoke.
-    auto desc = ::moss::kernel::interrupts::g_gic->get_interrupt_info(irq);
-    if (static_cast<bool>(desc) && desc->handler != nullptr) {
-      desc->handler(irq, desc->context);
-    }
+  if (auto *controller = ::moss::kernel::interrupts::g_gic) {
+    controller->dispatch_acknowledged(irq);
   }
 }
 
@@ -311,7 +303,8 @@ void irq_handler_c(void) noexcept {
 // bridging the mm ↔ process module boundary without circular imports.
 // ============================================================================
 
-int resolve_current_user_fault(unsigned long long fault_addr, unsigned int access, bool cow_only) noexcept {
+int resolve_current_user_fault(unsigned long long fault_addr, unsigned int access, bool cow_only,
+                               bool from_user) noexcept {
   using namespace moss::kernel;
 
   // The faulting translation belongs to the installed hardware root. Process
@@ -331,9 +324,21 @@ int resolve_current_user_fault(unsigned long long fault_addr, unsigned int acces
   // publication. Returning a raw root/backing from separate lookups could pair
   // different exec generations or allow the image to die during the fault.
   VirtAddr grown_stack = 0;
+  bool past_eof = false;
   const bool resolved = as->resolve_fault(static_cast<VirtAddr>(fault_addr), static_cast<mm::UserFaultAccess>(access),
-                                          cow_only, &grown_stack);
+                                          cow_only, &grown_stack, &past_eof);
   auto *thread = process::current_thread();
+  if (past_eof && from_user) {
+    constexpr auto signo = process::sig::SIGBUS;
+    constexpr auto mask = process::sig::sigmask(signo);
+    // An ignored or blocked synchronous fault cannot retry the same instruction.
+    if (thread && !(thread->signal_mask & mask) && process::send_signal(thread, signo) &&
+        (thread->pending_signals.load() & mask)) {
+      return 1; // The common user-return checkpoint installs the handler or exits.
+    }
+    as.reset();
+    ::moss::abi::bridge::terminate_current_user_process(signo);
+  }
   if (thread && grown_stack != 0) {
     thread->stack_base = grown_stack;
     thread->stack_size = process::user_layout::STACK_TOP - grown_stack;

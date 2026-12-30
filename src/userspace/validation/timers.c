@@ -1,15 +1,16 @@
 #include "validation/internal.h"
 
-// Two milliseconds (2,000,000 ns) is a short nonzero timer workload, not a
-// latency budget; assertions reject early return but allow scheduling overshoot.
-unsigned long timer_relative_sleep(void) {
-  unsigned long before = 0, after = 0, duration = 2000000;
+static unsigned long sleep_at_least(unsigned long duration) {
+  unsigned long before = 0, after = 0, request = duration;
   unsigned long errors = clock_gettime_ns(&before) != 0;
-  errors |= (unsigned long)(nanosleep_ns(&duration) != 0) << 1;
+  errors |= (unsigned long)(nanosleep_ns(&request) != 0) << 1;
   errors |= (unsigned long)(clock_gettime_ns(&after) != 0) << 2;
   errors |= (unsigned long)(after < before || after - before < duration) << 3;
   return errors;
 }
+
+// Two milliseconds is a short workload. Scheduling overshoot is allowed.
+unsigned long timer_relative_sleep(void) { return sleep_at_least(2000000); }
 
 unsigned long timer_absolute_sleep(void) {
   unsigned long now = 0, after = 0;
@@ -49,6 +50,19 @@ unsigned long timer_invalid_arguments(void) {
 static volatile int timer_handler_called;
 static void timer_signal_handler(int signo) { timer_handler_called = signo == SIGUSR1; }
 
+static int resume_with_pending_signal(unsigned long remaining) {
+  const unsigned long mask = 1UL << SIGUSR1;
+  unsigned long previous = 0;
+  if (sigprocmask(SIG_BLOCK, &mask, &previous) != 0) {
+    return 1;
+  }
+  // A second SIGUSR1 must stay pending throughout the retry and arrive on unmask.
+  timer_handler_called = 0;
+  int errors = kill(getpid(), SIGUSR1) != 0 || sleep_at_least(remaining) != 0 || timer_handler_called != 0;
+  errors |= sigprocmask(SIG_SETMASK, &previous, 0) != 0 || timer_handler_called != 1;
+  return errors;
+}
+
 static unsigned long timer_signal_interrupted(unsigned mode) {
   // POSIX sleep calls report EINTR even when the handler requests SA_RESTART.
   struct sigaction_t action = {(unsigned long)timer_signal_handler, 0, SA_RESTART};
@@ -60,6 +74,7 @@ static unsigned long timer_signal_interrupted(unsigned mode) {
   if (pipe(release) != 0) {
     return 1;
   }
+  const unsigned long signal_delay = 1000000; // One millisecond after the observed sleep handoff.
   const long parent = getpid();
   const long child = fork();
   if (child == 0) {
@@ -72,7 +87,8 @@ static unsigned long timer_signal_interrupted(unsigned mode) {
     while ((ready = control(56, parent, mode)) == 0) {
       sched_yield(); // The host case deadline bounds a missing sleep.
     }
-    int errors = ready != 1 || kill(parent, SIGUSR1) != 0;
+    int errors = mode == 0 && ready == 1 && sleep_at_least(signal_delay) != 0;
+    errors |= ready != 1 || kill(parent, SIGUSR1) != 0;
     unsigned char byte = 0;
     errors |= read((int)release[0], &byte, 1) != 1 || byte != 37;
     close((int)release[0]);
@@ -88,7 +104,8 @@ static unsigned long timer_signal_interrupted(unsigned mode) {
   const unsigned long duration = 2000000000UL; // Two seconds leave time for the cross-CPU signal.
   unsigned long remaining = ~0UL;
   unsigned long target = duration;
-  int clock_failed = 0;
+  unsigned long before = 0;
+  int clock_failed = mode == 0 && clock_gettime_ns(&before) != 0;
   if (mode == 2) {
     clock_failed = clock_gettime_ns(&target) != 0;
     if (clock_failed) {
@@ -100,6 +117,17 @@ static unsigned long timer_signal_interrupted(unsigned mode) {
                           : syscall6(SYS_CLOCK_NANOSLEEP, 1, mode == 2, (long)&target, (long)&remaining, 0, 0);
   int errors = clock_failed || result != -4 || timer_handler_called != 1;
   errors |= mode == 2 ? remaining != ~0UL : remaining == 0 || remaining > duration;
+  if (mode == 0 && !errors) {
+    // The child's delay is inside the sleep, and the parent's samples bracket it.
+    unsigned long interrupted = 0;
+    const unsigned long slept = duration - remaining;
+    if (clock_gettime_ns(&interrupted) != 0 || interrupted < before || slept < signal_delay ||
+        slept > interrupted - before) {
+      errors = 2;
+    } else if (resume_with_pending_signal(remaining) != 0) {
+      errors = 4;
+    }
+  }
   const unsigned char byte = 37;
   errors |= write((int)release[1], &byte, 1) != 1;
   close((int)release[1]);
@@ -159,6 +187,9 @@ unsigned long timer_arm_failure_recovery(void) {
   // an already-expired request; controls 28/29 hold/release real timer capacity.
   unsigned long duration = 1000000000, deadline = 0;
   unsigned long errors = syscall2(SYS_NANOSLEEP, (long)&duration, 0) != -12;
+  // A zero-duration retry needs no timer slot even while the queue is full.
+  unsigned long zero = 0;
+  errors |= (unsigned long)(nanosleep_ns(&zero) != 0) << 6;
   errors |= syscall2(SYS_CLOCK_GETTIME, 1, (long)&deadline) != 0;
   deadline += duration;
   errors |= syscall6(SYS_CLOCK_NANOSLEEP, 1, 1, (long)&deadline, 0, 0, 0) != -12;

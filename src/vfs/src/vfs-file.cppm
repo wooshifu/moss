@@ -22,7 +22,7 @@ struct File {
   Inode *inode;          // backing inode
   Dentry *dentry;        // dentry used to open this file
   const FileOps *f_ops;  // cached from inode->file_ops at open time
-  u32 flags;             // O_RDONLY / O_WRONLY / O_RDWR / ...
+  atomic<u32> flags;     // F_SETFL updates are shared across dup and fork.
   i64 pos;               // current file position (lseek)
   void *private_data;    // driver/fs-specific (e.g. PipeState*)
   atomic<u32> ref_count; // owned by the allocator, then descriptors (dup, fork)
@@ -151,7 +151,7 @@ public:
     }
 
     /// Commit two reservations together after fallible work, including copyout.
-    long install_pair(Reservation &second, File *first_file, File *second_file) noexcept {
+    long install_pair(Reservation &second, File *first_file, File *second_file, bool cloexec = false) noexcept {
       if (this == &second || &table_ != &second.table_ || !first_file || !second_file) {
         return -static_cast<long>(VfsError::InvalidArg);
       }
@@ -167,7 +167,7 @@ public:
       second_file->ref();
       table_.fds_[a] = first_file;
       table_.fds_[b] = second_file;
-      table_.cloexec_[a] = table_.cloexec_[b] = false;
+      table_.cloexec_[a] = table_.cloexec_[b] = cloexec;
       table_.reserved_[a] = table_.reserved_[b] = false;
       fd_ = second.fd_ = -static_cast<long>(VfsError::BadFd);
       return 0;
@@ -277,12 +277,8 @@ public:
   /// Returns a new heap-allocated FdTable, or nullptr on OOM.
   [[nodiscard]] FdTable *clone() const noexcept;
 
-  /// Close all open fds (for exit / exec).
-  void close_all() noexcept {
-    for (u32 fd = 0; fd < MAX_FDS; ++fd) {
-      (void)close_fd(fd);
-    }
-  }
+  void close_all() noexcept { close_matching(false); }
+  void close_on_exec() noexcept { close_matching(true); }
 
   long descriptor_flags(long fd) const noexcept {
     containers::LockGuard<containers::IrqSpinLock> guard(lock_);
@@ -300,23 +296,29 @@ public:
     cloexec_[static_cast<u32>(fd)] = flags != 0;
     return 0;
   }
-  void close_on_exec() noexcept {
-    for (u32 fd = 0; fd < MAX_FDS; ++fd) {
+
+private:
+  void close_matching(bool cloexec_only) noexcept {
+    u32 fd = 0;
+    while (fd < MAX_FDS) {
       File *file = nullptr;
       {
         containers::LockGuard<containers::IrqSpinLock> guard(lock_);
-        if (!cloexec_[fd]) {
-          continue;
+        while (fd < MAX_FDS && (!fds_[fd] || (cloexec_only && !cloexec_[fd]))) {
+          ++fd;
+        }
+        if (fd == MAX_FDS) {
+          return;
         }
         file = fds_[fd];
         fds_[fd] = nullptr;
         cloexec_[fd] = false;
+        ++fd;
       }
       release_file(file);
     }
   }
 
-private:
   [[nodiscard]] long find_free_fd(u32 minimum) const noexcept {
     for (u32 fd = minimum; fd < MAX_FDS; ++fd) {
       if (!fds_[fd] && !reserved_[fd]) {

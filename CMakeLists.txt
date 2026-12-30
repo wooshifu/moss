@@ -96,6 +96,11 @@ if(MOSS_COVERAGE)
     add_compile_options(-fprofile-instr-generate -fcoverage-mapping -mllvm --profile-correlate=binary)
 endif()
 
+# Clang 24 的实验性诊断也会标记 UniquePtr::release() 等合法的所有权转移。
+if(CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 24)
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Wno-lifetime-safety-experimental-field-origin-escape>)
+endif()
+
 # === 添加子模块（按依赖顺序）===
 # intrinsics 是零依赖的基础模块，必须最先编译
 add_subdirectory(src/intrinsics)
@@ -106,11 +111,13 @@ add_subdirectory(src/platform)
 add_subdirectory(src/drivers/serial)
 add_subdirectory(src/drivers/irqchip)
 add_subdirectory(src/drivers/timer)
+add_subdirectory(src/drivers/sdhost)
 add_subdirectory(src/hal)
 add_subdirectory(src/fdt)
 add_subdirectory(src/initramfs)
 add_subdirectory(src/containers)
 add_subdirectory(src/mm)
+add_subdirectory(src/drivers/virtio_blk)
 add_subdirectory(src/capability)
 add_subdirectory(src/drivers)
 add_subdirectory(src/interrupts)
@@ -136,6 +143,8 @@ target_link_libraries(
             moss_driver_uart
             moss_driver_irqchip
             moss_driver_timer
+            moss_driver_sdhost
+            moss_driver_virtio_blk
             moss_hal_mmu
             moss_hal_intc
             moss_hal_uart
@@ -245,9 +254,8 @@ if(MOSS_BUILD_TESTS)
     # Routine CTest keeps only guests measured below 5 s. Long production, application, GDB, PVH, benchmark and
     # stability probes are deleted from the default target; their runner CLIs remain available for explicit runs.
     function(moss_add_functional_suite workload)
-        if(workload STREQUAL "fdt" OR workload STREQUAL "irqchip")
-            # These suites replace the live platform/controller snapshot while exercising discovery and MMIO paths; a
-            # single vCPU keeps other CPUs from observing that transient state.
+        if(workload STREQUAL "irqchip")
+            # The IRQ controller fixture still changes live MMIO state.
             set(_suite_cpus --cpus 1)
         else()
             set(_suite_cpus)
@@ -265,6 +273,7 @@ if(MOSS_BUILD_TESTS)
     endfunction()
     set(_short_functional
         drivers
+        storage
         resources
         mm
         mm.permissions
@@ -296,6 +305,9 @@ if(MOSS_BUILD_TESTS)
     if(MOSS_TARGET_ARCH STREQUAL "ARM64" OR MOSS_TARGET_ARCH STREQUAL "X64")
         list(APPEND _short_functional users.console_irq)
     endif()
+    if(MOSS_TARGET_ARCH STREQUAL "ARM64" OR MOSS_TARGET_ARCH STREQUAL "RISCV64")
+        list(APPEND _short_functional storage.virtio)
+    endif()
     if(MOSS_COVERAGE)
         # Coverage starts from the complete functional catalog, not the short routine-test subset, so the reported
         # baseline represents all existing validation suites rather than only the fast smoke set.
@@ -321,9 +333,15 @@ if(MOSS_BUILD_TESTS)
         moss_add_functional_suite(${workload})
     endforeach()
     if(MOSS_COVERAGE)
-        # Coverage suites run the full edge matrix in one guest; the routine
-        # 5 s budget only covers the smoke subset.
-        foreach(workload IN ITEMS syscall_contracts containers internals vfs users.ipc)
+        # Coverage suites run the full edge matrix in one guest; the routine 5 s budget only covers the smoke subset.
+        foreach(
+            workload IN
+            ITEMS syscall_contracts
+                  containers
+                  internals
+                  vfs
+                  users.ipc
+        )
             set_tests_properties(moss-functional-${workload} PROPERTIES TIMEOUT 30)
         endforeach()
     endif()
@@ -360,8 +378,8 @@ if(MOSS_BUILD_TESTS)
                        ${CMAKE_SOURCE_DIR}
         )
         foreach(workload IN ITEMS fdt)
-            add_test(NAME moss-functional-${workload}-raspi3b
-                     COMMAND ${_validation} --machine raspi3b --workload ${workload}
+            add_test(NAME moss-functional-${workload}-raspi3b COMMAND ${_validation} --machine raspi3b --workload
+                                                                      ${workload}
             )
             set_tests_properties(
                 moss-functional-${workload}-raspi3b
@@ -392,12 +410,7 @@ if(MOSS_BUILD_TESTS)
             list(APPEND _coverage_deps moss-functional-${workload})
         endforeach()
         if(MOSS_TARGET_ARCH STREQUAL "ARM64")
-            list(
-                APPEND
-                _coverage_deps
-                moss-functional-internals-gicv3
-                moss-functional-fdt-raspi3b
-            )
+            list(APPEND _coverage_deps moss-functional-internals-gicv3 moss-functional-fdt-raspi3b)
         endif()
         foreach(name IN ITEMS self fail panic timeout)
             list(APPEND _coverage_deps moss-framework-${name})
@@ -408,8 +421,8 @@ if(MOSS_BUILD_TESTS)
         if(MOSS_TARGET_ARCH STREQUAL "ARM64")
             set(_coverage_gate_args)
         else()
-            # Only the ARM64 job is a gate; other architectures publish the
-            # same report without failing on the threshold.
+            # Only the ARM64 job is a gate; other architectures publish the same report without failing on the
+            # threshold.
             set(_coverage_gate_args --no-gate)
         endif()
         add_test(NAME moss-coverage-report COMMAND uv run ${CMAKE_SOURCE_DIR}/scripts/coverage.py --build-dir

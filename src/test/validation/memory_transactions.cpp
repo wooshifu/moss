@@ -35,6 +35,67 @@ namespace bench = moss::bench;
 using moss::test::validation::HeapPressure;
 
 namespace moss::test::validation {
+static void stack_growth(process::AddressSpace &space) {
+  using namespace process;
+  using Access = mm::UserFaultAccess;
+  const VirtAddr top = user_layout::STACK_TOP;
+  const VirtAddr initial = top - user_layout::STACK_SIZE;
+  const VirtAddr limit = top - user_layout::STACK_MAX;
+  const VirtAddr blocker = limit + page_size;
+  const VirtAddr guard = blocker + page_size;
+  constexpr u32 flags = vma_flags::READ | vma_flags::WRITE | vma_flags::DEMAND_ZERO;
+  if (!ut::expect(space.add_vma(initial, top, flags, VmaType::STACK))) {
+    return;
+  }
+  ut::expect(!space.add_vma(initial - page_size, initial, vma_flags::DEMAND_ZERO, VmaType::MMAP));
+
+  VirtAddr grown = top;
+  const auto denied = [&](VirtAddr address, Access access) {
+    grown = top;
+    const auto free_before = mm::PageFrameAllocator::get_memory_stats().free_pages;
+    ut::expect(!space.resolve_fault(address, access, false, &grown));
+    const auto stack = space.find_vma(top - 1);
+    ut::expect(grown == 0 && stack && stack->start_addr == initial && stack->end_addr == top);
+    const auto *pte = mm::PageTableManager::get_user_pte(space.pgd_phys, address);
+    ut::expect((!pte || !pte->is_valid()) && mm::PageFrameAllocator::get_memory_stats().free_pages == free_before);
+  };
+  denied(top, Access::Read);
+  denied(limit - 1, Access::Write);
+  denied(initial - 1, Access::Execute);
+
+  // A nonresident PROT_NONE mapping must block both adjacent growth and a jump across it.
+  if (!ut::expect(space.add_vma(blocker, guard, vma_flags::DEMAND_ZERO, VmaType::MMAP))) {
+    return;
+  }
+  denied(guard + page_size - 1, Access::Write);
+  denied(limit, Access::Read);
+
+  // Leave exactly one guard page, then retry the same lower bound after removing the blocker.
+  ut::expect(space.resolve_fault(guard + page_size, Access::Write, false, &grown) && grown == guard + page_size);
+  ut::expect(!space.add_vma(guard, guard + page_size, flags, VmaType::MMAP));
+  ut::expect(!space.find_vma(guard) && !space.allows_user_access(guard, page_size, vma_flags::READ));
+  const auto *guard_leaf = mm::PageTableManager::get_user_pte(space.pgd_phys, guard);
+  ut::expect(!guard_leaf || !guard_leaf->is_valid());
+  ut::expect(space.remove_vma(blocker, guard));
+  ut::expect(space.resolve_fault(limit, Access::Read, false, &grown) && grown == limit);
+  const auto *leaf = mm::PageTableManager::get_user_pte(space.pgd_phys, limit);
+  if (!ut::expect(leaf && leaf->is_valid() && leaf->is_writable())) {
+    return;
+  }
+  const auto original = *leaf;
+  const auto unmapped = space.unmap_range(limit, top);
+  ut::expect(!unmapped && unmapped.error() == ErrorCode::InvalidArgument);
+  const auto stack = space.find_vma(limit);
+  ut::expect(stack && stack->type == VmaType::STACK && stack->start_addr == limit && stack->end_addr == top);
+  const auto *retained = mm::PageTableManager::get_user_pte(space.pgd_phys, limit);
+  ut::expect(retained && retained->raw == original.raw &&
+             mm::PageFrameAllocator::page_ref_get(original.get_phys_addr()) == 1);
+  ut::expect(!space.add_vma(limit - page_size, limit, flags, VmaType::MMAP));
+  u8 value = 1;
+  ut::expect(space.copy_from_user(&value, limit, sizeof(value)) == 0 && value == 0);
+  ut::expect(space.resolve_fault(top - 1, Access::Write, false, &grown) && grown == 0);
+}
+
 void map_preserves_existing() {
   using Tables = mm::PageTableManager;
   using Pfa = mm::PageFrameAllocator;
@@ -74,8 +135,179 @@ void map_preserves_existing() {
     // even on the old, broken implementation that overwrites the leaf.
     *pte = before;
     ut::expect(mm::free_pages(*replacement, 0).has_value());
+    stack_growth(**space);
   }
   ut::expect(Pfa::get_memory_stats().free_pages == free_before);
+}
+
+static void discard_private_pages(process::AddressSpace &space) {
+  using namespace process;
+  using Tables = mm::PageTableManager;
+  using Pfa = mm::PageFrameAllocator;
+  constexpr VirtAddr base = user_layout::MMAP_BASE;
+  constexpr VirtAddr gap = base + 2 * page_size;
+  constexpr VirtAddr end = gap + 2 * page_size;
+  constexpr VirtAddr addresses[] = {base, base + page_size, gap + page_size};
+  constexpr u32 flags = vma_flags::READ | vma_flags::WRITE | vma_flags::DEMAND_ZERO;
+  constexpr u8 markers[] = {0x31, 0x52, 0x73};
+  mm::PageTableEntry original[3];
+  for (usize i = 0; i < 3; ++i) {
+    const auto address = addresses[i];
+    if (!ut::expect(space.add_vma(address, address + page_size, flags, VmaType::MMAP)) ||
+        !ut::expect(space.copy_to_user(address, &markers[i], 1) == 0)) {
+      return;
+    }
+    const auto *leaf = Tables::get_user_pte(space.pgd_phys, address);
+    if (!ut::expect(leaf && leaf->is_valid())) {
+      return;
+    }
+    original[i] = *leaf;
+  }
+  constexpr VirtAddr cursor = end + page_size;
+  space.mmap_next = cursor;
+  const auto check_layout = [&](u32 second_flags) {
+    ut::expect(space.mmap_next == cursor && space.vmas.size() == 3 && !space.find_vma(gap));
+    for (const auto address : addresses) {
+      const auto vma = space.find_vma(address);
+      const auto expected = address == addresses[1] ? second_flags : flags;
+      ut::expect(vma && vma->type == VmaType::MMAP && vma->start_addr == address &&
+                 vma->end_addr == address + page_size && vma->flags == expected);
+    }
+  };
+
+  const auto free_mapped = Pfa::get_memory_stats().free_pages;
+  const auto rejected = space.discard_range(base, end);
+  ut::expect(!rejected && rejected.error() == ErrorCode::NotFound);
+  check_layout(flags);
+  ut::expect(Pfa::get_memory_stats().free_pages == free_mapped);
+  for (usize i = 0; i < 3; ++i) {
+    const auto *leaf = Tables::get_user_pte(space.pgd_phys, addresses[i]);
+    ut::expect(leaf && leaf->raw == original[i].raw && Pfa::page_ref_get(original[i].get_phys_addr()) == 1);
+    u8 value = 0;
+    ut::expect(space.copy_from_user(&value, addresses[i], 1) == 0 && value == markers[i]);
+  }
+
+  // The neighbor beyond the gap keeps the leaf table alive, so only the two data frames can be freed.
+  if (!ut::expect(space.protect_range(addresses[1], gap, 0).has_value()) ||
+      !ut::expect(Tables::resident_user_pages(space.pgd_phys) == 3) ||
+      !ut::expect(space.discard_range(base, gap).has_value())) {
+    return;
+  }
+  check_layout(vma_flags::DEMAND_ZERO);
+  ut::expect(Pfa::get_memory_stats().free_pages == free_mapped + 2);
+  ut::expect(Tables::resident_user_pages(space.pgd_phys) == 1);
+  for (usize i = 0; i < 2; ++i) {
+    const auto *leaf = Tables::get_user_pte(space.pgd_phys, addresses[i]);
+    ut::expect(leaf && leaf->raw == 0 && Pfa::page_ref_get(original[i].get_phys_addr()) == 0);
+  }
+  u8 value = 0;
+  ut::expect(space.copy_from_user(&value, addresses[2], 1) == 0 && value == markers[2]);
+  ut::expect(space.copy_from_user(&value, base, 1) == 0 && value == 0);
+  ut::expect(Tables::resident_user_pages(space.pgd_phys) == 2);
+  ut::expect(space.protect_range(addresses[1], gap, vma_flags::READ).has_value());
+  value = 1;
+  ut::expect(space.copy_from_user(&value, addresses[1], 1) == 0 && value == 0);
+  ut::expect(Tables::resident_user_pages(space.pgd_phys) == 3);
+  ut::expect(space.unmap_range(base, end).has_value());
+}
+
+static void sparse_private_range(process::AddressSpace &space) {
+  using namespace process;
+  using Tables = mm::PageTableManager;
+  using Pfa = mm::PageFrameAllocator;
+  constexpr VirtAddr base = user_layout::MMAP_BASE;
+  // The sentinel shares the last leaf table and stops below the stack guard even on Sv39.
+  const VirtAddr guard = user_layout::STACK_TOP - user_layout::STACK_MAX - page_size;
+  const VirtAddr end = guard - page_size;
+  constexpr u32 rw = vma_flags::READ | vma_flags::WRITE;
+  constexpr u32 flags = rw | vma_flags::DEMAND_ZERO;
+  constexpr u8 sentinel = 0xA5;
+  const auto root = space.pgd_phys;
+  if (!ut::expect(mm::break_virtual_address(base).pgd_index != mm::break_virtual_address(end - page_size).pgd_index) ||
+      !ut::expect(space.add_vma(base, end, flags, VmaType::MMAP)) ||
+      !ut::expect(space.add_vma(end, guard, flags, VmaType::MMAP)) ||
+      !ut::expect(space.copy_to_user(end, &sentinel, 1) == 0)) {
+    return;
+  }
+  const auto *neighbor = Tables::get_user_pte(root, end);
+  if (!ut::expect(neighbor && neighbor->is_writable())) {
+    return;
+  }
+  const auto original = *neighbor;
+  const auto free_with_sentinel = Pfa::get_memory_stats().free_pages;
+  const auto check_sentinel = [&] {
+    const auto *leaf = Tables::get_user_pte(root, end);
+    ut::expect(leaf && leaf->raw == original.raw && Pfa::page_ref_get(original.get_phys_addr()) == 1);
+    u8 value = 0;
+    ut::expect(space.allows_user_access(end, page_size, rw) && space.copy_from_user(&value, end, 1) == 0 &&
+               value == sentinel);
+  };
+
+  struct Probe {
+    VirtAddr address;
+    u8 marker;
+    PhysAddr frame = 0;
+  };
+  Probe pages[] = {{.address = base, .marker = 0x31},
+                   {.address = base + (1ULL << 30), .marker = 0x52},
+                   {.address = end - page_size, .marker = 0x73}};
+  for (auto &page : pages) {
+    ut::expect(space.copy_to_user(page.address, &page.marker, 1) == 0);
+    const auto *leaf = Tables::get_user_pte(root, page.address);
+    if (!ut::expect(leaf && leaf->is_writable())) {
+      return;
+    }
+    page.frame = leaf->get_phys_addr();
+  }
+
+  // Restore retained PROT_NONE leaves once, then discard them while inaccessible.
+  constexpr u32 protections[] = {0, vma_flags::READ, 0};
+  for (const auto access : protections) {
+    ut::expect(space.protect_range(base, end, access).has_value());
+    ut::expect(Tables::resident_user_pages(root) == 4);
+    for (const auto &page : pages) {
+      const auto *leaf = Tables::get_user_pte(root, page.address);
+      ut::expect(leaf && leaf->is_valid() == (access != 0) && !leaf->is_writable() &&
+                 leaf->get_phys_addr() == page.frame && Pfa::page_ref_get(page.frame) == 1);
+      ut::expect(space.copy_to_user(page.address, &page.marker, 1) == 1);
+      u8 value = 0;
+      if (access == 0) {
+        ut::expect(space.copy_from_user(&value, page.address, 1) == 1);
+      } else {
+        ut::expect(space.copy_from_user(&value, page.address, 1) == 0 && value == page.marker);
+      }
+    }
+    check_sentinel();
+  }
+
+  const auto check_released = [&] {
+    for (const auto &page : pages) {
+      const auto *leaf = Tables::get_user_pte(root, page.address);
+      ut::expect((!leaf || leaf->raw == 0) && Pfa::page_ref_get(page.frame) == 0);
+    }
+    ut::expect(Tables::resident_user_pages(root) == 1 && Pfa::get_memory_stats().free_pages == free_with_sentinel);
+    check_sentinel();
+  };
+  ut::expect(space.discard_range(base, end).has_value());
+  check_released();
+  const auto vma = space.find_vma(base);
+  ut::expect(vma && vma->start_addr == base && vma->end_addr == end && vma->flags == vma_flags::DEMAND_ZERO);
+  ut::expect(space.protect_range(base, end, rw).has_value());
+  check_released();
+  for (auto &page : pages) {
+    u8 value = page.marker;
+    ut::expect(space.copy_from_user(&value, page.address, 1) == 0 && value == 0);
+    const auto *leaf = Tables::get_user_pte(root, page.address);
+    if (!ut::expect(leaf && leaf->is_writable() && Pfa::page_ref_get(leaf->get_phys_addr()) == 1)) {
+      return;
+    }
+    page.frame = leaf->get_phys_addr();
+  }
+  ut::expect(space.unmap_range(base, end).has_value());
+  ut::expect(space.vmas.size() == 1 && !space.find_vma(base));
+  check_released();
+  ut::expect(space.unmap_range(end, guard).has_value());
+  ut::expect(Pfa::page_ref_get(original.get_phys_addr()) == 0 && Tables::resident_user_pages(root) == 0);
 }
 
 void unmap_reclaims_tables() {
@@ -122,6 +354,38 @@ void unmap_reclaims_tables() {
     Tables::unmap_user_page(root, base + offset); // Repeated unmap is harmless.
     if (!ut::expect(Pfa::get_memory_stats().free_pages == baseline)) {
       return;
+    }
+  }
+  discard_private_pages(**space);
+  ut::expect(Pfa::get_memory_stats().free_pages == baseline);
+  sparse_private_range(**space);
+  ut::expect(Pfa::get_memory_stats().free_pages == baseline);
+}
+
+void pte_ppn_roundtrip() {
+  // Detached descriptors span the architectural address field, not installed RAM.
+#if defined(MOSS_ARCH_RISCV64)
+  constexpr unsigned ppn_shift = 10; // Both Sv39 and Sv48 use PTE[53:10].
+  constexpr unsigned pa_bits = 56;
+#else
+  constexpr unsigned ppn_shift = 12;
+  constexpr unsigned pa_bits = arch::is_x64 ? 52 : 48;
+#endif
+  constexpr PhysAddr limit = 1ULL << pa_bits;
+  constexpr PhysAddr addresses[] = {0,          page_size,         (1ULL << 32) - page_size,
+                                    1ULL << 32, limit - page_size, (limit >> 1) | 0x12345000};
+  constexpr u64 permissions[] = {mm::page_perms::USER_RO | mm::page_attr::SW_COW,
+                                 mm::page_perms::USER_RW | mm::page_attr::SW_SHARED};
+  mm::PageTableEntry entry;
+  for (const auto pa : addresses) {
+    const u64 raw_ppn = mm::addr_to_page(pa) << ppn_shift;
+    for (const auto attrs : permissions) {
+      const u64 flags = attrs | (arch::is_arm64 ? mm::page_attr::TABLE : 0);
+      entry.set_page(pa, attrs);
+      ut::expect((entry.raw & hal::mmu::PTE_ADDR_MASK) == raw_ppn);
+      ut::expect((entry.raw & ~hal::mmu::PTE_ADDR_MASK) == flags);
+      ut::expect(entry.get_phys_addr() == pa);
+      ut::expect(mm::PageTableEntry{raw_ppn | flags}.get_phys_addr() == pa);
     }
   }
 }
@@ -296,6 +560,28 @@ void clone_allocation_rollback() {
       originals[i] = *Tables::get_user_pte(parent_root, addresses[i]);
       *reinterpret_cast<u64 *>(phys_to_virt(*page)) = 0xc0ffeeULL + i;
     }
+    // Straddle a table boundary so the second page still needs a new table after fork.
+    constexpr VirtAddr lazy = process::user_layout::MMAP_BASE;
+    constexpr VirtAddr shared = lazy - page_size;
+    constexpr u32 rw = process::vma_flags::READ | process::vma_flags::WRITE;
+    auto memory = mm::SharedPages::create(3 * page_size);
+    if (!ut::expect(static_cast<bool>(memory))) {
+      return;
+    }
+    const auto prefix = memory->pages()[0];
+    const auto first = memory->pages()[1];
+    const auto second = memory->pages()[2];
+    if (!ut::expect((*parent)->add_vma(shared, lazy + page_size, rw, process::VmaType::MMAP, nullptr, 0, 0, memory,
+                                       memory->pages() + 1, 2)) ||
+        !ut::expect((*parent)->resolve_fault(shared, mm::UserFaultAccess::Write, false))) {
+      return;
+    }
+    const auto check_shared = [](PhysAddr root, VirtAddr address, PhysAddr frame) {
+      const auto *pte = Tables::get_user_pte(root, address);
+      ut::expect(pte && pte->is_valid() && pte->is_shared() && pte->is_writable() && !pte->is_cow() &&
+                 pte->get_phys_addr() == frame);
+    };
+    check_shared(parent_root, shared, first);
     auto recreate_child = [&]() {
       Tables::free_user_page_tables((*child)->pgd_phys);
       (*child)->pgd_phys = 0;
@@ -334,6 +620,9 @@ void clone_allocation_rollback() {
       ut::expect(Pfa::get_memory_stats().free_pages == budget);
       ut::expect(page_table_hash(child_root) == root_hash);
       ut::expect(!mixed_pud || page_table_hash(mixed_pud) == pud_hash);
+      check_shared(parent_root, shared, first);
+      ut::expect(memory.use_count() == 2 && Pfa::page_ref_get(prefix) == 1 && Pfa::page_ref_get(first) == 2 &&
+                 Pfa::page_ref_get(second) == 1);
       for (usize i = 0; i < 4; ++i) {
         const auto *pte = Tables::get_user_pte(parent_root, addresses[i]);
         ut::expect(pte && pte->raw == originals[i].raw);
@@ -359,6 +648,31 @@ void clone_allocation_rollback() {
       ut::expect(pte && pte->is_cow() && pte->get_phys_addr() == originals[i].get_phys_addr());
       ut::expect(Pfa::page_ref_get(originals[i].get_phys_addr()) == 2);
     }
+    auto view = (*parent)->find_vma(shared);
+    if (!ut::expect(view && (*child)->add_vma(view->start_addr, view->end_addr, view->flags, view->type, nullptr, 0, 0,
+                                              view->memory_object, view->shared_pages, view->shared_page_count))) {
+      return;
+    }
+    view.reset();
+    const auto child_root = (*child)->pgd_phys;
+    check_shared(parent_root, shared, first);
+    check_shared(child_root, shared, first);
+    ut::expect(!(*child)->resolve_fault(lazy, mm::UserFaultAccess::Write, false));
+    const auto *missing = Tables::get_user_pte(child_root, lazy);
+    ut::expect(!missing || missing->raw == 0);
+    if (!ut::expect(memory.use_count() == 3 && Pfa::page_ref_get(first) == 3 && Pfa::page_ref_get(second) == 1)) {
+      return;
+    }
+
+    // Retiring the parent frees table pages and leaves the child VMA as the only backing owner.
+    memory.reset();
+    (*parent).reset();
+    ut::expect(Pfa::page_ref_get(prefix) == 1 && Pfa::page_ref_get(first) == 2 && Pfa::page_ref_get(second) == 1);
+    ut::expect((*child)->resolve_fault(lazy, mm::UserFaultAccess::Write, false));
+    check_shared(child_root, lazy, second);
+    ut::expect(Pfa::page_ref_get(second) == 2);
+    (*child).reset();
+    ut::expect(Pfa::page_ref_get(prefix) == 0 && Pfa::page_ref_get(first) == 0 && Pfa::page_ref_get(second) == 0);
   }
   ut::expect(Pfa::get_memory_stats().free_pages == free_before);
 }

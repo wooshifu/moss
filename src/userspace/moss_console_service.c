@@ -129,8 +129,8 @@ int main(int argc, char **argv) {
         } else if (reading && (prepared_count || !length)) {
           response.payload[0] = MOSS_CONSOLE_WOULD_BLOCK;
         } else {
-          long mapped =
-              syscall2(SYS_MEM_MAP, (long)request.capability, reading ? MOSS_CAP_MAP_WRITE : MOSS_CAP_MAP_READ);
+          long mapped = syscall3(SYS_MEM_MAP_EXACT, (long)request.capability,
+                                 reading ? MOSS_CAP_MAP_WRITE : MOSS_CAP_MAP_READ, MOSS_MEM_OBJECT_BYTES);
           if (mapped > 0) {
             long transferred = 0;
             if (reading) {

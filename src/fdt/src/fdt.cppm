@@ -47,31 +47,26 @@ using moss::kernel::platform::InterruptControllerInfo;
 using moss::kernel::platform::MAX_MEMORY_REGIONS;
 using moss::kernel::platform::MemoryRegion;
 using moss::kernel::platform::PlatformInfo;
+using moss::kernel::platform::SdHostKind;
 using moss::kernel::platform::UartInfo;
 using moss::kernel::platform::UartKind;
+using moss::kernel::platform::UsbHostInfo;
+using moss::kernel::platform::UsbHostKind;
 inline auto &g_platform_info = moss::kernel::platform::hardware;
 
 /// 解析 DTB blob 并填充 PlatformInfo
 /// @param dtb_ptr 指向内存中 DTB blob 的指针
 /// @return 成功返回 true，失败返回 false
-bool parse_dtb(const void *dtb_ptr) noexcept;
+bool parse_dtb(const void *dtb_ptr, PlatformInfo &platform_info = g_platform_info) noexcept;
 
 /// 获取全局平台信息（只读引用）
 inline auto get_platform_info() noexcept -> const PlatformInfo & { return g_platform_info; }
 
 } // namespace moss::fdt
 
-// ============================================================================
-// Implementation (merged from fdt_parser.cpp)
-// ============================================================================
-
 namespace moss::fdt {
 
-// 全局平台信息实例
-
-// ============================================================================
-// 内部辅助函数
-// ============================================================================
+using moss::kernel::platform::MmioRegion;
 
 /// 读取节点的 #address-cells 和 #size-cells 属性
 // DTB 的一个 cell 固定为 4 字节大端 u32；缺省地址/长度 cell 数由调用方
@@ -115,6 +110,13 @@ static bool enabled(const void *fdt, int node) noexcept {
   return !status || (length == 3 && strncmp(status, "ok", 3) == 0) || (length == 5 && strncmp(status, "okay", 5) == 0);
 }
 
+static bool path_enabled(const void *fdt, int node) noexcept {
+  while (node > 0 && enabled(fdt, node)) {
+    node = fdt_parent_offset(fdt, node);
+  }
+  return node == 0 && enabled(fdt, 0);
+}
+
 static bool property_u32(const void *fdt, int node, const char *name, u32 &value) noexcept {
   int length = 0;
   const auto *data = static_cast<const u8 *>(fdt_getprop(fdt, node, name, &length));
@@ -127,7 +129,7 @@ static bool property_u32(const void *fdt, int node, const char *name, u32 &value
 
 // Translate a bus-relative reg through every ancestor's ranges.
 // An absent ranges is not an identity mapping; an empty ranges is.
-static bool read_reg(const void *fdt, int node, u32 index, u64 &base, u64 &size) noexcept {
+static bool read_reg(const void *fdt, int node, u32 index, u64 &base, u64 &size, bool single = false) noexcept {
   int bus = fdt_parent_offset(fdt, node);
   if (bus < 0) {
     return false;
@@ -140,7 +142,8 @@ static bool read_reg(const void *fdt, int node, u32 index, u64 &base, u64 &size)
     return false;
   }
   u32 stride = (ac + sc) * 4;
-  if (static_cast<u32>(length) % stride || index >= static_cast<u32>(length) / stride) {
+  if ((single && static_cast<u32>(length) != stride) || static_cast<u32>(length) % stride ||
+      index >= static_cast<u32>(length) / stride) {
     return false;
   }
   data += static_cast<usize>(index) * stride;
@@ -190,15 +193,44 @@ static bool read_reg(const void *fdt, int node, u32 index, u64 &base, u64 &size)
   return base < 0x100000000ULL && size <= 0x100000000ULL - base;
 }
 
-static u32 interrupt_number(const void *fdt, int node, u32 index = 0) noexcept {
+static MmioRegion single_mmio(const PlatformInfo &platform_info, const void *fdt, int node, u64 minimum) noexcept {
+  MmioRegion region{};
+  if (!read_reg(fdt, node, 0, region.base_addr, region.size, true) || !region.base_addr || region.base_addr % 4 ||
+      region.size < minimum || region.size % 4 || !platform_info.mmio_available(region)) {
+    return {};
+  }
+  return region;
+}
+
+static void parse_virtio_mmio(const void *fdt, PlatformInfo &platform_info) noexcept {
+  auto &info = platform_info;
+  int node = -1;
+  while (info.virtio_mmio_count < moss::kernel::platform::MAX_VIRTIO_MMIO &&
+         (node = fdt_node_offset_by_compatible(fdt, node, "virtio,mmio")) >= 0) {
+    if (!path_enabled(fdt, node) || fdt_stringlist_count(fdt, node, "compatible") <= 0) {
+      continue;
+    }
+    // Cover the transport registers and both 32-bit halves of block capacity at 0x100.
+    if (const auto region = single_mmio(platform_info, fdt, node, 0x108); region.size) {
+      info.virtio_mmio[info.virtio_mmio_count++] = region;
+    }
+  }
+}
+
+static int interrupt_parent(const void *fdt, int node, bool reject_malformed = false) noexcept {
+  u32 phandle = 0;
+  while (node >= 0 && !property_u32(fdt, node, "interrupt-parent", phandle)) {
+    if (reject_malformed && fdt_getprop(fdt, node, "interrupt-parent", nullptr)) {
+      return -1;
+    }
+    node = fdt_parent_offset(fdt, node);
+  }
+  return fdt_node_offset_by_phandle(fdt, phandle);
+}
+
+static u32 decode_interrupt(const void *fdt, int node, int controller, u32 index) noexcept {
   // 支持 PLIC 单 cell、BCM 两 cell 以及 GIC 三 cell 中断布局。
   // GIC 类型 0=SPI、1=PPI，编号分别相对 INTID 32/16 起算，SGI 占 0..15。
-  int parent_node = node;
-  u32 phandle = 0;
-  while (parent_node >= 0 && !property_u32(fdt, parent_node, "interrupt-parent", phandle)) {
-    parent_node = fdt_parent_offset(fdt, parent_node);
-  }
-  int controller = fdt_node_offset_by_phandle(fdt, phandle);
   u32 cells = 0;
   if (controller < 0 || !property_u32(fdt, controller, "#interrupt-cells", cells) || cells < 1 || cells > 3) {
     return 0;
@@ -237,7 +269,11 @@ static u32 interrupt_number(const void *fdt, int node, u32 index = 0) noexcept {
   return number + (first == 0 ? 32 : 16);
 }
 
-static void parse_timer_and_firmware(const void *fdt) noexcept {
+static u32 interrupt_number(const void *fdt, int node, u32 index = 0) noexcept {
+  return decode_interrupt(fdt, node, interrupt_parent(fdt, node), index);
+}
+
+static void parse_timer_and_firmware(const void *fdt, PlatformInfo &platform_info) noexcept {
   int node = -1;
   while ((node = fdt_next_node(fdt, node, nullptr)) >= 0) {
     if (!enabled(fdt, node)) {
@@ -248,18 +284,17 @@ static void parse_timer_and_firmware(const void *fdt) noexcept {
     if (compatible_match(fdt, node, "arm,armv8-timer") || compatible_match(fdt, node, "arm,armv7-timer")) {
       // ARM timer binding 顺序为 secure/nonsecure physical、virtual、hyp；
       // 索引 2 对应 HAL 使用的 cntv_* 虚拟计时器，不能改成另一条 PPI。
-      g_platform_info.timer_interrupt = interrupt_number(fdt, node, 2); // virtual timer PPI
+      platform_info.timer_interrupt = interrupt_number(fdt, node, 2); // virtual timer PPI
     }
     if (compatible_match(fdt, node, "arm,psci-0.2") || compatible_match(fdt, node, "arm,psci-1.0")) {
       int length = 0;
       const char *method = static_cast<const char *>(fdt_getprop(fdt, node, "method", &length));
-      g_platform_info.psci_smc = method && length == 4 && strncmp(method, "smc", 4) == 0;
-      g_platform_info.psci_valid =
-          g_platform_info.psci_smc || (method && length == 4 && strncmp(method, "hvc", 4) == 0);
+      platform_info.psci_smc = method && length == 4 && strncmp(method, "smc", 4) == 0;
+      platform_info.psci_valid = platform_info.psci_smc || (method && length == 4 && strncmp(method, "hvc", 4) == 0);
     }
   }
 #if defined(MOSS_ARCH_RISCV64)
-  g_platform_info.timer_interrupt = 5; // architectural supervisor timer interrupt
+  platform_info.timer_interrupt = 5; // architectural supervisor timer interrupt
 #endif
 }
 
@@ -268,7 +303,7 @@ static void parse_timer_and_firmware(const void *fdt) noexcept {
 // ============================================================================
 
 /// 解析 /cpus 节点，获取 CPU 数量和 MMU 类型
-static void parse_cpus(const void *fdt) noexcept {
+static void parse_cpus(const void *fdt, PlatformInfo &platform_info) noexcept {
   int cpus_node = fdt_path_offset(fdt, "/cpus");
   if (cpus_node < 0) {
     return;
@@ -278,7 +313,7 @@ static void parse_cpus(const void *fdt) noexcept {
   int timebase_len = 0;
   const auto *timebase = static_cast<const fdt32_t *>(fdt_getprop(fdt, cpus_node, "timebase-frequency", &timebase_len));
   if (timebase && timebase_len == 4) {
-    g_platform_info.timebase_frequency = fdt32_to_cpu(*timebase);
+    platform_info.timebase_frequency = fdt32_to_cpu(*timebase);
   }
   bool mmu_detected = false;
   int node = 0;
@@ -294,17 +329,17 @@ static void parse_cpus(const void *fdt) noexcept {
         // 16 与 BOOT_MAX_CPUS/平台数组容量一致；17 作为超容量哨兵交给
         // 启动层拒绝拓扑，而不把多核机器悄悄截断为 16 核。
         if (count == 16) {
-          g_platform_info.cpu_count = 17; // Fail at the boot contract boundary.
+          platform_info.cpu_count = 17; // Fail at the boot contract boundary.
           return;
         }
         u32 address_cells = 1, size_cells = 0;
         read_cells(fdt, cpus_node, address_cells, size_cells);
         const auto *reg = static_cast<const u8 *>(fdt_getprop(fdt, node, "reg", &len));
         if (!reg || address_cells < 1 || address_cells > 2 || len != static_cast<int>(address_cells * 4)) {
-          g_platform_info.cpu_count = 0;
+          platform_info.cpu_count = 0;
           return;
         }
-        auto &cpu = g_platform_info.cpus[count];
+        auto &cpu = platform_info.cpus[count];
         cpu.hardware_id = read_cells_value(reg, address_cells);
         const char *method = static_cast<const char *>(fdt_getprop(fdt, node, "enable-method", &len));
         if (method && len == 5 && strncmp(method, "psci", 5) == 0) {
@@ -336,11 +371,11 @@ static void parse_cpus(const void *fdt) noexcept {
                   bits = bits * 10 + static_cast<u32>(mmu_type[j] - '0');
                 }
                 if (bits == 39) {
-                  g_platform_info.mmu_levels = 3;
+                  platform_info.mmu_levels = 3;
                 } else if (bits == 48) {
-                  g_platform_info.mmu_levels = 4;
+                  platform_info.mmu_levels = 4;
                 } else if (bits == 57) {
-                  g_platform_info.mmu_levels = 5;
+                  platform_info.mmu_levels = 5;
                 }
                 mmu_detected = true;
                 break;
@@ -352,13 +387,13 @@ static void parse_cpus(const void *fdt) noexcept {
     }
   }
 
-  g_platform_info.cpu_count = count;
+  platform_info.cpu_count = count;
 }
 
 /// 解析 /memory 节点，获取物理内存布局
-static void parse_memory(const void *fdt) noexcept {
+static void parse_memory(const void *fdt, PlatformInfo &platform_info) noexcept {
   int node = 0;
-  auto &info = g_platform_info;
+  auto &info = platform_info;
   fdt_for_each_subnode(node, fdt, 0) {
     int length = 0;
     const auto *type = static_cast<const char *>(fdt_getprop(fdt, node, "device_type", &length));
@@ -399,10 +434,10 @@ static void parse_memory(const void *fdt) noexcept {
 
 /// 解析 UART 设备节点
 /// 支持 ARM PL011 (arm,pl011) 和 NS16550 (ns16550a) 兼容设备
-static void parse_uart(const void *fdt) noexcept {
+static void parse_uart(const void *fdt, PlatformInfo &platform_info) noexcept {
   int node = -1;
-  if (g_platform_info.stdout_path) {
-    const char *path = g_platform_info.stdout_path;
+  if (platform_info.stdout_path) {
+    const char *path = platform_info.stdout_path;
     int length = 0;
     while (path[length] && path[length] != ':') {
       ++length;
@@ -419,7 +454,7 @@ static void parse_uart(const void *fdt) noexcept {
   if (node < 0 || !enabled(fdt, node)) {
     return;
   }
-  auto &uart = g_platform_info.uart;
+  auto &uart = platform_info.uart;
   if (compatible_match(fdt, node, "arm,pl011")) {
     uart.kind = UartKind::Pl011;
     uart.reg_width = 4;
@@ -452,8 +487,245 @@ static void parse_uart(const void *fdt) noexcept {
   uart.valid = true;
 }
 
+static bool armctrl_interrupts(const void *fdt, int node, int controller, int irq_count) noexcept {
+  u32 cells = 0;
+  int length = 0;
+  return controller >= 0 && enabled(fdt, controller) && compatible_match(fdt, controller, "brcm,bcm2836-armctrl-ic") &&
+         property_u32(fdt, controller, "#interrupt-cells", cells) && cells == 2 &&
+         fdt_getprop(fdt, node, "interrupts", &length) && length == irq_count * 8;
+}
+
+static int referenced_node(const void *fdt, int node, const char *name) noexcept {
+  u32 phandle = 0;
+  if (node < 0 || !property_u32(fdt, node, name, phandle)) {
+    return -1;
+  }
+  const int target = fdt_node_offset_by_phandle(fdt, phandle);
+  return path_enabled(fdt, target) ? target : -1;
+}
+
+static MmioRegion sdhost_gpio(const PlatformInfo &platform_info, const void *fdt, int node) noexcept {
+  const int group = referenced_node(fdt, node, "pinctrl-0");
+  u32 function = 0;
+  if (group < 0 || fdt_stringlist_search(fdt, node, "pinctrl-names", "default") != 0 ||
+      !property_u32(fdt, group, "brcm,function", function) || function != 4) {
+    return {};
+  }
+  const int gpio = fdt_parent_offset(fdt, group);
+  int length = 0;
+  const auto *pins = static_cast<const u8 *>(fdt_getprop(fdt, group, "brcm,pins", &length));
+  if (!pins || length != 6 * 4 || gpio < 0 || !compatible_match(fdt, gpio, "brcm,bcm2835-gpio")) {
+    return {};
+  }
+  for (u32 pin = 48; pin <= 53; ++pin) {
+    if (read_cells_value(pins, 1) != pin) {
+      return {};
+    }
+  }
+  return single_mmio(platform_info, fdt, gpio, 0xb4);
+}
+
+static MmioRegion sdhost_mailbox(const PlatformInfo &platform_info, const void *fdt, int provider,
+                                 u32 clock_id) noexcept {
+  // BCM2835_CLOCK_VPU is a CPRMAN specifier. It carries no frequency in Hz.
+  if (clock_id != 20 || !compatible_match(fdt, provider, "brcm,bcm2835-cprman")) {
+    return {};
+  }
+  const int firmware = referenced_node(fdt, provider, "firmware");
+  const int mailbox = referenced_node(fdt, firmware, "mboxes");
+  u32 cells = 0;
+  if (mailbox < 0 || !compatible_match(fdt, firmware, "raspberrypi,bcm2835-firmware") ||
+      !compatible_match(fdt, mailbox, "brcm,bcm2835-mbox") || !property_u32(fdt, mailbox, "#mbox-cells", cells) ||
+      cells) {
+    return {};
+  }
+  return single_mmio(platform_info, fdt, mailbox, 0x40);
+}
+
+static void parse_sdhost(const void *fdt, PlatformInfo &platform_info) noexcept {
+  auto &host = platform_info.sdhost;
+  int node = -1;
+  int candidate = -1;
+  while ((candidate = fdt_node_offset_by_compatible(fdt, candidate, "brcm,bcm2835-sdhost")) >= 0) {
+    if (!path_enabled(fdt, candidate) || fdt_getprop(fdt, candidate, "non-removable", nullptr) ||
+        fdt_getprop(fdt, candidate, "no-sd", nullptr)) {
+      continue;
+    }
+    if (node >= 0) {
+      return; // Multiple removable slots need an explicit selection policy.
+    }
+    host.kind = SdHostKind::Bcm2835;
+    node = candidate;
+  }
+  if (node < 0 || candidate != -FDT_ERR_NOTFOUND) {
+    return;
+  }
+
+  // SDHBLC is the final 32-bit register at offset 0x50.
+  const auto region = single_mmio(platform_info, fdt, node, 0x54);
+  if (!region.size) {
+    return;
+  }
+  const int controller = interrupt_parent(fdt, node);
+  if (!armctrl_interrupts(fdt, node, controller, 1)) {
+    return;
+  }
+  const u32 irq = decode_interrupt(fdt, node, controller, 0);
+  if (!irq) {
+    return;
+  }
+
+  // The MMC binding defaults to one data line. BCM2835 SDHOST supports one or four.
+  u32 width = 1;
+  if (fdt_getprop(fdt, node, "bus-width", nullptr) &&
+      (!property_u32(fdt, node, "bus-width", width) || (width != 1 && width != 4))) {
+    return;
+  }
+  int length = 0;
+  const auto *clocks = static_cast<const u8 *>(fdt_getprop(fdt, node, "clocks", &length));
+  if (!clocks || length != 8) {
+    return;
+  }
+  const auto phandle = static_cast<u32>(read_cells_value(clocks, 1));
+  const int provider = fdt_node_offset_by_phandle(fdt, phandle);
+  u32 cells = 0;
+  if (!path_enabled(fdt, provider) || !property_u32(fdt, provider, "#clock-cells", cells) || cells != 1) {
+    return;
+  }
+  host = {.kind = SdHostKind::Bcm2835,
+          .valid = true,
+          .bus_width = width,
+          .base_addr = region.base_addr,
+          .size = region.size,
+          .irq = irq,
+          .clock_phandle = phandle,
+          .clock_id = static_cast<u32>(read_cells_value(clocks, 1))};
+  const auto gpio = sdhost_gpio(platform_info, fdt, node);
+  const auto mailbox = sdhost_mailbox(platform_info, fdt, provider, host.clock_id);
+  if (!gpio.overlaps(mailbox)) {
+    host.pinctrl_gpio = gpio;
+    host.firmware_mailbox = mailbox;
+  }
+}
+
+static bool usb_windows(const PlatformInfo &platform_info, const void *fdt, int node, UsbHostInfo &host) noexcept {
+  const int bus = fdt_parent_offset(fdt, node);
+  if (bus < 0) {
+    return false;
+  }
+  // The firmware binding orders the USB core and MPHI windows, both on the 32-bit SoC bus.
+  u32 ac = 2, sc = 1;
+  read_cells(fdt, bus, ac, sc);
+  int length = 0;
+  if (ac != 1 || sc != 1 || !fdt_getprop(fdt, node, "reg", &length) || length != 16 ||
+      !read_reg(fdt, node, 0, host.base_addr, host.size) || !host.base_addr || host.base_addr % 4 ||
+      host.size != 0x10000 || !read_reg(fdt, node, 1, host.mphi_base, host.mphi_size) || !host.mphi_base ||
+      host.mphi_base % 4 || host.mphi_size != 0x1000) {
+    return false;
+  }
+  const MmioRegion core{.base_addr = host.base_addr, .size = host.size};
+  const MmioRegion mphi{.base_addr = host.mphi_base, .size = host.mphi_size};
+  if (core.overlaps(mphi) || !platform_info.mmio_available(core) || !platform_info.mmio_available(mphi)) {
+    return false;
+  }
+
+  // Only a single SoC-to-root DMA window is supported. Never infer a DMA alias from MMIO ranges.
+  const auto *dma = static_cast<const u8 *>(fdt_getprop(fdt, bus, "dma-ranges", &length));
+  if (!dma) {
+    return length == -FDT_ERR_NOTFOUND;
+  }
+  u32 parent_ac = 2, parent_sc = 1;
+  read_cells(fdt, 0, parent_ac, parent_sc);
+  if (fdt_parent_offset(fdt, bus) != 0 || parent_ac < 1 || parent_ac > 2 ||
+      length != static_cast<int>((2 + parent_ac) * 4)) {
+    return false;
+  }
+  host.dma_bus_base = read_cells_value(dma, 1);
+  host.dma_cpu_base = read_cells_value(dma, parent_ac);
+  host.dma_size = read_cells_value(dma, 1);
+  return host.dma_size && host.dma_bus_base <= 0x100000000ULL - host.dma_size &&
+         host.dma_cpu_base <= 0x100000000ULL - host.dma_size;
+}
+
+static void parse_usb_host(const void *fdt, PlatformInfo &platform_info) noexcept {
+  auto &result = platform_info.usb_host;
+  int node = -1, candidate = -1;
+  while ((candidate = fdt_node_offset_by_compatible(fdt, candidate, "brcm,bcm2708-usb")) >= 0) {
+    if (!path_enabled(fdt, candidate)) {
+      continue;
+    }
+    if (node >= 0) {
+      return;
+    }
+    result.kind = UsbHostKind::Bcm2708;
+    node = candidate;
+  }
+  if (node < 0 || candidate != -FDT_ERR_NOTFOUND) {
+    return;
+  }
+
+  const auto matches = [&]<usize N>(const char *name, const char (&expected)[N]) {
+    int length = 0;
+    const void *data = fdt_getprop(fdt, node, name, &length);
+    return data && length == static_cast<int>(N) && memcmp(data, expected, N) == 0;
+  };
+  UsbHostInfo host{};
+  if ((fdt_getprop(fdt, node, "dr_mode", nullptr) && !matches("dr_mode", "host")) ||
+      !usb_windows(platform_info, fdt, node, host)) {
+    return;
+  }
+  const int controller = interrupt_parent(fdt, node, true);
+  if (!armctrl_interrupts(fdt, node, controller, 2) || fdt_getprop(fdt, node, "interrupts-extended", nullptr) ||
+      !matches("interrupt-names", "usb\0soft")) {
+    return;
+  }
+  host.irq = decode_interrupt(fdt, node, controller, 0);
+  host.soft_irq = decode_interrupt(fdt, node, controller, 1);
+  if (!host.irq || !host.soft_irq || host.irq == host.soft_irq) {
+    return;
+  }
+
+  const auto provider = [&](u32 phandle, const char *compatible, const char *cells_name, u32 count) {
+    const int offset = fdt_node_offset_by_phandle(fdt, phandle);
+    u32 cells = 0;
+    if (!path_enabled(fdt, offset) || !compatible_match(fdt, offset, compatible) ||
+        !property_u32(fdt, offset, cells_name, cells) || cells != count) {
+      return -1;
+    }
+    return offset;
+  };
+  if (!matches("clock-names", "otg") || !property_u32(fdt, node, "clocks", host.clock_phandle)) {
+    return;
+  }
+  const int clock = provider(host.clock_phandle, "fixed-clock", "#clock-cells", 0);
+  if (clock < 0 || !property_u32(fdt, clock, "clock-frequency", host.clock_freq) || !host.clock_freq) {
+    return;
+  }
+  if (fdt_getprop(fdt, node, "phys", nullptr) || fdt_getprop(fdt, node, "phy-names", nullptr)) {
+    if (!matches("phy-names", "usb2-phy") || !property_u32(fdt, node, "phys", host.phy_phandle) ||
+        provider(host.phy_phandle, "usb-nop-xceiv", "#phy-cells", 0) < 0) {
+      return;
+    }
+  }
+  int length = 0;
+  const auto *power = static_cast<const u8 *>(fdt_getprop(fdt, node, "power-domains", &length));
+  if (!power || length != 8) {
+    return;
+  }
+  host.power_phandle = static_cast<u32>(read_cells_value(power, 1));
+  host.power_domain = static_cast<u32>(read_cells_value(power, 1));
+  constexpr u32 usb_domain = 6; // RPI_POWER_DOMAIN_USB
+  if (host.power_domain != usb_domain ||
+      provider(host.power_phandle, "raspberrypi,bcm2835-power", "#power-domain-cells", 1) < 0) {
+    return;
+  }
+  host.kind = UsbHostKind::Bcm2708;
+  host.valid = true;
+  result = host;
+}
+
 /// 解析中断控制器节点（ARM GIC / BCM2836 / RISC-V 64 PLIC）
-static void parse_intc(const void *fdt) noexcept {
+static void parse_intc(const void *fdt, PlatformInfo &platform_info) noexcept {
   int intc_node = -1;
   int offset = -1;
   u8 detected_version = 0; // 0=unknown/PLIC, 1=BCM2836, 2=GICv2, 3=GICv3
@@ -495,7 +767,7 @@ static void parse_intc(const void *fdt) noexcept {
     return;
   }
 
-  auto &intc = g_platform_info.intc;
+  auto &intc = platform_info.intc;
   if (!read_reg(fdt, intc_node, 0, intc.dist_base, intc.dist_size)) {
     return;
   }
@@ -516,11 +788,11 @@ static void parse_intc(const void *fdt) noexcept {
   } else if (detected_version == 1) {
     // BCM2836 has four physical core slots and cascades ARMCTRL through local
     // source 8. Both DTB windows must cover every register the HAL accesses.
-    if (intc.dist_size < 0x100 || !g_platform_info.cpu_count || g_platform_info.cpu_count > 4) {
+    if (intc.dist_size < 0x100 || !platform_info.cpu_count || platform_info.cpu_count > 4) {
       return;
     }
-    for (u32 cpu = 0; cpu < g_platform_info.cpu_count; ++cpu) {
-      if (g_platform_info.cpus[cpu].hardware_id >= 4) {
+    for (u32 cpu = 0; cpu < platform_info.cpu_count; ++cpu) {
+      if (platform_info.cpus[cpu].hardware_id >= 4) {
         return;
       }
     }
@@ -545,12 +817,12 @@ static void parse_intc(const void *fdt) noexcept {
     const auto *interrupts = static_cast<const fdt32_t *>(fdt_getprop(fdt, intc_node, "interrupts-extended", &len));
     // 每个 context 是 phandle+单 cell 中断号，即 2*4=8 字节；中断号 9
     // 标识 supervisor external，须保留其在整张列表中的索引作为 context。
-    if (!interrupts || len < 8 || len % 8 || !g_platform_info.cpu_count || g_platform_info.cpu_count > 16) {
+    if (!interrupts || len < 8 || len % 8 || !platform_info.cpu_count || platform_info.cpu_count > 16) {
       return;
     }
-    for (u32 cpu = 0; cpu < g_platform_info.cpu_count; ++cpu) {
+    for (u32 cpu = 0; cpu < platform_info.cpu_count; ++cpu) {
       // 缺失 context 用 ~0U 标记，后续窗口边界检查会拒绝该 CPU 的配置。
-      g_platform_info.plic_contexts[cpu] = ~0U;
+      platform_info.plic_contexts[cpu] = ~0U;
     }
     for (int index = 0; index < len / 8; ++index) {
       int controller = fdt_node_offset_by_phandle(fdt, fdt32_to_cpu(interrupts[static_cast<usize>(index) * 2]));
@@ -572,27 +844,27 @@ static void parse_intc(const void *fdt) noexcept {
         return;
       }
       u64 hart = read_cells_value(reg, cells);
-      for (u32 cpu = 0; cpu < g_platform_info.cpu_count; ++cpu) {
-        if (g_platform_info.cpus[cpu].hardware_id == hart) {
-          g_platform_info.plic_contexts[cpu] = static_cast<u32>(index);
+      for (u32 cpu = 0; cpu < platform_info.cpu_count; ++cpu) {
+        if (platform_info.cpus[cpu].hardware_id == hart) {
+          platform_info.plic_contexts[cpu] = static_cast<u32>(index);
         }
       }
     }
     // 控制窗口从 PLIC+0x200000 起，每个 context 占 0x1000 字节；
     // 缺失 context 的哨兵也会越界，使控制器保持无效，避免配置错误 hart。
-    for (u32 cpu = 0; cpu < g_platform_info.cpu_count; ++cpu) {
-      u64 context_end = 0x200000ULL + (static_cast<u64>(g_platform_info.plic_contexts[cpu]) + 1) * 0x1000;
+    for (u32 cpu = 0; cpu < platform_info.cpu_count; ++cpu) {
+      u64 context_end = 0x200000ULL + (static_cast<u64>(platform_info.plic_contexts[cpu]) + 1) * 0x1000;
       if (context_end > intc.dist_size) {
         return;
       }
     }
   }
-  g_platform_info.intc.gic_version = detected_version;
-  g_platform_info.intc.valid = true;
+  platform_info.intc.gic_version = detected_version;
+  platform_info.intc.valid = true;
 }
 
 /// 解析 /chosen 节点（启动参数、stdout 路径）
-static void parse_chosen(const void *fdt) noexcept {
+static void parse_chosen(const void *fdt, PlatformInfo &platform_info) noexcept {
   int node = fdt_path_offset(fdt, "/chosen");
   if (node < 0) {
     return;
@@ -605,8 +877,8 @@ static void parse_chosen(const void *fdt) noexcept {
     const auto *value = static_cast<const char *>(fdt_getprop(fdt, node, name, &length));
     return value && length > 0 && value[length - 1] == '\0' ? value : nullptr;
   };
-  g_platform_info.bootargs = string_property("bootargs");
-  g_platform_info.stdout_path = string_property("stdout-path");
+  platform_info.bootargs = string_property("bootargs");
+  platform_info.stdout_path = string_property("stdout-path");
 
   // Parse initramfs address range (QEMU -initrd writes these to DTB)
   int len = 0;
@@ -614,17 +886,17 @@ static void parse_chosen(const void *fdt) noexcept {
   if (prop && len >= 4) {
     // DTB stores as big-endian — can be 4 or 8 bytes depending on #address-cells
     if (len == 8) {
-      g_platform_info.initrd_start = static_cast<PhysAddr>(read_fdt64_unaligned(prop));
+      platform_info.initrd_start = static_cast<PhysAddr>(read_fdt64_unaligned(prop));
     } else {
-      g_platform_info.initrd_start = static_cast<PhysAddr>(moss_fdt32_to_cpu(*static_cast<const fdt32_t *>(prop)));
+      platform_info.initrd_start = static_cast<PhysAddr>(moss_fdt32_to_cpu(*static_cast<const fdt32_t *>(prop)));
     }
   }
   prop = fdt_getprop(fdt, node, "linux,initrd-end", &len);
   if (prop && len >= 4) {
     if (len == 8) {
-      g_platform_info.initrd_end = static_cast<PhysAddr>(read_fdt64_unaligned(prop));
+      platform_info.initrd_end = static_cast<PhysAddr>(read_fdt64_unaligned(prop));
     } else {
-      g_platform_info.initrd_end = static_cast<PhysAddr>(moss_fdt32_to_cpu(*static_cast<const fdt32_t *>(prop)));
+      platform_info.initrd_end = static_cast<PhysAddr>(moss_fdt32_to_cpu(*static_cast<const fdt32_t *>(prop)));
     }
   }
 }
@@ -633,8 +905,8 @@ static void parse_chosen(const void *fdt) noexcept {
 // 公开 API
 // ============================================================================
 
-bool parse_dtb(const void *dtb_ptr) noexcept {
-  g_platform_info = {};
+bool parse_dtb(const void *dtb_ptr, PlatformInfo &platform_info) noexcept {
+  platform_info = {};
   if (!dtb_ptr) {
     return false;
   }
@@ -645,22 +917,22 @@ bool parse_dtb(const void *dtb_ptr) noexcept {
     return false;
   }
 
-  // 清空现有信息
-  g_platform_info = {};
-  g_platform_info.dtb_valid = true;
+  platform_info.dtb_valid = true;
 
   // CPU 必须先于 PLIC context 解析；chosen 必须先于 UART，以遵循 stdout
   // 设备选择。bootargs/stdout 借用 DTB，后续保留其 RAM 防止分配器回收。
-  parse_cpus(dtb_ptr);
-  parse_memory(dtb_ptr);
-  parse_chosen(dtb_ptr);
-  parse_intc(dtb_ptr);
-  parse_uart(dtb_ptr);
-  parse_timer_and_firmware(dtb_ptr);
+  parse_cpus(dtb_ptr, platform_info);
+  parse_memory(dtb_ptr, platform_info);
+  parse_chosen(dtb_ptr, platform_info);
+  parse_intc(dtb_ptr, platform_info);
+  parse_uart(dtb_ptr, platform_info);
+  parse_usb_host(dtb_ptr, platform_info);
+  parse_sdhost(dtb_ptr, platform_info);
+  parse_timer_and_firmware(dtb_ptr, platform_info);
 
-  g_platform_info.memory_map_valid = g_platform_info.memory_region_count > 0;
-  auto reserve = [](PhysAddr base, u64 size) {
-    auto &info = g_platform_info;
+  platform_info.memory_map_valid = platform_info.memory_region_count > 0;
+  auto reserve = [&platform_info](PhysAddr base, u64 size) {
+    auto &info = platform_info;
     if (!size) {
       return;
     }
@@ -683,7 +955,7 @@ bool parse_dtb(const void *dtb_ptr) noexcept {
     u32 address_cells = 2, size_cells = 2;
     read_cells(dtb_ptr, reserved, address_cells, size_cells);
     if (address_cells < 1 || address_cells > 2 || size_cells < 1 || size_cells > 2) {
-      g_platform_info.memory_map_valid = false;
+      platform_info.memory_map_valid = false;
     } else {
       int node;
       fdt_for_each_subnode(node, dtb_ptr, reserved) {
@@ -706,7 +978,7 @@ bool parse_dtb(const void *dtb_ptr) noexcept {
           }
         }
         if (!data || length <= 0 || static_cast<u32>(length) % stride != 0) {
-          g_platform_info.memory_map_valid = false;
+          platform_info.memory_map_valid = false;
           continue;
         }
         for (u32 i = 0; i < static_cast<u32>(length) / stride; ++i) {
@@ -717,10 +989,12 @@ bool parse_dtb(const void *dtb_ptr) noexcept {
       }
     }
   }
-  if (g_platform_info.initrd_end < g_platform_info.initrd_start || fdt_num_mem_rsv(dtb_ptr) < 0) {
-    g_platform_info.memory_map_valid = false;
+  if (platform_info.initrd_end < platform_info.initrd_start || fdt_num_mem_rsv(dtb_ptr) < 0) {
+    platform_info.memory_map_valid = false;
   }
-
+  if (platform_info.memory_map_valid) {
+    parse_virtio_mmio(dtb_ptr, platform_info);
+  }
   return true;
 }
 

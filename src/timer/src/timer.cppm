@@ -5,8 +5,12 @@
 //   - HrTimer: individual high-resolution timer instance
 //   - TimerSubsystem: singleton manager, sorted queue, ISR dispatch
 //
-// Consumers (CFS scheduler, future nanosleep, etc.) create HrTimer
+// Consumers (CFS scheduler, nanosleep, IPC) create HrTimer
 // instances and register them with TimerSubsystem.
+
+module;
+// Keep the weak attribute out of the named module so validation can provide a strong observer.
+extern "C" [[gnu::weak, gnu::noinline]] void moss_validation_timer_cancel_wait(const void * /*timer*/) noexcept {}
 
 export module moss.timer;
 
@@ -128,6 +132,8 @@ public:
   void cancel() noexcept;
 
   /// Cancel and wait for callbacks to finish before freeing the timer/data.
+  /// Start and reserve reject reuse while a synchronous cancellation drains.
+  /// The owner must exclude new users before freeing this timer or its data.
   /// Call from task context, never from this timer's callback.
   void cancel_sync() noexcept;
 
@@ -146,11 +152,16 @@ private:
   bool reserved_{false};
   bool fired_{false};          // One-shot expiry was extracted for dispatch; guarded by queue_lock_.
   u32 callbacks_in_flight_{0}; // guarded by TimerSubsystem::queue_lock_
+  u32 cancel_waiters_{0};      // Keep the timer unavailable until the last waiter observes completion.
 
   // Heap index: position of this timer in TimerSubsystem's min-heap array.
   // Enables O(log n) cancel/dequeue without linear search.
   // ~0u (UINT32_MAX) means "not in heap".
   u32 heap_index_{~0U};
+
+  [[nodiscard]] bool idle_locked() const noexcept {
+    return !active_ && !reserved_ && heap_index_ == ~0U && callbacks_in_flight_ == 0 && cancel_waiters_ == 0;
+  }
 };
 
 // ============================================================================
@@ -241,8 +252,9 @@ private:
   /// Reprogram hardware for next pending expiry.
   void reprogram_next() noexcept;
 
-  /// Insert into min-heap — caller must already hold queue_lock_.
+  /// Caller must already hold queue_lock_.
   void enqueue_locked(HrTimer *timer) noexcept;
+  void dequeue_locked(HrTimer *timer) noexcept;
 
   // ── Heap operations ────────────────────────────────────────────
   void heap_sift_up(u32 idx) noexcept;
@@ -443,8 +455,7 @@ void TimerSubsystem::heap_sift_down(u32 idx) noexcept {
 
 VoidResult TimerSubsystem::enqueue(HrTimer *timer, u64 expires_ns, u64 interval_ns) noexcept {
   containers::LockGuard<containers::IrqSpinLock> guard(queue_lock_);
-  if (!initialized_ || timer->active_ || timer->reserved_ || timer->heap_index_ != ~0U ||
-      timer->callbacks_in_flight_ != 0) {
+  if (!initialized_ || !timer->idle_locked()) {
     return VoidResult{ErrorCode::InvalidState};
   }
   if (!timer->callback_) {
@@ -463,8 +474,7 @@ VoidResult TimerSubsystem::enqueue(HrTimer *timer, u64 expires_ns, u64 interval_
 
 VoidResult TimerSubsystem::reserve(HrTimer *timer) noexcept {
   containers::LockGuard<containers::IrqSpinLock> guard(queue_lock_);
-  if (!initialized_ || timer->active_ || timer->reserved_ || timer->heap_index_ != ~0U ||
-      timer->callbacks_in_flight_ != 0) {
+  if (!initialized_ || !timer->idle_locked()) {
     return VoidResult{ErrorCode::InvalidState};
   }
   if (timer->mode_ != TimerMode::OneShot || !timer->callback_) {
@@ -530,6 +540,10 @@ void TimerSubsystem::enqueue_locked(HrTimer *timer) noexcept {
 
 void TimerSubsystem::dequeue(HrTimer *timer) noexcept {
   containers::LockGuard<containers::IrqSpinLock> guard(queue_lock_);
+  dequeue_locked(timer);
+}
+
+void TimerSubsystem::dequeue_locked(HrTimer *timer) noexcept {
   timer->active_ = false;
   timer->fired_ = false;
   if (timer->reserved_) {
@@ -565,14 +579,22 @@ void TimerSubsystem::dequeue(HrTimer *timer) noexcept {
 }
 
 void TimerSubsystem::cancel_sync(HrTimer *timer) noexcept {
-  dequeue(timer);
-  // The callback runs outside queue_lock_; cancellation removes future work
-  // but cannot revoke a callback already extracted by another CPU. Waiting
-  // without holding the lock lets that callback publish completion safely.
+  {
+    containers::LockGuard<containers::IrqSpinLock> guard(queue_lock_);
+    dequeue_locked(timer);
+    if (timer->callbacks_in_flight_ == 0) {
+      return;
+    }
+    // A callback can finish before we reacquire the lock. Keep a new arm
+    // from slipping between that completion and our final observation.
+    ++timer->cancel_waiters_;
+  }
+  moss_validation_timer_cancel_wait(timer);
   for (;;) {
     {
       containers::LockGuard<containers::IrqSpinLock> guard(queue_lock_);
       if (timer->callbacks_in_flight_ == 0) {
+        --timer->cancel_waiters_;
         return;
       }
     }

@@ -1,3 +1,4 @@
+#include <elf.h>
 #include <errno.h>
 #include <limits.h>
 #include <signal.h>
@@ -42,6 +43,8 @@ struct LoaderImages {
   long probe;
   long libc_probe;
   long bad;
+  long hard_float;
+  long stack_guard;
   long named_source;
   long named_snapshot;
 };
@@ -172,6 +175,12 @@ static void close_loader_images(struct LoaderImages *images) {
   }
   if (images->bad > 0) {
     (void)syscall1(SYS_CAP_CLOSE, images->bad);
+  }
+  if (images->hard_float > 0) {
+    (void)syscall1(SYS_CAP_CLOSE, images->hard_float);
+  }
+  if (images->stack_guard > 0) {
+    (void)syscall1(SYS_CAP_CLOSE, images->stack_guard);
   }
   if (images->named_source > 0) {
     (void)syscall1(SYS_CAP_CLOSE, images->named_source);
@@ -630,7 +639,38 @@ static long call_service(long send, const struct moss_ipc_message *request, stru
   return syscall6(SYS_IPC_CALL, send, (long)request, (long)response, (long)(now + CODE_CALL_TIMEOUT_NS), 0, 0);
 }
 
-static int seed_loader_file(long file, const char *name, const char *source, int unlisted, long *image) {
+enum LoaderSeed { LOADER_TRUNCATED, LOADER_HARD_FLOAT, LOADER_STACK_GUARD, LOADER_NAMED_PROBE };
+
+static int add_stack_segments(Elf64_Ehdr *header, size_t size, enum LoaderSeed seed) {
+  struct moss_domain_layout layout = {0};
+  if (syscall1(SYS_DOMAIN_LAYOUT, (long)&layout) != 0 || layout.page_size != MOSS_DOMAIN_PAGE_BYTES ||
+      layout.stack_top < layout.stack_size || layout.stack_top - layout.stack_size < 2 * layout.page_size ||
+      header->e_phentsize != sizeof(Elf64_Phdr) || header->e_phoff < sizeof(*header) || header->e_phoff > size ||
+      header->e_phnum + 2U > (size - header->e_phoff) / sizeof(Elf64_Phdr)) {
+    return 0;
+  }
+  Elf64_Phdr segments[2] = {0};
+  unsigned char *padding = (unsigned char *)header + header->e_phoff + header->e_phnum * sizeof(Elf64_Phdr);
+  if (memcmp(padding, segments, sizeof(segments)) != 0) {
+    return 0;
+  }
+  // The named snapshot fits both boundaries. One extra BSS byte pushes the negative probe into the guard.
+  segments[0] =
+      (Elf64_Phdr){.p_type = PT_LOAD, .p_flags = PF_R, .p_memsz = layout.page_size, .p_align = layout.page_size};
+  segments[1] = segments[0];
+  segments[0].p_vaddr = layout.stack_top - layout.stack_size - 2 * layout.page_size;
+  segments[1].p_vaddr = layout.stack_top;
+  if (seed == LOADER_STACK_GUARD) {
+    ++segments[0].p_memsz;
+  }
+  memcpy(padding, segments, sizeof(segments));
+  header->e_phnum += 2;
+  return 1;
+}
+
+static int seed_loader_file(long file, const char *name, enum LoaderSeed seed, long *image) {
+  const char *source = seed == LOADER_TRUNCATED ? NULL : "loader_probe.elf";
+  const int unlisted = seed != LOADER_NAMED_PROBE;
   *image = 0;
   long source_object = 0;
   unsigned long source_length = 0;
@@ -725,6 +765,19 @@ static int seed_loader_file(long file, const char *name, const char *source, int
     if (count > MOSS_MEM_OBJECT_BYTES || count > MOSS_FILE_CONTENT_BUDGET_BYTES - offset) {
       valid = 0;
       break;
+    }
+    if (!offset && source) {
+      if (count < sizeof(Elf64_Ehdr)) {
+        valid = 0;
+        break;
+      }
+      Elf64_Ehdr *header = (Elf64_Ehdr *)mapped;
+      if (seed == LOADER_HARD_FLOAT) {
+        header->e_flags |= 0x4U; // EF_RISCV_FLOAT_ABI_DOUBLE, preserving RVC.
+      } else if (!add_stack_segments(header, count, seed)) {
+        valid = 0;
+        break;
+      }
     }
     if (!count) {
       break;
@@ -1070,8 +1123,13 @@ static int launch_loader_service(const struct Service *code, const struct Loader
   if (rejected.capability) {
     (void)syscall1(SYS_CAP_CLOSE, (long)rejected.capability);
   }
+#if defined(__riscv)
+  valid =
+      valid && request_loader(loader->send, images->hard_float, "loader-probe", MOSS_LOADER_BAD_IMAGE, &domain) == 0;
+#endif
   valid =
       valid && request_loader(loader->send, images->bad, "loader-bad", MOSS_LOADER_BAD_IMAGE, &domain) == 0 &&
+      request_loader(loader->send, images->stack_guard, "loader-probe", MOSS_LOADER_BAD_IMAGE, &domain) == 0 &&
       run_loader_probe(loader->send, images->probe, "loader-probe", MOSS_LOADER_PROBE_EXIT_CODE) == 0 &&
       run_loader_probe(loader->send, images->libc_probe, "loader-libc-probe", MOSS_LOADER_LIBC_PROBE_EXIT_CODE) == 0 &&
       verify_named_snapshot(images->named_source, images->named_snapshot, loader->send) == 0;
@@ -1749,8 +1807,12 @@ int main(void) {
       images.probe = snapshot_named_file(file.send, "loader_probe.elf");
       images.libc_probe = images.probe > 0 ? snapshot_named_file(file.send, "loader_libc_probe.elf") : 0;
       if (images.probe <= 0 || images.libc_probe <= 0 ||
-          seed_loader_file(file.send, "loader-bad", NULL, 1, &images.bad) != 0 ||
-          seed_loader_file(file.send, "loader-named-probe", "loader_probe.elf", 0, &images.named_source) != 0 ||
+          seed_loader_file(file.send, "loader-bad", LOADER_TRUNCATED, &images.bad) != 0 ||
+#if defined(__riscv)
+          seed_loader_file(file.send, "loader-hard-float", LOADER_HARD_FLOAT, &images.hard_float) != 0 ||
+#endif
+          seed_loader_file(file.send, "loader-stack-guard", LOADER_STACK_GUARD, &images.stack_guard) != 0 ||
+          seed_loader_file(file.send, "loader-named-probe", LOADER_NAMED_PROBE, &images.named_source) != 0 ||
           prepare_named_snapshot(file.send, &images) != 0) {
         report(STDERR_FILENO, "moss-init: loader image seeding failed\n");
         close_loader_images(&images);

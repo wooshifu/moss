@@ -81,6 +81,8 @@ long sys_getuid(long arg0, long arg1, long arg2, long arg3, long arg4, long arg5
 long sys_getgid(long arg0, long arg1, long arg2, long arg3, long arg4, long arg5) noexcept;
 long sys_geteuid(long arg0, long arg1, long arg2, long arg3, long arg4, long arg5) noexcept;
 long sys_getegid(long arg0, long arg1, long arg2, long arg3, long arg4, long arg5) noexcept;
+long sys_getgroups(long capacity, long list, long arg2, long arg3, long arg4, long arg5) noexcept;
+long sys_setgroups(long count, long list, long arg2, long arg3, long arg4, long arg5) noexcept;
 long sys_arch_prctl(long operation, long address, long arg2, long arg3, long arg4, long arg5) noexcept;
 
 // Process management - framework implementation
@@ -138,17 +140,21 @@ long sys_stat(long path_addr, long stat_addr, long arg2, long arg3, long arg4, l
 long sys_mkdir(long path_addr, long mode, long arg2, long arg3, long arg4, long arg5) noexcept;
 long sys_rmdir(long path_addr, long arg1, long arg2, long arg3, long arg4, long arg5) noexcept;
 long sys_unlink(long path_addr, long arg1, long arg2, long arg3, long arg4, long arg5) noexcept;
+long sys_truncate(long path_addr, long length, long arg2, long arg3, long arg4, long arg5) noexcept;
+long sys_ftruncate(long fd, long length, long arg2, long arg3, long arg4, long arg5) noexcept;
 long sys_rename(long old_path, long new_path, long arg2, long arg3, long arg4, long arg5) noexcept;
 long sys_getdents(long fd, long buffer, long size, long arg3, long arg4, long arg5) noexcept;
 long sys_dup(long oldfd, long arg1, long arg2, long arg3, long arg4, long arg5) noexcept;
 long sys_dup2(long oldfd, long newfd, long arg2, long arg3, long arg4, long arg5) noexcept;
 long sys_pipe(long pipefd_addr, long arg1, long arg2, long arg3, long arg4, long arg5) noexcept;
+long sys_pipe2(long pipefd_addr, long flags, long arg2, long arg3, long arg4, long arg5) noexcept;
 long sys_fcntl(long fd, long command, long argument, long arg3, long arg4, long arg5) noexcept;
 
 // Memory management
 long sys_mmap(long addr, long length, long prot, long flags, long fd, long offset) noexcept;
 long sys_munmap(long addr, long length, long arg2, long arg3, long arg4, long arg5) noexcept;
-long sys_mprotect(long arg0, long arg1, long arg2, long arg3, long arg4, long arg5) noexcept;
+long sys_mprotect(long addr, long length, long prot, long arg3, long arg4, long arg5) noexcept;
+long sys_madvise(long addr, long length, long advice, long arg3, long arg4, long arg5) noexcept;
 long sys_brk(long addr, long arg1, long arg2, long arg3, long arg4, long arg5) noexcept;
 
 // Network communication - framework implementation
@@ -188,6 +194,7 @@ long sys_ipc_try_receive(long endpoint, long request_addr, long reply_addr, long
 long sys_ipc_reply(long reply, long response_addr, long arg2, long arg3, long arg4, long arg5) noexcept;
 long sys_mem_create(long size, long arg1, long arg2, long arg3, long arg4, long arg5) noexcept;
 long sys_mem_map(long handle, long rights, long arg2, long arg3, long arg4, long arg5) noexcept;
+long sys_mem_map_exact(long handle, long rights, long bytes, long arg3, long arg4, long arg5) noexcept;
 long sys_boot_archive(long size_addr, long arg1, long arg2, long arg3, long arg4, long arg5) noexcept;
 
 // Default handler for unimplemented syscalls

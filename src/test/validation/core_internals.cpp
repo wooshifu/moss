@@ -14,6 +14,7 @@ import moss.timer;
 import moss.platform;
 import moss.result;
 import moss.initramfs;
+import moss.hal.timer;
 import moss.hal.uart;
 
 #include "framework/ut_kernel.hpp"
@@ -82,31 +83,31 @@ void arch_primitives() {
 
 void containers_extended() {
   using namespace containers;
-  const MemoryOrder orders[] = {MemoryOrder::Relaxed, MemoryOrder::Consume, MemoryOrder::Acquire, MemoryOrder::Release,
-                                MemoryOrder::AcqRel, MemoryOrder::SeqCst};
+  const MemoryOrder orders[] = {MemoryOrder::Relaxed, MemoryOrder::Consume, MemoryOrder::Acquire,
+                                MemoryOrder::Release, MemoryOrder::AcqRel,  MemoryOrder::SeqCst};
   for (const auto order : orders) {
     (void)to_intrinsics_order(order);
   }
   Optional<u32> empty;
   ut::expect(!empty.has_value());
-  Optional<u32> value(7u);
-  ut::expect(value.has_value() && *value == 7u);
+  Optional<u32> value(7U);
+  ut::expect(value.has_value() && *value == 7U);
   Optional<u32> copied(value);
-  ut::expect(copied.has_value() && *copied == 7u);
+  ut::expect(copied.has_value() && *copied == 7U);
   Optional<u32> moved(moss::move(value));
-  ut::expect(moved.has_value() && *moved == 7u);
+  ut::expect(moved.has_value() && *moved == 7U);
   ut::expect(!value.has_value());
   empty = copied;
-  ut::expect(empty.has_value() && *empty == 7u);
+  ut::expect(empty.has_value() && *empty == 7U);
   empty = moss::move(copied);
-  ut::expect(empty.has_value() && *empty == 7u && !copied.has_value());
+  ut::expect(empty.has_value() && *empty == 7U && !copied.has_value());
   empty.reset();
   ut::expect(!empty.has_value());
-  empty.emplace(9u);
-  ut::expect(empty.has_value() && *empty == 9u);
+  empty.emplace(9U);
+  ut::expect(empty.has_value() && *empty == 9U);
   const auto &aliased = empty;
-  ut::expect(aliased.value() == 9u && aliased.operator->() != nullptr);
-  ut::expect(moss::move(empty).value() == 9u);
+  ut::expect(aliased.value() == 9U && aliased.operator->() != nullptr);
+  ut::expect(moss::move(empty).value() == 9U);
 
   ObjectPool<u32, 4> pool;
   auto *node = pool.allocate();
@@ -122,7 +123,7 @@ void containers_extended() {
   for (u32 i = 0; i < 6; ++i) {
     ut::expect(queue.try_enqueue(i));
   }
-  ut::expect(!queue.try_enqueue(99u));
+  ut::expect(!queue.try_enqueue(99U));
   ut::expect(queue.approximate_total_size() == 6);
   u32 result = 0;
   ut::expect(!queue.try_dequeue(5, result));
@@ -131,36 +132,36 @@ void containers_extended() {
   ut::expect(queue.empty() || queue.approximate_total_size() < 6);
 
   LockedHashMap<u32, u32, 8> map;
-  map.insert_or_update(1u, 10u);
-  map.insert_or_update(1u, 11u);
-  map.insert_or_update(2u, 20u);
-  ut::expect(map.find(1u).has_value() && *map.find(1u) == 11u);
-  ut::expect(!map.find(99u).has_value());
-  auto value_slot = map.get_or_insert(3u, [] { return 30u; });
-  ut::expect(value_slot == 30u && map.size() == 3U && !map.empty());
-  auto existing = map.get_or_insert(3u, [] { return 31u; });
-  ut::expect(existing == 30u);
-  auto extracted = map.extract(2u);
-  ut::expect(extracted.has_value() && *extracted == 20u);
-  ut::expect(map.remove(99u) == false);
-  ut::expect(map.remove(1u));
+  map.insert_or_update(1U, 10U);
+  map.insert_or_update(1U, 11U);
+  map.insert_or_update(2U, 20U);
+  ut::expect(map.find(1U).has_value() && *map.find(1U) == 11U);
+  ut::expect(!map.find(99U).has_value());
+  auto value_slot = map.get_or_insert(3U, [] { return 30U; });
+  ut::expect(value_slot == 30U && map.size() == 3U && !map.empty());
+  auto existing = map.get_or_insert(3U, [] { return 31U; });
+  ut::expect(existing == 30U);
+  auto extracted = map.extract(2U);
+  ut::expect(extracted.has_value() && *extracted == 20U);
+  ut::expect(map.remove(99U) == false);
+  ut::expect(map.remove(1U));
   map.for_each([](const auto &entry) { (void)entry; });
   map.for_each_snapshot([](const auto &entry) { (void)entry; });
   map.clear();
   ut::expect(map.empty() && map.size() == 0U);
 
   LockedList<u32> list;
-  list.push_front(1u);
-  list.push_front(2u);
-  ut::expect(list.update_if([](u32 item) { return item == 1u; }, [](u32 &item) { item = 3u; }));
-  ut::expect(!list.update_if([](u32 item) { return item == 9u; }, [](u32 &item) { item = 0u; }));
-  ut::expect(!list.update_if_unless([](u32 item) { return item == 9u; }, [](u32) { return false; },
-                                   [](u32 &item) { item = 0u; }));
-  ut::expect(list.update_if_unless([](u32 item) { return item == 3u; }, [](u32 item) { return item == 9u; },
-                                   [](u32 &item) { item = 4u; }));
-  ut::expect(!list.update_if_unless([](u32 item) { return item == 4u; }, [](u32 item) { return item == 2u; },
-                                    [](u32 &item) { item = 5u; }));
-  ut::expect(list.find(4u).has_value() && !list.find(99u).has_value());
+  list.push_front(1U);
+  list.push_front(2U);
+  ut::expect(list.update_if([](u32 item) { return item == 1U; }, [](u32 &item) { item = 3U; }));
+  ut::expect(!list.update_if([](u32 item) { return item == 9U; }, [](u32 &item) { item = 0U; }));
+  ut::expect(!list.update_if_unless([](u32 item) { return item == 9U; }, [](u32) { return false; },
+                                    [](u32 &item) { item = 0U; }));
+  ut::expect(list.update_if_unless([](u32 item) { return item == 3U; }, [](u32 item) { return item == 9U; },
+                                   [](u32 &item) { item = 4U; }));
+  ut::expect(!list.update_if_unless([](u32 item) { return item == 4U; }, [](u32 item) { return item == 2U; },
+                                    [](u32 &item) { item = 5U; }));
+  ut::expect(list.find(4U).has_value() && !list.find(99U).has_value());
   TicketSpinLock lock;
   ut::expect(!lock.is_locked() && lock.try_lock());
   ut::expect(lock.is_locked());
@@ -205,13 +206,13 @@ void logging_formats() {
   const char *format = "{:x}";
   const auto spec = parse_fmt_spec(format);
   LogBuffer formatted;
-  format_arg(formatted, spec, 255u);
+  format_arg(formatted, spec, 255U);
   format_arg(formatted, FmtSpec::Bool, true);
   format_arg(formatted, FmtSpec::Auto, -7);
-  format_arg(formatted, FmtSpec::Auto, static_cast<char>('q'));
+  format_arg(formatted, FmtSpec::Auto, 'q');
   format_arg(formatted, FmtSpec::Auto, "text");
-  format_into(formatted, "{} {} {} {} {} {}", 1, 2u, 3ULL, -4, "five", true);
-  klog::info("format probe {} {} {} {} {}", 1, 2u, 3ULL, -4, "five");
+  format_into(formatted, "{} {} {} {} {} {}", 1, 2U, 3ULL, -4, "five", true);
+  klog::info("format probe {} {} {} {} {}", 1, 2U, 3ULL, -4, "five");
   klog::warn("format values {} {}", 255, 7);
   klog::debug("debug probe");
   klog::debug_chain("debug chain");
@@ -242,7 +243,7 @@ void logging_formats() {
   const char *formats[] = {"{{", "}}", "{", "}", "{{{", "{:x}", "{missing}"};
   for (const char *format_text : formats) {
     format_into(braces, format_text);
-    format_into(braces, format_text, 7u);
+    format_into(braces, format_text, 7U);
   }
   format_arg(braces, FmtSpec::Bool, 0ULL);
   format_arg(braces, FmtSpec::Hex, static_cast<const void *>(nullptr));
@@ -296,7 +297,7 @@ void logging_ring_and_chains() {
   format_arg(args, FmtSpec::Auto, 'z');
   format_arg(args, FmtSpec::Auto, 7L);
   format_arg(args, FmtSpec::Auto, 7UL);
-  format_arg(args, FmtSpec::Auto, 7u);
+  format_arg(args, FmtSpec::Auto, 7U);
   format_arg(args, FmtSpec::Auto, 7);
   ut::expect(args.pos() > 0);
 
@@ -374,7 +375,7 @@ void types_errors() {
   u32 second = 2;
   moss::swap(first, second);
   ut::expect(first == 2 && second == 1);
-  ut::expect(moss::exchange(first, 9u) == 2 && first == 9);
+  ut::expect(moss::exchange(first, 9U) == 2 && first == 9);
   ut::expect(moss::memory_order_to_int(moss::MemoryOrder::AcqRel) == 4);
   ut::expect(moss::memory_order_to_int(moss::memory_order::seq_cst) == 5);
   moss::atomic_thread_fence(moss::MemoryOrder::SeqCst);
@@ -395,17 +396,19 @@ void types_errors() {
   ut::expect(atomic_value.fetch_or(6) == 1 && atomic_value.load() == 7);
   ut::expect(atomic_value.fetch_xor(1) == 7 && atomic_value.load() == 6);
   ut::expect(++atomic_value == 7);
-  ut::expect(atomic_value++ == 7 && atomic_value.load() == 8);
+  ut::expect(atomic_value++ == 7);
+  ut::expect(atomic_value.load() == 8);
   ut::expect(--atomic_value == 7);
-  ut::expect(atomic_value-- == 7 && atomic_value.load() == 6);
+  ut::expect(atomic_value-- == 7);
+  ut::expect(atomic_value.load() == 6);
   ut::expect((atomic_value += 2) == 8);
   ut::expect((atomic_value -= 2) == 6);
   ut::expect((atomic_value &= 3) == 2);
   ut::expect((atomic_value |= 4) == 6);
   ut::expect((atomic_value ^= 1) == 7);
   ut::expect(moss::atomic_load(&atomic_value) == 7);
-  moss::atomic_store(&atomic_value, 9u);
-  ut::expect(moss::atomic_exchange(&atomic_value, 10u) == 9 && atomic_value.load() == 10);
+  moss::atomic_store(&atomic_value, 9U);
+  ut::expect(moss::atomic_exchange(&atomic_value, 10U) == 9 && atomic_value.load() == 10);
 
   CpuBitmap empty_bitmap;
   ut::expect(empty_bitmap.empty() && empty_bitmap.low_byte() == 0 && empty_bitmap.low_word() == 0);
@@ -566,11 +569,9 @@ void types_errors() {
         auto space = *space_result;
         ut::expect(space->add_vma(process::user_layout::CODE_BASE,
                                   process::user_layout::CODE_BASE + 4 * moss::kernel::PAGE_SIZE,
-                                  process::vma_flags::READ | process::vma_flags::EXEC,
-                                  process::VmaType::CODE));
+                                  process::vma_flags::READ | process::vma_flags::EXEC, process::VmaType::CODE));
         ut::expect(space->add_vma(process::user_layout::STACK_TOP - process::user_layout::STACK_SIZE,
-                                  process::user_layout::STACK_TOP,
-                                  process::vma_flags::READ | process::vma_flags::WRITE,
+                                  process::user_layout::STACK_TOP, process::vma_flags::READ | process::vma_flags::WRITE,
                                   process::VmaType::STACK));
         ut::expect(static_cast<bool>(proc->set_address_space(space)));
         auto *thread = new process::Thread(process::Process::allocate_thread_id(), proc->pid());
@@ -1089,11 +1090,8 @@ void kernel_elf_edges() {
     program->p_memsz = 0x100;
     program->p_align = 0x1000;
   };
-  const elf::LoadPlanPolicy policy{.page_size = 0x1000,
-                                   .user_begin = 0x1000,
-                                   .user_end = 0x100000,
-                                   .reserved = nullptr,
-                                   .reserved_count = 0};
+  const elf::LoadPlanPolicy policy{
+      .page_size = 0x1000, .user_begin = 0x1000, .user_end = 0x100000, .reserved = nullptr, .reserved_count = 0};
   reset();
   auto *header = reinterpret_cast<elf::ElfHeader *>(image);
   ut::expect(elf::validate_elf_header(header, sizeof(image)));
@@ -1106,6 +1104,18 @@ void kernel_elf_edges() {
     elf::LoadPlan rejected{};
     return !elf::build_load_plan(image, sizeof(image), policy, rejected);
   };
+
+#if defined(MOSS_ARCH_RISCV64)
+  header->e_flags = 0x1; // EF_RISCV_RVC with the soft-float ABI
+  ut::expect(elf::validate_elf_header(header, sizeof(image)));
+  ut::expect(elf::build_load_plan(image, sizeof(image), policy, plan));
+  // Single, double and quad float, each with and without compressed instructions.
+  for (u32 flags = 0x2; flags <= 0x7; ++flags) {
+    header->e_flags = flags;
+    ut::expect(!elf::validate_elf_header(header, sizeof(image)));
+    ut::expect(expect_invalid());
+  }
+#endif
 
   reset();
   ut::expect(!elf::validate_elf_header(header, sizeof(elf::ElfHeader) - 1));
@@ -1255,22 +1265,46 @@ void boot_edges() {
   (void)boot::ArchBoot::get_current_cpu_id();
   ut::expect(boot::ArchBoot::finalize_arch_init(ctx).has_value());
 
-  const auto saved_platform = platform::hardware;
-  platform::hardware = {};
-  ut::expect(!platform::order_cpus(0));
-  platform::hardware.cpu_count = 17;
-  ut::expect(!platform::order_cpus(0));
-  platform::hardware.cpu_count = 2;
-  platform::hardware.cpus[0].hardware_id = 1;
-  platform::hardware.cpus[1].hardware_id = 1;
-  ut::expect(!platform::order_cpus(1));
-  platform::hardware.cpus[1].hardware_id = 2;
-  ut::expect(!platform::order_cpus(3));
-  ut::expect(platform::order_cpus(2));
-  ut::expect(platform::hardware.cpus[0].hardware_id == 2);
-  ut::expect(platform::logical_cpu(2) == 0 && platform::logical_cpu(9) == 16);
-  platform::hardware.cpu_count = 0;
-  ut::expect(platform::logical_cpu(9) == 0);
+#if defined(MOSS_ARCH_RISCV64)
+  struct SbiReply {
+    i64 error;
+    i64 value;
+  };
+  auto check_time = [](SbiReply probe, i64 set_error, ErrorCode expected, u32 expected_calls) {
+    u32 calls = 0;
+    const auto result = hal::timer::prepare_sbi_time([&](u64 eid, u64 fid, u64 arg, u64, u64) noexcept {
+      ++calls;
+      if (calls == 1) {
+        ut::expect(eid == 0x10 && fid == 3 && arg == 0x54494D45);
+        return probe;
+      }
+      ut::expect(eid == 0x54494D45 && fid == 0 && arg == ~u64{0});
+      return SbiReply{.error = set_error, .value = 0};
+    });
+    ut::expect(calls == expected_calls);
+    ut::expect((result ? ErrorCode::Success : result.error()) == expected);
+  };
+  check_time({.error = 0, .value = 0}, 0, ErrorCode::NotSupported, 1);
+  check_time({.error = -1, .value = 1}, 0, ErrorCode::DeviceError, 1);
+  check_time({.error = 0, .value = 1}, -2, ErrorCode::IoError, 2);
+  check_time({.error = 0, .value = 2}, 0, ErrorCode::Success, 2);
+#endif
+
+  platform::PlatformInfo topology{};
+  ut::expect(!platform::order_cpus(0, topology));
+  topology.cpu_count = 17;
+  ut::expect(!platform::order_cpus(0, topology));
+  topology.cpu_count = 2;
+  topology.cpus[0].hardware_id = 1;
+  topology.cpus[1].hardware_id = 1;
+  ut::expect(!platform::order_cpus(1, topology));
+  topology.cpus[1].hardware_id = 2;
+  ut::expect(!platform::order_cpus(3, topology));
+  ut::expect(platform::order_cpus(2, topology));
+  ut::expect(topology.cpus[0].hardware_id == 2);
+  ut::expect(platform::logical_cpu(2, topology) == 0 && platform::logical_cpu(9, topology) == 16);
+  topology.cpu_count = 0;
+  ut::expect(platform::logical_cpu(9, topology) == 0);
   (void)platform::uart_base();
   (void)platform::intc_dist_base();
   (void)platform::intc_cpu_base();
@@ -1281,7 +1315,6 @@ void boot_edges() {
   (void)platform::timer_frequency();
   volatile auto virt_base = platform::kernel_virt_base();
   (void)virt_base;
-  platform::hardware = saved_platform;
 
   arch::switch_to_kernel_stack(arch::get_current_stack_pointer());
   containers::WaitQueueEntry waiter;
@@ -1570,7 +1603,6 @@ void uart_formatting() {
   platform::hardware.uart.valid = valid;
   ut::expect(true);
 }
-
 
 } // namespace
 

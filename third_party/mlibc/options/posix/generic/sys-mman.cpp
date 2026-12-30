@@ -149,7 +149,9 @@ int memfd_create(const char *name, unsigned int flags) {
 
 	return ret;
 }
+#endif /* __MLIBC_LINUX_OPTION */
 
+#if __MLIBC_LINUX_OPTION || __MLIBC_MADVISE_OPTION
 int madvise(void *addr, size_t length, int advice) {
 	if(int e = mlibc::sysdep_or_enosys<Madvise>(addr, length, advice)) {
 		errno = e;
@@ -158,7 +160,9 @@ int madvise(void *addr, size_t length, int advice) {
 
 	return 0;
 }
+#endif
 
+#if __MLIBC_LINUX_OPTION
 int mincore(void *addr, size_t length, unsigned char *vec) {
 	if(int e = mlibc::sysdep_or_enosys<Mincore>(addr, length, vec); e) {
 		errno = e;

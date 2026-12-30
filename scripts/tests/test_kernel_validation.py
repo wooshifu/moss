@@ -142,8 +142,48 @@ def test_full_functional_completion_and_exit_are_both_required():
         emit(state, "end", completed=2, selected=2, failed=0)
 
 
+@pytest.mark.parametrize(
+    "workload,last_case",
+    [
+        ("users.ipc", "queued_reply_exit"),
+        ("scheduler", "runqueue_ownership"),
+        ("users", "pipe_multi_reader"),
+        ("mm.concurrent", "cow_oom_retry"),
+        ("storage", "sdhost"),
+        ("storage.virtio", "sector_io"),
+    ],
+)
+def test_registered_tail_case_must_run(workload, last_case):
+    state = ready(workload)
+    assert state.expected[-1] == last_case
+    for name in state.expected[:-1]:
+        emit(state, "case_start", case=name)
+        emit(state, "case_end", case=name, passed=1, failed=0)
+    with pytest.raises(ValueError, match="missing cases"):
+        emit(state, "end", completed=len(state.cases), selected=len(state.expected), failed=0)
+
+
+def test_users_vm_rejects_starting_kernel_isolation_before_fork_inheritance():
+    state = ready("users.vm")
+    after_publication = state.expected.index("instruction_publication") + 1
+    assert state.expected[after_publication : after_publication + 4] == [
+        "fork_inheritance",
+        "partial_unmap",
+        "shared_anonymous",
+        "kernel_text",
+    ]
+
+    for name in state.expected[:after_publication]:
+        emit(state, "case_start", case=name)
+        emit(state, "case_end", case=name, passed=1, failed=0)
+
+    with pytest.raises(ValueError, match="unexpected case identity/order"):
+        emit(state, "case_start", case="kernel_text")
+
+
 def test_failed_case_keeps_later_cases_and_reports_assertion():
     state = ready("mm.concurrent")
+    assert state.expected[-3:-1] == ["fork_unmap", "active_fork_unmap"]
     for name in state.expected:
         emit(state, "case_start", case=name)
         emit(state, "case_end", case=name, passed=1, failed=int(name == "fault_unmap"))
@@ -152,6 +192,8 @@ def test_failed_case_keeps_later_cases_and_reports_assertion():
         "passed",
         "passed",
         "failed",
+        "passed",
+        "passed",
         "passed",
         "passed",
     ]
@@ -546,12 +588,64 @@ def test_signal_stack_attacks_are_required_for_default_acceptance():
 @pytest.mark.parametrize("arch", ["X64", "RISCV64", "ARM64"])
 def test_arch_specific_defaults_follow_the_native_protocol(arch):
     expected = (
-        kv.FUNCTIONAL + (["users.console_irq"] if arch != "RISCV64" else []) + (kv.TLB_JOIN if arch != "ARM64" else [])
+        kv.FUNCTIONAL
+        + (["irqchip"] if arch == "ARM64" else [])
+        + (["users.console_irq"] if arch != "RISCV64" else [])
+        + (kv.TLB_JOIN if arch != "ARM64" else [])
+        + (["storage.virtio"] if arch != "X64" else [])
     )
     assert kv.functional_workloads(arch) == expected
     assert kv.CATALOG["users.console_irq"] == ["irq_before_registration"]
     assert all(kv.CATALOG[name] == ["registration"] for name in kv.TLB_JOIN)
-    assert not any(name in kv.FUNCTIONAL for name in (*kv.TLB_JOIN, "users.console_irq"))
+    assert not any(name in kv.FUNCTIONAL for name in (*kv.TLB_JOIN, "users.console_irq", "irqchip"))
+
+
+@pytest.mark.parametrize("arch,machine", [("X64", None), ("ARM64", "raspi3b")])
+def test_virtio_disks_require_virt(tmp_path, monkeypatch, arch, machine):
+    assert "storage.virtio" not in kv.functional_workloads(arch, machine)
+    cfg = Artifacts(tmp_path / "manifest.json", arch, "linux-image", {}, {})
+    monkeypatch.setattr(Artifacts, "load", lambda _: cfg)
+    with pytest.raises(kv.typer.BadParameter, match=r"storage\.virtio requires"):
+        kv.run(manifest=cfg.manifest, workload=["storage.virtio"], machine=machine)
+
+
+@pytest.mark.parametrize("damage", ["writable", "protected", None])
+def test_virtio_success_requires_complete_disk_contents(tmp_path, monkeypatch, damage):
+    workload = "storage.virtio"
+    records = [
+        event(workload, "ready", detected_cpus=4, online_mask=15, work_mask=15, ram_bytes=2**31, managed_pages=500000),
+        event(workload, "catalog", case="sector_io"),
+        event(workload, "worker", cpu=0, affinity=1),
+        event(workload, "case_start", case="sector_io"),
+        event(workload, "case_end", case="sector_io", passed=1, failed=0),
+        event(workload, "end", completed=1, selected=1, failed=0),
+    ]
+    directory = tmp_path / "guest"
+    script = f"""
+from pathlib import Path
+root = Path({str(directory)!r})
+with (root / "writable.raw").open("r+b") as disk:
+    disk.seek(3 * 512)
+    disk.write(bytes((i + 0x90) % 256 for i in range(512)))
+"""
+    if damage:
+        script += f'(root / "{damage}.raw").write_bytes(b"bad")\n'
+    script += "\n".join(f"print({('@@MOSS ' + json.dumps(record))!r})" for record in records)
+    monkeypatch.setattr(kv, "build_qemu_args", lambda *args, **kwargs: [sys.executable, "-c", script])
+    cfg = Artifacts(tmp_path / "manifest.json", "ARM64", "linux-image", {}, {})
+    settings = dict(cpus=4, memory_mib=2048, warmup=1, samples=2, order=0, startup_timeout=30)
+    result = kv.run_guest(cfg, workload, directory, settings, 0)
+    assert result["status"] == ("failed" if damage else "passed")
+    if damage:
+        assert damage + ".raw" in result["observed"]
+
+
+@pytest.mark.parametrize("arch", ["X64", "RISCV64"])
+def test_irqchip_rejects_unsupported_guests_before_launch(tmp_path, monkeypatch, arch):
+    cfg = Artifacts(tmp_path / "manifest.json", arch, "linux-image", {}, {})
+    monkeypatch.setattr(Artifacts, "load", lambda _: cfg)
+    with pytest.raises(kv.typer.BadParameter, match="irqchip requires ARM64"):
+        kv.run(manifest=cfg.manifest, workload=["irqchip"])
 
 
 @pytest.mark.parametrize("workload", kv.TLB_JOIN)
@@ -787,6 +881,37 @@ def test_environment_changes_are_not_comparable(change):
     else:
         after["comparison_environment"]["host"]["cpu_governors"]["8"] = "performance"
     assert kv.comparison(before, after)[0]["status"] == "not_comparable"
+
+
+@pytest.mark.parametrize("diagnostic", ["[P] KERNEL PAGE FAULT: no mapping for addr=0x800000000000", ""])
+def test_arm64_fault_selftest_reports_require_evidence(tmp_path, monkeypatch, python_command, diagnostic):
+    workload, case = "self.fault", "kernel_page_fault"
+    records = [
+        event(workload, "ready", detected_cpus=4, online_mask=15, work_mask=15, ram_bytes=2**31, managed_pages=500000),
+        event(workload, "catalog", case=case),
+        event(workload, "worker", cpu=0, affinity=1),
+        event(workload, "case_start", case=case),
+        event(workload, "fatal", case=case, kind="panic"),
+    ]
+    serial = "".join(f"@@MOSS {json.dumps(record)}\n" for record in records) + diagnostic
+    script = f"import time\nprint({serial!r}, flush=True)\ntime.sleep(30)"
+    monkeypatch.setattr(kv, "build_qemu_args", lambda *_args, **_kwargs: python_command(script))
+    monkeypatch.setattr(kv, "capture_failure", lambda *_args: {})
+    cfg = Artifacts(tmp_path / "manifest.json", "ARM64", "linux-image", {}, {})
+    settings = dict(cpus=4, memory_mib=2048, warmup=1, samples=2, order=0, startup_timeout=30, case_timeout=0.1)
+    result = kv.run_guest(cfg, workload, tmp_path / "guest", settings, 0)
+    kv.write_reports({"guests": [result]}, tmp_path)
+
+    guest = json.loads((tmp_path / "results.json").read_text())["guests"][0]
+    node = ET.parse(tmp_path / "junit.xml").find(".//testcase[@name='kernel_page_fault']")
+    assert node is not None
+    if diagnostic:
+        assert (guest["status"], guest["observed"]) == ("passed", "fault")
+        assert list(node) == []
+    else:
+        assert (guest["status"], guest["observed"]) == ("error", "case_timeout")
+        assert node.find("error[@message='case_timeout']") is not None
+    assert guest["expected"] == "fault"
 
 
 def test_junit_preserves_failed_and_unstarted_cases(tmp_path):

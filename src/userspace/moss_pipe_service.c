@@ -249,8 +249,8 @@ int main(int argc, char **argv) {
                    (role == PIPE_WRITER && count > PIPE_BYTES - pipe->length)) {
           response.payload[0] = MOSS_PIPE_WOULD_BLOCK;
         } else {
-          long mapped = syscall2(SYS_MEM_MAP, (long)request.capability,
-                                 role == PIPE_READER ? MOSS_CAP_MAP_WRITE : MOSS_CAP_MAP_READ);
+          long mapped = syscall3(SYS_MEM_MAP_EXACT, (long)request.capability,
+                                 role == PIPE_READER ? MOSS_CAP_MAP_WRITE : MOSS_CAP_MAP_READ, MOSS_MEM_OBJECT_BYTES);
           if (mapped > 0) {
             unsigned int transferred = role == PIPE_READER ? copy_count(count, pipe->length) : count;
             if (role == PIPE_READER) {

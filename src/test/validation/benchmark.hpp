@@ -5,6 +5,9 @@
 
 namespace moss::test::validation {
 extern moss::bench::Clock clock_info;
+#if defined(MOSS_ARCH_X64)
+[[nodiscard]] const char *calibrate_benchmark_pit(moss::bench::Clock &clock);
+#endif
 void record_batch(u64 ticks, usize operations, bool warmup, u64 overhead);
 void timer_benchmark(moss::bench::Context &context, bool wakeup);
 void prepare_clock();

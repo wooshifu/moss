@@ -30,3 +30,21 @@ export import :elf;
 export import :syscall_table;
 export import :syscall_arch;
 export import :main;
+
+namespace moss::kernel::syscall::handlers {
+[[nodiscard]] inline long cap_error(ErrorCode error) noexcept {
+  if (error == ErrorCode::NotFound) {
+    return -errc::EBADF;
+  }
+  if (error == ErrorCode::PermissionDenied) {
+    return -errc::EACCES;
+  }
+  if (error == ErrorCode::ResourceExhausted) {
+    return -errc::EMFILE;
+  }
+  if (error == ErrorCode::OutOfMemory) {
+    return -errc::ENOMEM;
+  }
+  return -errc::EINVAL;
+}
+} // namespace moss::kernel::syscall::handlers

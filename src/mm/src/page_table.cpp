@@ -319,12 +319,66 @@ PageTableEntry *PageTableManager::get_user_pte(PhysAddr pgd_phys, VirtAddr va) {
   return &pte->entries[bd.pte_index];
 }
 
+// Only at the final level does USER without VALID mean a retained PROT_NONE frame.
+static constexpr bool user_entry_occupied(const PageTableEntry &entry, unsigned shift) noexcept {
+  return entry.is_valid() || (shift == PAGE_SHIFT && (entry.raw & page_attr::USER) != 0);
+}
+
+static_assert(user_entry_occupied(PageTableEntry{page_attr::USER}, PAGE_SHIFT));
+static_assert(!user_entry_occupied(PageTableEntry{page_attr::USER}, PAGE_SHIFT + 9));
+
+static bool supported_leaf_type([[maybe_unused]] PageTableEntry entry) noexcept {
+#if defined(MOSS_ARCH_RISCV64)
+  entry.raw |= page_attr::VALID; // Check the retained RWX bits as they would appear after restoration.
+  return !entry.is_table();
+#elif defined(MOSS_ARCH_ARM64)
+  return entry.is_table(); // The final-level page descriptor also requires the TABLE bit.
+#else
+  return true;
+#endif
+}
+
+void PageTableManager::protect_user_page(PhysAddr pgd_phys, VirtAddr va, bool accessible, bool writable) noexcept {
+  if (((pgd_phys | va) & (PAGE_SIZE - 1)) != 0) {
+    return;
+  }
+  auto *leaf = get_user_pte(pgd_phys, va);
+  if (!leaf || (leaf->raw & page_attr::USER) == 0 || !supported_leaf_type(*leaf)) {
+    return;
+  }
+
+  auto value = *leaf;
+  if (!accessible) {
+    value.raw &= ~page_attr::VALID;
+  } else {
+    const auto refs = PageFrameAllocator::page_ref_get(value.get_phys_addr());
+    if (refs == 0) {
+      return;
+    }
+    value.raw |= page_attr::VALID;
+    if (!writable) {
+      value.make_readonly();
+    } else if (!value.is_shared() && refs > 1) {
+      // Fork can share a read-only or inaccessible frame without marking it COW.
+      value.make_readonly();
+      value.set_cow();
+    } else {
+      value.clear_cow();
+      value.make_writable();
+    }
+  }
+  if (value.raw != leaf->raw) {
+    publish_entry(*leaf, value);
+    invalidate_tlb_addr(va);
+  }
+}
+
 static usize count_user_pages(const PageTable *table, unsigned shift, u64 base) noexcept {
   usize pages = 0;
   for (usize i = 0; i < PageTable::ENTRIES_PER_TABLE; ++i) {
     const u64 address = base | (static_cast<u64>(i) << shift);
     const auto &entry = table->entries[i];
-    if (shared_kernel_entry(address, shift) || !entry.is_valid()) {
+    if (shared_kernel_entry(address, shift) || !user_entry_occupied(entry, shift)) {
       continue;
     }
     if (shift == PAGE_SHIFT || !entry.is_table()) {
@@ -347,6 +401,35 @@ usize PageTableManager::resident_user_pages(PhysAddr pgd_phys) noexcept {
   return count_user_pages(get_table_from_physical(pgd_phys), root_shift(), 0);
 }
 
+static VirtAddr next_resident_leaf(const PageTable *table, unsigned shift, VirtAddr start, VirtAddr end) noexcept {
+  for (usize i = (start >> shift) & 511; i < PageTable::ENTRIES_PER_TABLE && start < end; ++i) {
+    const auto &entry = table->entries[i];
+    if (shift == PAGE_SHIFT) {
+      if (user_entry_occupied(entry, shift)) {
+        return start;
+      }
+    } else if (entry.is_valid() && entry.is_table()) {
+      const auto *child = PageTableManager::get_table_from_physical(entry.get_phys_addr());
+      const auto found = next_resident_leaf(child, shift - 9, start, end);
+      if (found < end) {
+        return found;
+      }
+    }
+    // The first entry may start before the requested range.
+    start = ((start >> shift) + 1) << shift;
+  }
+  return end;
+}
+
+VirtAddr PageTableManager::next_resident_user_page(PhysAddr pgd_phys, VirtAddr start, VirtAddr end) noexcept {
+  if (!pgd_phys || start >= end || ((pgd_phys | start | end) & (PAGE_SIZE - 1)) != 0 ||
+      !is_user_range(start, end - start) || pgd_phys == get_physical_address(kernel_pgd) ||
+      pgd_phys == get_physical_address(kernel_high_pgd)) {
+    return end;
+  }
+  return next_resident_leaf(get_table_from_physical(pgd_phys), root_shift(), start, end);
+}
+
 static void prune_empty_user_tables(PageTable *table, unsigned shift, VirtAddr va) noexcept {
   if (shift == PAGE_SHIFT) {
     return;
@@ -361,7 +444,7 @@ static void prune_empty_user_tables(PageTable *table, unsigned shift, VirtAddr v
   // ponytail: scan at most three 512-entry tables; add occupancy counters only
   // if measured unmap throughput justifies maintaining them on every update.
   for (const auto &leaf : child->entries) {
-    if (leaf.is_valid()) {
+    if (user_entry_occupied(leaf, shift - 9)) {
       return;
     }
   }
@@ -375,7 +458,7 @@ static void prune_empty_user_tables(PageTable *table, unsigned shift, VirtAddr v
 // when refcount drops to 0.  Pattern follows free_user_page_tables leaf cleanup.
 void PageTableManager::unmap_user_page(PhysAddr pgd_phys, VirtAddr va) noexcept {
   auto *pte_entry = get_user_pte(pgd_phys, va);
-  if (!pte_entry || !pte_entry->is_valid()) {
+  if (!pte_entry || !user_entry_occupied(*pte_entry, PAGE_SHIFT)) {
     return;
   }
 
@@ -446,7 +529,7 @@ static VoidResult check_empty_user_tables(const PageTable *table, unsigned shift
       continue;
     }
     const auto &entry = table->entries[i];
-    if (!entry.is_valid()) {
+    if (!user_entry_occupied(entry, shift)) {
       continue;
     }
     if (shift == 12) {
@@ -472,19 +555,13 @@ static VoidResult prepare_user_clone(const PageTable *src, const PageTable *dst,
       continue;
     }
     const auto &entry = src->entries[i];
-    if (!entry.is_valid()) {
+    if (!user_entry_occupied(entry, shift)) {
       continue;
     }
     if (shift == 12) {
-#if defined(MOSS_ARCH_RISCV64)
-      if (entry.is_table()) {
+      if (!supported_leaf_type(entry)) {
         return VoidResult{ErrorCode::NotSupported};
       }
-#elif defined(MOSS_ARCH_ARM64)
-      if (!entry.is_table()) {
-        return VoidResult{ErrorCode::NotSupported};
-      }
-#endif
       if ((entry.raw & page_attr::USER) == 0 || PageFrameAllocator::page_ref_get(entry.get_phys_addr()) == 0) {
         return VoidResult{ErrorCode::InvalidState};
       }
@@ -520,7 +597,7 @@ static void commit_user_clone(PageTable *src, PageTable *dst, unsigned shift, u6
       continue;
     }
     auto &source = src->entries[i];
-    if (!source.is_valid()) {
+    if (!user_entry_occupied(source, shift)) {
       continue;
     }
     auto &target = dst->entries[i];
@@ -631,7 +708,7 @@ void PageTableManager::free_user_page_tables(PhysAddr pgd_phys) {
 
       for (usize i2 = 0; i2 < ENTRIES; i2++) {
         auto &pmde = pmd->entries[i2];
-        if (!pmde.is_valid()) {
+        if (!user_entry_occupied(pmde, shift - 2 * 9)) {
           continue;
         }
 
@@ -661,7 +738,7 @@ void PageTableManager::free_user_page_tables(PhysAddr pgd_phys) {
         // Free all leaf pages (COW-aware: only free when refcount drops to 0)
         for (usize i3 = 0; i3 < ENTRIES; i3++) {
           auto &ptee = pte->entries[i3];
-          if (ptee.is_valid()) {
+          if (user_entry_occupied(ptee, PAGE_SHIFT)) {
             PhysAddr leaf_pa = ptee.get_phys_addr();
             u32 remaining = PageFrameAllocator::page_ref_dec(leaf_pa);
             if (remaining == 0) {
@@ -739,7 +816,7 @@ VoidResult PageTableManager::map_user_page(PhysAddr pgd_phys, VirtAddr va, PhysA
   }
 
   auto &leaf = table->entries[(va >> 12) & 511];
-  if (leaf.is_valid()) {
+  if (user_entry_occupied(leaf, PAGE_SHIFT)) {
     return VoidResult{ErrorCode::AlreadyExists};
   }
   PageTableEntry value;

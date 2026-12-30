@@ -71,7 +71,8 @@ enum {
   MOSS_PROCESS_NOT_DIRECTORY = 15,
   MOSS_PROCESS_IS_DIRECTORY = 16,
   MOSS_PROCESS_READ_ONLY = 17,
-  MOSS_PROCESS_NO_SPACE = 18
+  MOSS_PROCESS_NO_SPACE = 18,
+  MOSS_PROCESS_CHILD_EXECUTED = 19
 };
 // BAD_DESCRIPTOR also covers I/O through a descriptor opened without the
 // requested access mode, matching POSIX EBADF rather than process DENIED.
