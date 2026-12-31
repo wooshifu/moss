@@ -500,8 +500,16 @@ directory, creation ownership, inherited descriptors, and fork/exec credentials.
 `vfs/access_permissions` repeats owner/group/other precedence and rejected
 namespace mutations for 64 lifecycles with exact pool/heap recovery.
 [ADR-0038](adr/0038-keep-posix-credentials-in-process.md) covers the kernel
-credential path. Supplementary groups, set-ID executables and complete POSIX
-permissions still need separate work.
+credential path.
+
+`users.libc/file_modes` checks [ADR-0074](adr/0074-change-file-modes-owners-and-set-id-execution.md).
+A fresh process starts with mask `022`. Fork inherits it and exec keeps it. The case creates files and
+a sticky directory through the mask. It covers root and owner `chmod`, `fchmod`, `chown` and `fchown`,
+including `-1` IDs and `EPERM` for non-owners. It checks set-ID clearing after ownership changes,
+unprivileged writes and truncation. A copied image runs as UID/GID 99 with set-user-ID and
+set-group-ID bits. The child checks its effective IDs and regains each saved ID.
+`users.busybox/chmod_chown` runs the `chmod`, `chown` and `chgrp` applets with numeric IDs.
+Symbolic links and managed-session permission policy remain outside these checks.
 
 The `users.timers` suite requires at least three CPUs. `absolute_sleep` and
 `invalid_arguments` check [native clock IDs](adr/0073-validate-native-clock-ids.md),

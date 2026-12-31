@@ -425,7 +425,7 @@ ADR-0008～0033 中的实现记录不是完成声明；其强制服务迁移边�
 - [ ] **Memory reclaim** — Explicit private page discard passed QEMU checks. Implement reclaimable page ownership, replacement policy and watermark-triggered recovery. (§3.124–125)
 - [ ] **Memory compaction** — The current API returns `NotSupported`. Implement migration, PTE/TLB updates, scanning and triggers. (§3.29)
 - [ ] **POSIX shared memory** — Named objects under `/dev/shm`, fork, descriptor coherence, unlink and name reuse passed QEMU. Empty mappings and EOF faults passed QEMU. Live growth and shrink passed QEMU, including truncation to zero and zero-filled regrowth. Complete reclaim, contention and board checks. (§3.129, §3.134–135, §3.141, §3.161)
-- [ ] **Credentials and permissions** — Supplementary groups, fork and exec inheritance, BusyBox and path checks passed QEMU. Complete set-ID executables, managed-session policy and board acceptance. (§3.122)
+- [ ] **Credentials and permissions** — Supplementary groups, fork and exec inheritance, BusyBox and path checks passed QEMU. [Mode and owner changes, the creation mask and set-ID executables](docs/adr/0074-change-file-modes-owners-and-set-id-execution.md) passed QEMU (§3.169). Complete managed-session policy and board acceptance. (§3.122)
 
 ## `e7fe8c91` 内存修复的验证证据
 

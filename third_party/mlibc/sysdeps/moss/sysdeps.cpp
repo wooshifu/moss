@@ -364,6 +364,37 @@ int Sysdeps<Faccessat>::operator()(int dirfd, const char *path, int mode, int fl
     return ENOSYS;
   return Sysdeps<Access>{}(path, mode);
 }
+int Sysdeps<Chmod>::operator()(const char *path, mode_t mode) {
+  return error(syscall2(SYS_CHMOD, reinterpret_cast<long>(path), mode));
+}
+int Sysdeps<Fchmod>::operator()(int fd, mode_t mode) { return error(syscall2(SYS_FCHMOD, fd, mode)); }
+int Sysdeps<Fchmodat>::operator()(int dirfd, const char *path, mode_t mode, int flags) {
+  // Moss has no symbolic links yet; refuse instead of guessing a no-follow result.
+  if (flags & AT_SYMLINK_NOFOLLOW)
+    return ENOTSUP;
+  if (flags)
+    return EINVAL;
+  if (dirfd != AT_FDCWD && (!path || *path != '/'))
+    return ENOSYS;
+  return Sysdeps<Chmod>{}(path, mode);
+}
+int Sysdeps<Fchownat>::operator()(int dirfd, const char *path, uid_t owner, gid_t group, int flags) {
+  if (flags & ~(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW))
+    return EINVAL;
+  if ((flags & AT_EMPTY_PATH) && path && !*path)
+    return error(syscall3(SYS_FCHOWN, dirfd, owner, group));
+  if (dirfd != AT_FDCWD && (!path || *path != '/'))
+    return ENOSYS;
+  // Without symbolic links, lchown's AT_SYMLINK_NOFOLLOW names the same file.
+  return error(syscall3(SYS_CHOWN, reinterpret_cast<long>(path), owner, group));
+}
+int Sysdeps<Umask>::operator()(mode_t mode, mode_t *old) {
+  long result = syscall1(SYS_UMASK, mode);
+  if (result < 0)
+    return error(result);
+  *old = static_cast<mode_t>(result);
+  return 0;
+}
 int Sysdeps<Uname>::operator()(struct utsname *out) {
   // The pinned public layout matches Moss's six fixed-width native fields.
   static_assert(sizeof(*out) == 6 * 65 && offsetof(utsname, sysname) == 0 && offsetof(utsname, nodename) == 65 &&

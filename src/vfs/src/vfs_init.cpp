@@ -1683,9 +1683,9 @@ static long ramfs_create(Inode *dir, const char *name, u32 length, FileType type
   }
   inode->ino = g_ramfs_next_ino++;
   inode->type = type;
-  // 0777 retains only the three rwx triplets; file type comes from the validated
-  // argument. A new directory starts with its parent name and "." links (2).
-  inode->mode = (type == FileType::Directory ? S_IFDIR : S_IFREG) | (mode & 0777U);
+  // Callers apply the creation mask; the file type comes from the validated argument.
+  // A new directory starts with its parent name and "." links (2).
+  inode->mode = (type == FileType::Directory ? S_IFDIR : S_IFREG) | (mode & 07777U);
   inode->nlink = type == FileType::Directory ? 2 : 1;
   inode->sb = dir->sb;
   inode->inode_ops = type == FileType::Directory ? &g_ramfs_dir_iops : nullptr;

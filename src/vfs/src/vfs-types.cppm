@@ -142,6 +142,8 @@ inline constexpr u32 S_IFIFO = 0010000;  // FIFO/pipe
 inline constexpr u32 S_IFSOCK = 0140000; // socket
 inline constexpr u32 S_IFLNK = 0120000;  // symbolic link
 
+inline constexpr u32 S_ISUID = 04000; // set user ID on execution
+inline constexpr u32 S_ISGID = 02000; // set group ID on execution
 inline constexpr u32 S_ISVTX = 01000; // sticky directory
 
 inline constexpr u32 S_IRWXU = 00700; // owner read/write/execute
@@ -167,6 +169,7 @@ inline constexpr u32 S_IXOTH = 00001;
 // adapter. Negative values are syscall errors, not filesystem-specific status IDs.
 enum class VfsError : u32 {
   None = 0,
+  NotPermitted = 1,    // EPERM
   NoEntry = 2,         // ENOENT
   Interrupted = 4,     // EINTR
   IoError = 5,         // EIO

@@ -90,6 +90,9 @@ The `setuid`, `setgid`, `seteuid` and `setegid` adapters use the production sysc
 `access` calls `SYS_ACCESS` to check path permissions using the caller's real user and group IDs.
 `faccessat` requires zero flags and either an absolute path or `AT_FDCWD`. It delegates these checks to
 `access` and returns `ENOSYS` for other requests.
+`chmod`, `fchmod`, `umask` and the path and descriptor forms of `fchownat` use the
+[ADR-0074](adr/0074-change-file-modes-owners-and-set-id-execution.md) slots. `fchmodat` and path `fchownat` accept
+the same directories as `faccessat`. `fchmodat` returns `ENOTSUP` for `AT_SYMLINK_NOFOLLOW` until Moss has links.
 
 [Ordinary process groups](adr/0056-control-ordinary-process-groups-in-the-kernel.md) use
 `SYS_SETPGID` (slot 188) for both arguments. Slot 26 keeps its zero-argument behavior.
@@ -183,9 +186,10 @@ while the public sleep adapter keeps its writable remainder. The
 checks both native sleep arguments.
 
 ARM64, x64 and RV64 use static mlibc. The [BusyBox configuration](../third_party/busybox/moss.config) and
-[CMake source list](../third_party/busybox/moss-sources.cmake) select 28 BusyBox applets including both shell names
-(`ash` and `sh`), `basename`, `cat`, `cmp`, `cp`, `cut`, `dirname`, `find`, `free`, `grep`, `head`, `kill`, `ls`,
-`mkdir`, `mv`, `nproc`, `ps`, `rm`, `rmdir`, `sleep`, `sort`, `tee`, `top`, `tr`, `uname`, `uniq` and `wc`.
+[CMake source list](../third_party/busybox/moss-sources.cmake) select 31 BusyBox applets including both shell names
+(`ash` and `sh`), `basename`, `cat`, `chgrp`, `chmod`, `chown`, `cmp`, `cp`, `cut`, `dirname`, `find`, `free`, `grep`,
+`head`, `kill`, `ls`, `mkdir`, `mv`, `nproc`, `ps`, `rm`, `rmdir`, `sleep`, `sort`, `tee`, `top`, `tr`, `uname`,
+`uniq` and `wc`.
 Ash supplies `echo`, `printf` and `test` as builtins. `find` supports name, path, type and size filters, depth
 bounds, Boolean expressions and NUL-delimited output. Time filters, execution, deletion and the `sed` applet
 are disabled. Verbose command help is uncompressed.

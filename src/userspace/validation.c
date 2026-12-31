@@ -717,7 +717,14 @@ void _start(long argc, const char **argv) {
         "! /busybox.elf find /find-protected -exec /busybox.elf rm /find-protected/file \\; 2>/dev/null && "
         "! /busybox.elf find /find-protected -delete 2>/dev/null && "
         "[ \"$(/busybox.elf cat /find-protected/file)\" = keep ] && /busybox.elf rm -rf /find-protected && "
-        "printf 'find restrictions ok\\n' && exit 37; exit 98"};
+        "printf 'find restrictions ok\\n' && exit 37; exit 98",
+        // A new owner clears S_ISUID. This ls profile prints numeric IDs only with -n and has no timestamps.
+        "umask 022 && : > /mode-busybox && /busybox.elf chmod 4750 /mode-busybox && "
+        "/busybox.elf ls -l /mode-busybox | /busybox.elf cut -c1-10 && "
+        "/busybox.elf chown 7:8 /mode-busybox && /busybox.elf chgrp 9 /mode-busybox && "
+        "/busybox.elf ls -ln /mode-busybox | /busybox.elf tr -s ' ' | /busybox.elf cut -d' ' -f1,3,4 && "
+        "/busybox.elf chmod g+s,o=r /mode-busybox && /busybox.elf ls -l /mode-busybox | /busybox.elf cut -c1-10 && "
+        "/busybox.elf rm /mode-busybox && exit 37; exit 98"};
     // Keep fixture order aligned with the kernel and host users.busybox catalogs.
     // Exact stdout and the existing exit marker must both match for each applet.
     const char *expected[] = {"", "moss\n", "", "pipeline ok\n",
@@ -728,7 +735,7 @@ void _start(long argc, const char **argv) {
                               "tee payload\n", "cmp ok\n", "moss\n", "/usr/local\n", "rmdir ok\n", "Moss\nmoss\nMoss\n",
                               "kill ok\n",
                               "/find-work/keep.txt\n/find-work/drop.log\n/find-work/keep.txt\n/find-work/keep.txt\n",
-                              "find restrictions ok\n"};
+                              "find restrictions ok\n", "-rwsr-x---\n-rwxr-x--- 7 9\n-rwxr-sr--\n"};
     _Static_assert(sizeof(scripts) / sizeof(scripts[0]) == sizeof(expected) / sizeof(expected[0]),
                    "Every BusyBox fixture needs exact expected stdout");
     for (long test = 0; test < (long)(sizeof(scripts) / sizeof(scripts[0])); ++test) {
@@ -778,7 +785,7 @@ void _start(long argc, const char **argv) {
     }
     control(3, 0, 0);
   } else if (mode == 20 || mode == 26) {
-    const char *libc_programs[] = {"runtime", "permissions"};
+    const char *libc_programs[] = {"runtime", "permissions", "file-modes"};
     const char *system_programs[] = {"system-snapshot", "system-affinity", "system-memory", "system-commands"};
     const char **programs = mode == 20 ? libc_programs : system_programs;
     const long count = mode == 20 ? sizeof(libc_programs) / sizeof(libc_programs[0])

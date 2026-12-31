@@ -215,5 +215,7 @@
   SYS_SIGPENDING = 191,
   SYS_PREAD = 192,
   SYS_PWRITE = 193,
+  SYS_FCHMOD = 194,
+  SYS_FCHOWN = 195,
   // Total syscall count marker
-  MAX_SYSCALL = 194
+  MAX_SYSCALL = 196

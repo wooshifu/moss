@@ -53,6 +53,14 @@ long do_getdents(void *fd_table_ptr, long fd, OutputBuffer buffer) noexcept;
 long do_getcwd(void *fd_table_ptr, OutputBuffer buffer) noexcept;
 long do_chdir(void *fd_table_ptr, const char *path, AccessIdentity identity = {}) noexcept;
 
+/// Change permission bits or ownership with effective credentials; 0xFFFFFFFF keeps an ID.
+long do_chmod(void *fd_table_ptr, const char *path, u32 mode, AccessIdentity identity) noexcept;
+long do_fchmod(void *fd_table_ptr, long fd, u32 mode, AccessIdentity identity) noexcept;
+long do_chown(void *fd_table_ptr, const char *path, u32 uid, u32 gid, AccessIdentity identity) noexcept;
+long do_fchown(void *fd_table_ptr, long fd, u32 uid, u32 gid, AccessIdentity identity) noexcept;
+/// A non-root writer removes set-ID bits from a regular file open for writing.
+void do_clear_setid(void *fd_table_ptr, long fd, AccessIdentity identity) noexcept;
+
 /// Native duplication and descriptor/status flag operations.
 long do_fcntl(void *fd_table_ptr, long fd, long command, long argument = 0) noexcept;
 

@@ -293,7 +293,7 @@ CATALOG = {
     ],
     "users.lifecycle": ["core_paths_recovery"],
     "users.applications": ["core_application_recovery"],
-    "users.libc": ["static_runtime", "filesystem_permissions"],
+    "users.libc": ["static_runtime", "filesystem_permissions", "file_modes"],
     "users.sysinfo": ["snapshot", "affinity", "memory", "commands"],
     "users.exec": [
         "rejects_invalid_entry",
@@ -353,6 +353,7 @@ CATALOG = {
         "kill",
         "find",
         "find_rejects_unsupported",
+        "chmod_chown",
     ],
     "users.timers": [
         "relative_sleep",
@@ -485,8 +486,8 @@ CATALOG = {
         )
     },
 }
-# 共享文件缩短后，逐页复制在旧映射撤销前也须遵守新的整页边界。
-CATALOG_VERSION = 140
+# File modes, owners, the creation mask and set-ID execution gained users.libc and users.busybox cases.
+CATALOG_VERSION = 141
 FUNCTIONAL = [
     "drivers",
     "storage",

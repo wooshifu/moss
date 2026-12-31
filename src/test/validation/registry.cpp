@@ -211,6 +211,7 @@ void declare_cases() {
   ut::register_suite("users.libc", [] {
     ut::register_test("static_runtime", empty_case);
     ut::register_test("filesystem_permissions", empty_case);
+    ut::register_test("file_modes", empty_case);
   });
   ut::register_suite("users.sysinfo", [] {
     ut::register_test("snapshot", empty_case);
@@ -281,6 +282,7 @@ void declare_cases() {
     ut::register_test("kill", empty_case);
     ut::register_test("find", empty_case);
     ut::register_test("find_rejects_unsupported", empty_case);
+    ut::register_test("chmod_chown", empty_case);
   });
   ut::register_suite("users.signals", [] {
     ut::register_test("basic_handler", empty_case);

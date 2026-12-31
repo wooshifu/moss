@@ -2012,6 +2012,7 @@ static long do_execve(long pathname_addr, long argv_addr, long envp_addr, Handle
   shared_ptr<mm::FileImage> image;
   const u8 *image_data;
   usize image_size;
+  containers::Optional<u32> setid_user, setid_group;
   {
     const auto ids = proc->credentials();
     containers::LockGuard<containers::IrqSpinLock> guard(vfs::namespace_lock);
@@ -2028,6 +2029,13 @@ static long do_execve(long pathname_addr, long argv_addr, long envp_addr, Handle
     }
     if ((!inode->data && !inode->ramfs_mutable) || !inode->size) {
       return -errc::ENOEXEC;
+    }
+    // Sample set-ID metadata with the image it authorizes (ADR-0074).
+    if (inode->mode & vfs::S_ISUID) {
+      setid_user = inode->uid;
+    }
+    if ((inode->mode & (vfs::S_ISGID | vfs::S_IXGRP)) == (vfs::S_ISGID | vfs::S_IXGRP)) {
+      setid_group = inode->gid;
     }
     image_data = inode->data;
     image_size = inode->size;
@@ -2218,7 +2226,7 @@ static long do_execve(long pathname_addr, long argv_addr, long envp_addr, Handle
   // offsets[argc] begins envp; exclude environment strings from monitoring.
   const usize command_bytes = argc < args->count ? args->offsets[argc] : args->used;
   proc->set_command(args->strings, command_bytes);
-  proc->save_exec_credentials();
+  proc->save_exec_credentials(setid_user, setid_group);
   proc->reset_signal_actions_for_exec();
   cur->alt_stack_sp = cur->alt_stack_size = 0;
   cur->alt_stack_flags = ss_flags::SS_DISABLE;
@@ -2863,8 +2871,8 @@ long sys_open(long pathname_addr, long flags, long mode, long /*unused*/, long /
     return -errc::ESRCH;
   }
   const auto ids = proc->credentials();
-  return moss::kernel::vfs::syscall::do_open(fdt, path_buf, static_cast<u32>(flags), static_cast<u32>(mode),
-                                             effective_identity(ids));
+  return moss::kernel::vfs::syscall::do_open(fdt, path_buf, static_cast<u32>(flags),
+                                             static_cast<u32>(mode) & ~proc->umask(), effective_identity(ids));
 }
 
 long sys_close(long fd, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/) noexcept {
@@ -2916,6 +2924,11 @@ static long file_io(long fd, long buf_addr, long count, containers::Optional<i64
           return static_cast<AddressSpace *>(context)->copy_from_user(dst, src, n);
         },
         file_overlap);
+    if (size) {
+      if (auto proc = current_process()) {
+        vfs::syscall::do_clear_setid(fdt, fd, effective_identity(proc->credentials()));
+      }
+    }
     return vfs::syscall::do_write(fdt, fd, buffer, offset);
   } else {
     return vfs::syscall::do_read(fdt, fd, user_output(space.get(), address, size), offset);
@@ -3024,7 +3037,79 @@ long sys_truncate(long path_addr, long length, long /*unused*/, long /*unused*/,
 }
 
 long sys_ftruncate(long fd, long length, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/) noexcept {
+  if (auto proc = process::current_process(); proc && length >= 0) {
+    vfs::syscall::do_clear_setid(proc->fd_table(), fd, effective_identity(proc->credentials()));
+  }
   return vfs::syscall::do_ftruncate(get_current_fd_table(), fd, length);
+}
+
+// Mode arguments carry a 32-bit mode_t; only permission and set-ID bits are kept (ADR-0074).
+long sys_chmod(long path_addr, long mode, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/) noexcept {
+  if (mode < 0 || mode > 0xFFFFFFFFL) {
+    return -errc::EINVAL;
+  }
+  char path[vfs::MAX_PATH_LEN];
+  if (long error = copy_string_from_user(path, static_cast<u64>(path_addr), sizeof(path)); error < 0) {
+    return error;
+  }
+  auto proc = process::current_process();
+  if (!proc) {
+    return -errc::ESRCH;
+  }
+  const auto ids = proc->credentials();
+  return vfs::syscall::do_chmod(proc->fd_table(), path, static_cast<u32>(mode), effective_identity(ids));
+}
+
+long sys_fchmod(long fd, long mode, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/) noexcept {
+  if (mode < 0 || mode > 0xFFFFFFFFL) {
+    return -errc::EINVAL;
+  }
+  auto proc = process::current_process();
+  if (!proc) {
+    return -errc::ESRCH;
+  }
+  const auto ids = proc->credentials();
+  return vfs::syscall::do_fchmod(proc->fd_table(), fd, static_cast<u32>(mode), effective_identity(ids));
+}
+
+// 0xFFFFFFFF, the uid_t/gid_t value of -1, keeps the current owner or group.
+static bool valid_owner(long id) noexcept { return id >= 0 && id <= 0xFFFFFFFFL; }
+
+long sys_chown(long path_addr, long uid, long gid, long /*unused*/, long /*unused*/, long /*unused*/) noexcept {
+  if (!valid_owner(uid) || !valid_owner(gid)) {
+    return -errc::EINVAL;
+  }
+  char path[vfs::MAX_PATH_LEN];
+  if (long error = copy_string_from_user(path, static_cast<u64>(path_addr), sizeof(path)); error < 0) {
+    return error;
+  }
+  auto proc = process::current_process();
+  if (!proc) {
+    return -errc::ESRCH;
+  }
+  const auto ids = proc->credentials();
+  return vfs::syscall::do_chown(proc->fd_table(), path, static_cast<u32>(uid), static_cast<u32>(gid),
+                                effective_identity(ids));
+}
+
+long sys_fchown(long fd, long uid, long gid, long /*unused*/, long /*unused*/, long /*unused*/) noexcept {
+  if (!valid_owner(uid) || !valid_owner(gid)) {
+    return -errc::EINVAL;
+  }
+  auto proc = process::current_process();
+  if (!proc) {
+    return -errc::ESRCH;
+  }
+  const auto ids = proc->credentials();
+  return vfs::syscall::do_fchown(proc->fd_table(), fd, static_cast<u32>(uid), static_cast<u32>(gid),
+                                 effective_identity(ids));
+}
+
+// POSIX umask always succeeds; only the permission bits of the argument are kept.
+long sys_umask(long mask, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/,
+               long /*unused*/) noexcept {
+  auto proc = process::current_process();
+  return proc ? static_cast<long>(proc->exchange_umask(static_cast<u32>(mask))) : -errc::ESRCH;
 }
 
 long sys_chdir(long path_addr, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/,
@@ -3046,7 +3131,7 @@ long sys_mkdir(long path_addr, long mode, long /*unused*/, long /*unused*/, long
   if (long error = copy_string_from_user(path, static_cast<u64>(path_addr), sizeof(path)); error < 0) {
     return error;
   }
-  if (mode < 0 || mode > 0777) {
+  if (mode < 0 || mode > 07777) {
     return -errc::EINVAL;
   }
   auto proc = process::current_process();
@@ -3054,7 +3139,9 @@ long sys_mkdir(long path_addr, long mode, long /*unused*/, long /*unused*/, long
     return -errc::ESRCH;
   }
   const auto ids = proc->credentials();
-  return vfs::syscall::do_mkdir(path, static_cast<u32>(mode), effective_identity(ids), proc->fd_table());
+  // Directories keep the sticky bit but ignore set-ID bits, as on Linux (ADR-0074).
+  const auto kept = static_cast<u32>(mode) & (vfs::S_ISVTX | 0777U) & ~proc->umask();
+  return vfs::syscall::do_mkdir(path, kept, effective_identity(ids), proc->fd_table());
 }
 
 long sys_rmdir(long path_addr, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/,
@@ -4027,9 +4114,9 @@ const SyscallDescriptor SYSCALL_TABLE[static_cast<int>(SyscallNumber::MAX_SYSCAL
     {"fstat", handlers::sys_fstat, 2, true, "获取文件描述符状态"},
     {"lstat", handlers::sys_stat, 2, true, "获取链接文件状态"},
     {"access", handlers::sys_access, 2, true, "Check access using real credentials"},
-    {"chmod", handlers::sys_not_implemented, 2, false, "修改文件权限"},
-    {"chown", handlers::sys_not_implemented, 3, false, "修改文件所有者"},
-    {"umask", handlers::sys_not_implemented, 1, false, "设置文件创建掩码"},
+    {"chmod", handlers::sys_chmod, 2, true, "Change file mode bits"},
+    {"chown", handlers::sys_chown, 3, true, "Change file owner and group"},
+    {"umask", handlers::sys_umask, 1, true, "Set the file creation mask"},
     {"dup", handlers::sys_dup, 1, true, "复制文件描述符"},
     {"dup2", handlers::sys_dup2, 2, true, "复制文件描述符到指定位置"},
     {"pipe", handlers::sys_pipe, 1, true, "创建管道"},
@@ -4192,7 +4279,9 @@ const SyscallDescriptor SYSCALL_TABLE[static_cast<int>(SyscallNumber::MAX_SYSCAL
     {"ppoll", handlers::sys_ppoll, 5, true, "Wait for descriptor readiness with a temporary signal mask"},
     {"sigpending", handlers::sys_sigpending, 0, true, "Inspect blocked pending signals"},
     {"pread", handlers::sys_pread, 4, true, "Read at a file offset"},
-    {"pwrite", handlers::sys_pwrite, 4, true, "Write at a file offset"}};
+    {"pwrite", handlers::sys_pwrite, 4, true, "Write at a file offset"},
+    {"fchmod", handlers::sys_fchmod, 2, true, "Change open file mode bits"},
+    {"fchown", handlers::sys_fchown, 3, true, "Change open file owner and group"}};
 
 // 系统调用分发器实现
 long SyscallDispatcher::dispatch(long syscall_number, long arg0, long arg1, long arg2, long arg3, long arg4,

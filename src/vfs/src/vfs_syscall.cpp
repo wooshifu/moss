@@ -22,6 +22,87 @@ static Dentry *working_directory(void *table) noexcept {
   return table ? static_cast<FdTable *>(table)->working_directory() : nullptr;
 }
 
+// Linux keeps S_ISGID without group execute, where it marks mandatory locking instead of set-group-ID.
+static void clear_setid_locked(Inode &inode) noexcept {
+  inode.mode &= ~(S_ISUID | ((inode.mode & S_IXGRP) ? S_ISGID : 0U));
+}
+
+static long chmod_locked(Inode &inode, u32 mode, AccessIdentity identity) noexcept {
+  if (identity.uid != 0 && identity.uid != inode.uid) {
+    return -static_cast<long>(VfsError::NotPermitted);
+  }
+  if (identity.uid != 0 && !identity.in_group(inode.gid)) {
+    mode &= ~S_ISGID;
+  }
+  inode.mode = (inode.mode & S_IFMT) | (mode & 07777U);
+  return 0;
+}
+
+static long chown_locked(Inode &inode, u32 uid, u32 gid, AccessIdentity identity) noexcept {
+  constexpr u32 keep = 0xFFFFFFFFU;
+  uid = uid == keep ? inode.uid : uid;
+  gid = gid == keep ? inode.gid : gid;
+  if (identity.uid != 0 &&
+      (identity.uid != inode.uid || uid != inode.uid || (gid != inode.gid && !identity.in_group(gid)))) {
+    return -static_cast<long>(VfsError::NotPermitted);
+  }
+  inode.uid = uid;
+  inode.gid = gid;
+  if (!inode.is_directory()) {
+    clear_setid_locked(inode);
+  }
+  return 0;
+}
+
+static long change_path(void *fd_table_ptr, const char *path, AccessIdentity identity, auto change) noexcept {
+  if (!path) {
+    return -static_cast<long>(VfsError::InvalidArg);
+  }
+  containers::LockGuard<containers::IrqSpinLock> guard(namespace_lock);
+  VfsError error = VfsError::NoEntry;
+  auto *entry = resolve_path_locked(path, &error, working_directory(fd_table_ptr), identity);
+  return entry && entry->inode ? change(*entry->inode) : -static_cast<long>(error);
+}
+
+static long change_fd(void *fd_table_ptr, long fd, auto change) noexcept {
+  auto *fdt = static_cast<FdTable *>(fd_table_ptr);
+  auto file = fdt ? fdt->acquire_file(fd) : FileRef{};
+  if (!file) {
+    return -static_cast<long>(VfsError::BadFd);
+  }
+  if (!file->inode) {
+    return -static_cast<long>(VfsError::InvalidArg);
+  }
+  containers::LockGuard<containers::IrqSpinLock> guard(namespace_lock);
+  return change(*file->inode);
+}
+
+long do_chmod(void *fd_table_ptr, const char *path, u32 mode, AccessIdentity identity) noexcept {
+  return change_path(fd_table_ptr, path, identity, [&](Inode &inode) { return chmod_locked(inode, mode, identity); });
+}
+
+long do_fchmod(void *fd_table_ptr, long fd, u32 mode, AccessIdentity identity) noexcept {
+  return change_fd(fd_table_ptr, fd, [&](Inode &inode) { return chmod_locked(inode, mode, identity); });
+}
+
+long do_chown(void *fd_table_ptr, const char *path, u32 uid, u32 gid, AccessIdentity identity) noexcept {
+  return change_path(fd_table_ptr, path, identity,
+                     [&](Inode &inode) { return chown_locked(inode, uid, gid, identity); });
+}
+
+long do_fchown(void *fd_table_ptr, long fd, u32 uid, u32 gid, AccessIdentity identity) noexcept {
+  return change_fd(fd_table_ptr, fd, [&](Inode &inode) { return chown_locked(inode, uid, gid, identity); });
+}
+
+void do_clear_setid(void *fd_table_ptr, long fd, AccessIdentity identity) noexcept {
+  auto *fdt = static_cast<FdTable *>(fd_table_ptr);
+  auto file = identity.uid != 0 && fdt ? fdt->acquire_file(fd) : FileRef{};
+  if (file && file->inode && file->inode->is_regular() && (file->flags & O_ACCMODE) != O_RDONLY) {
+    containers::LockGuard<containers::IrqSpinLock> guard(namespace_lock);
+    clear_setid_locked(*file->inode);
+  }
+}
+
 long do_access(void *fd_table_ptr, const char *path, long mode, AccessIdentity identity) noexcept {
   if (mode < 0 || mode > 7) {
     return -static_cast<long>(VfsError::InvalidArg);
@@ -307,6 +388,9 @@ long do_truncate(void *fd_table_ptr, const char *path, i64 length, AccessIdentit
   }
   if (inode.is_regular() && !can_access(inode, identity, 2)) {
     return -static_cast<long>(VfsError::PermDenied);
+  }
+  if (inode.is_regular() && identity.uid != 0) {
+    clear_setid_locked(inode);
   }
   return ramfs::resize_locked(inode, static_cast<usize>(length));
 }

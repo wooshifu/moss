@@ -2690,7 +2690,8 @@ void syscall_edge_paths() {
   ut::expect(fixture.address_space->copy_from_user(nullptr, code + 64, 0) == 0);
   ut::expect(sys_stat(unmapped, code + 3 * page, 0, 0, 0, 0) == -syscall::errc::EFAULT);
   ut::expect(sys_mkdir(unmapped, 0755, 0, 0, 0, 0) == -syscall::errc::EFAULT);
-  ut::expect(sys_mkdir(code + 64, 512L, 0, 0, 0, 0) == -syscall::errc::EINVAL);
+  // mkdir keeps S_ISVTX (01000) under ADR-0074; bits above 07777 remain invalid.
+  ut::expect(sys_mkdir(code + 64, 010000L, 0, 0, 0, 0) == -syscall::errc::EINVAL);
 
   // Memory range validation and a complete VMA removal.
   ut::expect(sys_mmap(0, 0x7fffffffffffffffL, 0x3, 0x22, -1, 0) < 0);

@@ -405,6 +405,8 @@ static int filesystem_permissions_runtime(void) {
   // Directory modes 0555/0777/0700 distinguish search-only, public mutation
   // and owner-only search; file modes 0600/0000 separate owner access from
   // the initial create-open exception. The child drops to UID/GID 99.
+  // These exact modes test permission checks, not the default creation mask.
+  umask(0);
   if (mkdir("/permission-lock", 0555) || mkdir("/permission-open", 0777) || mkdir("/permission-hidden", 0700) ||
       mkdir("/permission-lock/sub", 0777)) {
     return 1;
@@ -616,6 +618,179 @@ static int filesystem_permissions_runtime(void) {
   if (unlink("/permission-lock/data") || unlink("/permission-lock/program") || rmdir("/permission-lock/sub") ||
       rmdir("/permission-lock") || rmdir("/permission-open") || rmdir("/permission-hidden")) {
     return 5;
+  }
+  return 37;
+}
+
+static int mode_bits(const char *path) {
+  struct stat status;
+  return stat(path, &status) || (!S_ISREG(status.st_mode) && !S_ISDIR(status.st_mode)) ? -1
+                                                                                       : (int)(status.st_mode & 07777);
+}
+
+static int owner_matches(const char *path, uid_t uid, gid_t gid, int mode) {
+  struct stat status;
+  return !stat(path, &status) && status.st_uid == uid && status.st_gid == gid && (int)(status.st_mode & 07777) == mode;
+}
+
+static int wait_exit(pid_t child) {
+  int status;
+  return child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+// Run an image as UID/GID 99. "ruid:euid:rgid:egid" names the IDs the new image must observe.
+static int setid_probe(const char *path, const char *expected) {
+  pid_t child = fork();
+  if (!child) {
+    char *args[] = {"mode-probe", "setid-after-exec", (char *)expected, NULL};
+    if (!setgid(99) && !setuid(99)) {
+      execve(path, args, NULL);
+    }
+    _exit(61);
+  }
+  return wait_exit(child);
+}
+
+static int setid_after_exec(const char *expected) {
+  unsigned ruid, euid, rgid, egid;
+  if (sscanf(expected, "%u:%u:%u:%u", &ruid, &euid, &rgid, &egid) != 4 || getuid() != ruid || geteuid() != euid ||
+      getgid() != rgid || getegid() != egid) {
+    return 63;
+  }
+  // Exec saves the new effective IDs, so each can be dropped to the real ID and regained.
+  return setegid(rgid) || setegid(egid) || seteuid(ruid) || seteuid(euid) || geteuid() != euid ? 64 : 37;
+}
+
+static int file_modes_unprivileged(void) {
+  if (setgid(99) || setuid(99)) {
+    return 80;
+  }
+  // The owner may change mode bits, but S_ISGID needs membership in the file's group (98).
+  if (chmod("/mode-file", 02755) || mode_bits("/mode-file") != 0755) {
+    return 81;
+  }
+  errno = 0;
+  if (chown("/mode-file", (uid_t)-1, 97) != -1 || errno != EPERM) {
+    return 82;
+  }
+  errno = 0;
+  if (chown("/mode-file", 100, (gid_t)-1) != -1 || errno != EPERM || !owner_matches("/mode-file", 99, 98, 0755)) {
+    return 83;
+  }
+  if (chown("/mode-file", (uid_t)-1, 99) || chmod("/mode-file", 06777) || !owner_matches("/mode-file", 99, 99, 06777)) {
+    return 84;
+  }
+  // An unprivileged write or truncation removes S_ISUID, and S_ISGID while group execute is set.
+  int writer = open("/mode-file", O_WRONLY);
+  if (writer < 0 || write(writer, "x", 1) != 1 || mode_bits("/mode-file") != 0777) {
+    return 85;
+  }
+  if (fchmod(writer, 06777) || ftruncate(writer, 0) || mode_bits("/mode-file") != 0777) {
+    return 86;
+  }
+  if (fchmod(writer, 02764) || write(writer, "y", 1) != 1 || mode_bits("/mode-file") != 02764 || close(writer)) {
+    return 87;
+  }
+  int reader = open("/mode-root", O_RDONLY);
+  errno = 0;
+  if (reader < 0 || chmod("/mode-root", 0777) != -1 || errno != EPERM) {
+    return 88;
+  }
+  errno = 0;
+  if (fchmod(reader, 0777) != -1 || errno != EPERM || fchown(reader, 99, 99) != -1 || errno != EPERM ||
+      mode_bits("/mode-root") != 0644 || close(reader)) {
+    return 89;
+  }
+  return 37;
+}
+
+static int copy_image(const char *source_path, const char *target_path) {
+  int source = open(source_path, O_RDONLY);
+  int target = open(target_path, O_WRONLY | O_CREAT | O_EXCL, 0755);
+  char buffer[4096];
+  ssize_t count = source < 0 || target < 0 ? -1 : 0;
+  while (count >= 0 && (count = read(source, buffer, sizeof(buffer))) > 0) {
+    if (write(target, buffer, count) != count) {
+      count = -1;
+    }
+  }
+  return count == 0 && !close(source) && !close(target);
+}
+
+static int file_modes_runtime(void) {
+  // A fresh process inherits the kernel's initial mask; fork inherits it and exec keeps it.
+  if (umask(077) != 022 || umask(022) != 077) {
+    return 1;
+  }
+  int fd = open("/mode-file", O_CREAT | O_EXCL | O_RDWR, 0666);
+  if (fd < 0 || mode_bits("/mode-file") != 0644 || mkdir("/mode-dir", 07777) || mode_bits("/mode-dir") != 01755) {
+    return 2;
+  }
+  pid_t child = fork();
+  if (!child) {
+    char *args[] = {"libc_validation", "umask-after-exec", NULL};
+    if (umask(027) == 022) {
+      execve("/libc_validation.elf", args, NULL);
+    }
+    _exit(70);
+  }
+  if (wait_exit(child) != 39 || umask(022) != 022) {
+    return 3;
+  }
+  // Root keeps the file type and every requested permission and set-ID bit.
+  struct stat status;
+  if (chmod("/mode-file", 07777) || mode_bits("/mode-file") != 07777 || fchmod(fd, 0600) || fstat(fd, &status) ||
+      !S_ISREG(status.st_mode) || (status.st_mode & 07777) != 0600) {
+    return 4;
+  }
+  // -1 keeps a field. A new owner clears S_ISUID, and S_ISGID while group execute is set.
+  if (fchmod(fd, 06755) || chown("/mode-file", 4242, (gid_t)-1) || !owner_matches("/mode-file", 4242, 0, 0755)) {
+    return 5;
+  }
+  if (fchmod(fd, 02644) || fchown(fd, (uid_t)-1, 4243) || !owner_matches("/mode-file", 4242, 4243, 02644)) {
+    return 6;
+  }
+  if (chmod("/mode-dir", 02755) || chown("/mode-dir", 99, 99) || !owner_matches("/mode-dir", 99, 99, 02755)) {
+    return 7;
+  }
+  errno = 0;
+  if (chmod("/mode-missing", 0600) != -1 || errno != ENOENT || fchmod(-1, 0600) != -1 || errno != EBADF) {
+    return 8;
+  }
+  errno = 0;
+  if (fchmodat(AT_FDCWD, "/mode-file", 0600, AT_SYMLINK_NOFOLLOW) != -1 || errno != ENOTSUP ||
+      mode_bits("/mode-file") != 02644) {
+    return 9;
+  }
+  int root_file = open("/mode-root", O_CREAT | O_EXCL | O_WRONLY, 0644);
+  if (root_file < 0 || close(root_file) || chown("/mode-file", 99, 98) || chmod("/mode-file", 0666)) {
+    return 10;
+  }
+  child = fork();
+  if (!child) {
+    _exit(file_modes_unprivileged());
+  }
+  if (wait_exit(child) != 37) {
+    return 11;
+  }
+  // Writes through root's effective identity keep both set-ID bits.
+  if (chmod("/mode-file", 06777) || write(fd, "z", 1) != 1 || mode_bits("/mode-file") != 06777 || close(fd)) {
+    return 12;
+  }
+  // S_ISUID and S_ISGID with group execute select both effective and saved IDs.
+  if (!copy_image("/libc_validation.elf", "/mode-setid.elf") || chown("/mode-setid.elf", 4242, 4243) ||
+      chmod("/mode-setid.elf", 06755) || setid_probe("/mode-setid.elf", "99:4242:99:4243") != 37) {
+    return 20;
+  }
+  // S_ISGID without group execute leaves the group unchanged.
+  if (chmod("/mode-setid.elf", 06745) || setid_probe("/mode-setid.elf", "99:4242:99:99") != 37) {
+    return 21;
+  }
+  if (chmod("/mode-setid.elf", 0755) || setid_probe("/mode-setid.elf", "99:99:99:99") != 37) {
+    return 22;
+  }
+  if (unlink("/mode-setid.elf") || unlink("/mode-root") || unlink("/mode-file") || rmdir("/mode-dir")) {
+    return 23;
   }
   return 37;
 }
@@ -2418,6 +2593,9 @@ int main(int argc, char **argv) {
     }
     return closed_on_exec(200) && fcntl(201, F_GETFD) == 0 && fcntl(201, F_GETFL) == O_RDONLY ? 39 : 140;
   }
+  if (argc == 3 && !strcmp(argv[1], "setid-after-exec")) {
+    return setid_after_exec(argv[2]);
+  }
   if (argc != 2) {
     return 90;
   }
@@ -2434,6 +2612,12 @@ int main(int argc, char **argv) {
   }
   if (!strcmp(argv[1], "permissions")) {
     return filesystem_permissions_runtime();
+  }
+  if (!strcmp(argv[1], "file-modes")) {
+    return file_modes_runtime();
+  }
+  if (!strcmp(argv[1], "umask-after-exec")) {
+    return umask(0) == 027 ? 39 : 72;
   }
   if (!strcmp(argv[1], "system-snapshot")) {
     return system_snapshot_runtime();

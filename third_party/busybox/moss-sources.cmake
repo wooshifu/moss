@@ -18,6 +18,9 @@ set(BUSYBOX_SOURCES
     archival/libarchive/unsafe_symlink_target.c
     coreutils/basename.c
     coreutils/cat.c
+    coreutils/chgrp.c
+    coreutils/chmod.c
+    coreutils/chown.c
     coreutils/cp.c
     coreutils/cut.c
     coreutils/dirname.c

@@ -4514,6 +4514,36 @@ runs do not measure SD card flush latency or physical durability. The reports ar
 `moss-virtio-flush168.tar.zst` (SHA-256 prefix `f1548f831a94`), under the
 `virtio-stress*`, `red-rv-rwdi*`, `fixed-stress-*` and `green-rv-rwdi*` directories.
 
+### 3.169 File modes, owners and set-ID execution (2026-12-31)
+
+[ADR-0074](docs/adr/0074-change-file-modes-owners-and-set-id-execution.md) replaces the
+`ENOSYS` handlers in slots 39–41 with `chmod`, `chown` and `umask` and adds `fchmod` (194)
+and `fchown` (195). Each Process starts with mask `022`. `open` with `O_CREAT` and `mkdir`
+apply it, and `mkdir` now keeps `S_ISVTX`. Exec applies the image's set-user-ID and
+set-group-ID bits to the effective and saved IDs. mlibc gained the five adapters, and
+BusyBox gained `chmod`, `chown` and `chgrp`.
+
+`users.libc/file_modes` and `users.busybox/chmod_chown` are new in catalog 141. The
+permission case now clears the mask first because it depends on exact 0777 and 0042 modes.
+`syscall_contracts/edge_paths` expected `EINVAL` for mode 01000. Under the new contract
+it uses 010000. The first BusyBox fixture failed because this profile's `ls -l` omits
+owners. It now uses `ls -ln`.
+
+On top of `4d12076c`, the default functional selections passed 401 ARM64 Debug, 396 x64 Debug
+and 396 RV64 Debug cases. The validation images were `b25b6d7122c5`, `645fdc6dfe69` and
+`ba5d74d9c82c`. The x64 and RV64 Debug production boots passed (`run-ndlikc48`, `run-z6k5lz0f`).
+The first ARM64 Debug boot (`run-q8u7kgcz`) ran alongside two other boot probes and three
+Release builds. It reported `MOSS_PROCESS_ERROR wait` in the managed wait probe, whose
+cancellation deadline is 20 ms. A serial rerun of the same image (`run-xti8k6j9`) passed.
+This file-mode change does not touch that IPC path, but the cause of the first failure is
+unconfirmed. After formatting, `users.libc` and `users.busybox` passed again on all three
+architectures. The three Release presets built. Lint for changed sources on the three Debug
+presets, Ruff, formatting and 244 host tests passed.
+
+Symbolic links, managed-session permission policy and Pi runs remain open. The kernel
+does not pass `AT_SECURE`, so static set-ID programs must not trust their environment.
+The reports are in `moss-modes169.tar.zst` (SHA-256 prefix `edd0c8c4084d`).
+
 ## 4. 问题总表与当前状态
 
 | 编号 | 优先级 | 审计主题 | 当前状态与下一步 |

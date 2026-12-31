@@ -1036,6 +1036,8 @@ private:
 
   // Publish a complete identity to VFS, fork and monitoring readers under monitor_lock_.
   Credentials credentials_{};
+  // File creation mask (ADR-0074); only its permission bits are stored.
+  moss::atomic<u32> umask_{022};
 
 public:
   Process(ProcessId pid, ProcessId parent = INVALID_PROCESS_ID,
@@ -1107,11 +1109,21 @@ public:
   }
   void inherit_credentials(const Process &parent) noexcept {
     const auto inherited = parent.credentials();
+    umask_.store(parent.umask());
     containers::LockGuard<containers::IrqSpinLock> guard(monitor_lock_);
     credentials_ = inherited;
   }
-  void save_exec_credentials() noexcept {
+  [[nodiscard]] u32 umask() const noexcept { return umask_.load(); }
+  [[nodiscard]] u32 exchange_umask(u32 mask) noexcept { return umask_.exchange(mask & 0777U); }
+  // Set-ID images replace the effective IDs before both are saved (ADR-0074).
+  void save_exec_credentials(containers::Optional<u32> user = {}, containers::Optional<u32> group = {}) noexcept {
     containers::LockGuard<containers::IrqSpinLock> guard(monitor_lock_);
+    if (user) {
+      credentials_.euid = *user;
+    }
+    if (group) {
+      credentials_.egid = *group;
+    }
     credentials_.saved_uid = credentials_.euid;
     credentials_.saved_gid = credentials_.egid;
   }
