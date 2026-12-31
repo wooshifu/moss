@@ -153,6 +153,7 @@ def test_full_functional_completion_and_exit_are_both_required():
         ("scheduler.smp", "competing_take"),
         ("users", "pipe_multi_reader"),
         ("mm.concurrent", "file_shrink"),
+        ("mm.uaccess", "copy_shrink"),
         ("storage", "sdhost"),
         ("storage.virtio", "sector_io"),
     ],

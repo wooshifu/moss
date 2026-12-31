@@ -47,7 +47,9 @@ usize AddressSpace::transfer_user_pages(VirtAddr address, void *kernel_output, c
     const usize offset = cursor & (PAGE_SIZE - 1);
     const usize available = PAGE_SIZE - offset;
     const usize chunk = size - copied < available ? size - copied : available;
-    if (!allows_user_access(cursor, chunk, required)) {
+    // VMAs are page aligned. Shrink can publish a shorter file before revoking a resident leaf.
+    const auto vma = find_vma(cursor);
+    if (!vma || (vma->flags & required) != required || vma->past_file_end(cursor)) {
       break;
     }
     auto *pte = mm::PageTableManager::get_user_pte(pgd_phys, cursor);

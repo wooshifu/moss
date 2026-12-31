@@ -1,5 +1,13 @@
 # Process regression lessons
 
+## Recheck the file limit on resident user copies
+
+2026-12-31, ARM64 Debug at `f9dabb0e` with the [copy_shrink case](../test/validation/smp_leases.cpp).
+The fault test covered a missing page. A resident leaf bypassed fault resolution after shrink published
+the new page count but before revocation acquired the VM lock. Both copy directions crossed the new EOF.
+Run `uv run scripts/kernel_validation.py run --manifest build/arm64-debug/moss-artifacts.json --workload mm.uaccess`.
+Check the surviving prefix, untouched removed frame and zeroed unread suffix while revocation is blocked.
+
 ## Check both orders of orphan adoption
 
 2026-12-30, MOSS-020. On ARM64 RelWithDebInfo, `red125` left a waitable zombie after

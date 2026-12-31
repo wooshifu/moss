@@ -39,12 +39,12 @@ struct UserPageLeases {
   using Tables = mm::PageTableManager;
   using Pfa = mm::PageFrameAllocator;
   static constexpr VirtAddr address = process::user_layout::CODE_BASE;
-  // Read and cross-page write versus unmap, then write versus fork. Each round publishes three
-  // milestones: ready/borrowed, contending, and mutation/cleanup completed.
-  static constexpr u32 scenarios = 3, milestones = 3;
+  // 两次 unmap、一次 fork 和一次共享文件截断；每轮依次交接就绪、锁竞争和回收完成。
+  static constexpr u32 scenarios = 4, milestones = 3;
   // Distinct arbitrary patterns identify original bytes and copied output.
   static constexpr u8 original_byte = 0x5a, payload_byte = 0x3c;
   shared_ptr<process::AddressSpace> target, clone;
+  shared_ptr<mm::SharedPages> file;
   u8 buffer[page_size]{};
   PhysAddr original = 0;
   u64 expected = 0, cloned_contents = 0;
@@ -52,14 +52,14 @@ struct UserPageLeases {
   bool write = false, fork = false, armed = false, peer_ok = false;
 
   void borrowed(PhysAddr root, VirtAddr cursor, PhysAddr page, bool writing) {
-    if (!armed || !target || root != target->pgd_phys || cursor != address) {
+    if (!armed || !target || root != target->pgd_phys || cursor != (file ? address + page_size - 1 : address)) {
       return;
     }
     armed = false;
     ++borrows;
     __atomic_store_n(&phase, round_base + 1, __ATOMIC_RELEASE);
     wait_for_phase(arrived, round_base + 2);
-    const bool owned = page == original && Pfa::page_ref_get(page) == 1;
+    const bool owned = page == original && Pfa::page_ref_get(page) == (file ? 2U : 1U);
     if (!ut::expect(owned && writing == write && arch::get_current_cpu_id() == 0)) {
       // A missing lease can already have freed or shared this frame. Report
       // the red result before copying through a dangling or COW-bypassing alias.
@@ -74,6 +74,10 @@ struct UserPageLeases {
       // The real failed try_lock proves the competing mutation cannot enter
       // while copying owns the frame. Allow the owner to finish its copy.
       __atomic_store_n(&arrived, round_base + 2, __ATOMIC_RELEASE);
+      if (file) {
+        // Keep the old leaf resident until both copies observe the new EOF.
+        wait_for_phase(phase, round_base + 2);
+      }
     }
   }
 
@@ -83,7 +87,9 @@ struct UserPageLeases {
       const auto base = round * milestones;
       __atomic_store_n(&arrived, base + 1, __ATOMIC_RELEASE);
       wait_for_phase(phase, base + 1);
-      {
+      if (file) {
+        file->shrink(2 * page_size, process::user_space::revoke_file_pages);
+      } else {
         auto transaction = target->lock_vm();
         if (fork) {
           peer_ok = static_cast<bool>(Tables::clone_user_page_tables(target->pgd_phys, clone->pgd_phys)) && peer_ok;
@@ -125,9 +131,50 @@ struct UserPageLeases {
         end_case();
         start_case("copy_fork");
       }
-      owner_round();
+      if (round == 3) {
+        end_case();
+        start_case("copy_shrink");
+        copy_shrink();
+      } else {
+        owner_round();
+      }
       __atomic_store_n(&phase, round_base + 3, __ATOMIC_RELEASE);
     }
+  }
+
+  void copy_shrink() {
+    const auto heap = mm::RuntimeHeapAllocator::get_heap_stats().allocated_bytes;
+    const auto pages = Pfa::get_memory_stats().free_pages;
+    auto space = process::user_space::create_user_address_space();
+    file = mm::SharedPages::create(3 * page_size);
+    smp_require(space && file && file->page(1) && file->page(2));
+    target = moss::move(*space);
+    constexpr u32 flags = process::vma_flags::READ | process::vma_flags::WRITE | process::vma_flags::FILE_MAPPING;
+    constexpr auto boundary = address + page_size;
+    smp_require(target->add_vma(address, boundary + page_size, flags, process::VmaType::MMAP, nullptr, 0, 0, file, 1));
+    original = *file->page(1);
+    const auto removed = *file->page(2);
+    smp_require(target->copy_to_user(boundary, &original_byte, 1) == 0);
+
+    // CPU 1 publishes the shorter file while CPU 0 owns the last surviving byte.
+    constexpr u8 crossing[] = {payload_byte, payload_byte};
+    armed = true;
+    const auto unwritten = target->copy_to_user(boundary - 1, crossing, sizeof(crossing));
+    smp_require(!armed);
+    u8 observed[] = {0, original_byte};
+    const auto unread = target->copy_from_user(observed, boundary - 1, sizeof(observed));
+    ut::expect(file->count() == 2 && Pfa::page_ref_get(removed) == 2);
+    ut::expect(unwritten == 1 && *reinterpret_cast<const u8 *>(phys_to_virt(removed)) == original_byte);
+    ut::expect(unread == 1 && observed[0] == payload_byte && observed[1] == 0);
+    __atomic_store_n(&phase, round_base + 2, __ATOMIC_RELEASE);
+    wait_for_phase(arrived, round_base + 3);
+    ut::expect(peer_ok && affinity_valid() && borrows == 1 && contentions == 1);
+    const auto *pte = Tables::get_user_pte(target->pgd_phys, boundary);
+    ut::expect((!pte || !pte->is_valid()) && Pfa::page_ref_get(removed) == 0);
+    target.reset();
+    file.reset();
+    ut::expect(Pfa::get_memory_stats().free_pages == pages);
+    ut::expect(mm::RuntimeHeapAllocator::get_heap_stats().allocated_bytes == heap);
   }
 
   void owner_round() {
@@ -229,6 +276,7 @@ void register_leases_smp() {
   ut::register_suite("mm.uaccess", [] {
     ut::register_test("copy_unmap", empty_case);
     ut::register_test("copy_fork", empty_case);
+    ut::register_test("copy_shrink", empty_case);
   });
 }
 

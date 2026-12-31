@@ -175,7 +175,7 @@ CATALOG = {
         "active_cow_oom_retry",
         "file_shrink",
     ],
-    "mm.uaccess": ["copy_unmap", "copy_fork"],
+    "mm.uaccess": ["copy_unmap", "copy_fork", "copy_shrink"],
     "mm.tlb_broadcast": [
         "local_remap",
         "remote_remap",
@@ -485,8 +485,8 @@ CATALOG = {
         )
     },
 }
-# 回绕的管道读在第二段短复制时仍须保留未读后缀。
-CATALOG_VERSION = 139
+# 共享文件缩短后，逐页复制在旧映射撤销前也须遵守新的整页边界。
+CATALOG_VERSION = 140
 FUNCTIONAL = [
     "drivers",
     "storage",
