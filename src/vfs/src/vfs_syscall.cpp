@@ -86,13 +86,14 @@ static long utimens_locked(Inode &inode, const u64 *times, AccessIdentity identi
   return 0;
 }
 
-static long change_path(void *fd_table_ptr, const char *path, AccessIdentity identity, auto change) noexcept {
+static long change_path(void *fd_table_ptr, const char *path, AccessIdentity identity, auto change,
+                        bool follow = true) noexcept {
   if (!path) {
     return -static_cast<long>(VfsError::InvalidArg);
   }
   containers::LockGuard<containers::IrqSpinLock> guard(namespace_lock);
   VfsError error = VfsError::NoEntry;
-  auto *entry = resolve_path_locked(path, &error, working_directory(fd_table_ptr), identity);
+  auto *entry = resolve_path_locked(path, &error, working_directory(fd_table_ptr), identity, follow);
   return entry && entry->inode ? change(*entry->inode) : -static_cast<long>(error);
 }
 
@@ -117,18 +118,18 @@ long do_fchmod(void *fd_table_ptr, long fd, u32 mode, AccessIdentity identity) n
   return change_fd(fd_table_ptr, fd, [&](Inode &inode) { return chmod_locked(inode, mode, identity); });
 }
 
-long do_chown(void *fd_table_ptr, const char *path, u32 uid, u32 gid, AccessIdentity identity) noexcept {
-  return change_path(fd_table_ptr, path, identity,
-                     [&](Inode &inode) { return chown_locked(inode, uid, gid, identity); });
+long do_chown(void *fd_table_ptr, const char *path, u32 uid, u32 gid, AccessIdentity identity, bool follow) noexcept {
+  return change_path(
+      fd_table_ptr, path, identity, [&](Inode &inode) { return chown_locked(inode, uid, gid, identity); }, follow);
 }
 
 long do_fchown(void *fd_table_ptr, long fd, u32 uid, u32 gid, AccessIdentity identity) noexcept {
   return change_fd(fd_table_ptr, fd, [&](Inode &inode) { return chown_locked(inode, uid, gid, identity); });
 }
 
-long do_utimens(void *fd_table_ptr, const char *path, const u64 *times, AccessIdentity identity) noexcept {
-  return change_path(fd_table_ptr, path, identity,
-                     [&](Inode &inode) { return utimens_locked(inode, times, identity); });
+long do_utimens(void *fd_table_ptr, const char *path, const u64 *times, AccessIdentity identity, bool follow) noexcept {
+  return change_path(
+      fd_table_ptr, path, identity, [&](Inode &inode) { return utimens_locked(inode, times, identity); }, follow);
 }
 
 long do_futimens(void *fd_table_ptr, long fd, const u64 *times, AccessIdentity identity) noexcept {
@@ -228,7 +229,27 @@ long do_getcwd(void *fd_table_ptr, OutputBuffer buffer) noexcept {
   return buffer.copy_from(0, path + begin, size) != size ? -static_cast<long>(VfsError::BadAddress) : 0;
 }
 
-static constexpr u32 OPEN_FLAGS = O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND | O_NONBLOCK | O_CLOEXEC;
+static constexpr u32 OPEN_FLAGS =
+    O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW;
+
+// A dangling final link names the regular file that O_CREAT makes (ADR-0076).
+static long create_through_links_locked(const char *path, u32 mode, AccessIdentity identity, Dentry *&created,
+                                        Dentry *base) noexcept {
+  char target[MAX_PATH_LEN];
+  for (u32 links = 0;; ++links) {
+    auto *link = resolve_path_locked(path, nullptr, base, identity, false);
+    if (!link || !link->inode || link->inode->type != FileType::Symlink) {
+      return create_node_locked(path, FileType::Regular, mode, identity, created, base);
+    }
+    if (links == MAX_SYMLINK_DEPTH) {
+      return -static_cast<long>(VfsError::Loop);
+    }
+    __builtin_memcpy(target, link->inode->data, link->inode->size);
+    target[link->inode->size] = '\0';
+    path = target;
+    base = link->parent;
+  }
+}
 
 long do_open(void *fd_table_ptr, const char *path, u32 flags, u32 mode, AccessIdentity identity) noexcept {
   if (fd_table_ptr == nullptr || path == nullptr) {
@@ -261,14 +282,21 @@ long do_open(void *fd_table_ptr, const char *path, u32 flags, u32 mode, AccessId
   {
     containers::LockGuard<containers::IrqSpinLock> guard(namespace_lock);
     VfsError error = VfsError::NoEntry;
-    Dentry *dentry = resolve_path_locked(path, &error, fdt->working_directory(), identity);
+    // O_EXCL treats an existing final link as an existing name; O_NOFOLLOW refuses to open one.
+    const bool exclusive = (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL);
+    Dentry *dentry =
+        resolve_path_locked(path, &error, fdt->working_directory(), identity, !exclusive && !(flags & O_NOFOLLOW));
     if (!dentry && error != VfsError::NoEntry) {
       free_file(file);
       return -static_cast<long>(error);
     }
-    if (dentry && (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) {
+    if (dentry && exclusive) {
       free_file(file);
       return -static_cast<long>(VfsError::FileExists);
+    }
+    if (dentry && dentry->inode && dentry->inode->type == FileType::Symlink) {
+      free_file(file);
+      return -static_cast<long>(VfsError::Loop);
     }
     // Existing files require the requested access before a driver can truncate
     // them. A newly created file's mode does not restrict its initial open.
@@ -284,7 +312,7 @@ long do_open(void *fd_table_ptr, const char *path, u32 flags, u32 mode, AccessId
       return -static_cast<long>(VfsError::PermDenied);
     }
     if (!dentry && (flags & O_CREAT)) {
-      const long result = create_node_locked(path, FileType::Regular, mode, identity, dentry, fdt->working_directory());
+      const long result = create_through_links_locked(path, mode, identity, dentry, fdt->working_directory());
       if (result < 0) {
         free_file(file);
         return result;
@@ -465,13 +493,13 @@ static void inode_stat(const Inode &inode, Stat &st) noexcept {
   st.st_ctime_ns = inode.ctime_ns;
 }
 
-long do_stat(const char *path, void *stat_buf, void *fd_table_ptr, AccessIdentity identity) noexcept {
+long do_stat(const char *path, void *stat_buf, void *fd_table_ptr, AccessIdentity identity, bool follow) noexcept {
   if (!path || !stat_buf) {
     return -static_cast<long>(VfsError::InvalidArg);
   }
   containers::LockGuard<containers::IrqSpinLock> guard(namespace_lock);
   VfsError error = VfsError::NoEntry;
-  auto *dentry = resolve_path_locked(path, &error, working_directory(fd_table_ptr), identity);
+  auto *dentry = resolve_path_locked(path, &error, working_directory(fd_table_ptr), identity, follow);
   if (!dentry || !dentry->inode) {
     return -static_cast<long>(error);
   }
@@ -582,12 +610,21 @@ long do_rename(const char *old_path, const char *new_path, void *fd_table_ptr, A
   if (result < 0) {
     return result;
   }
+  // A trailing slash requires a directory and never selects the target of a final link (ADR-0076).
+  const auto slashed_link = [](bool slash, Dentry *parent, const char *name, u32 length) {
+    auto *entry = slash ? lookup_child_locked(parent, name, length) : nullptr;
+    return entry && entry->inode && entry->inode->type == FileType::Symlink;
+  };
+  if (slashed_link(old_slash, old_parent, old_name, old_length) ||
+      slashed_link(new_slash, new_parent, new_name, new_length)) {
+    return -static_cast<long>(VfsError::NotDirectory);
+  }
   VfsError error = VfsError::NoEntry;
-  auto *source = resolve_path_locked(old_path, &error, base, identity);
+  auto *source = resolve_path_locked(old_path, &error, base, identity, false);
   if (!source || !source->inode) {
     return -static_cast<long>(error);
   }
-  auto *target = resolve_path_locked(new_path, &error, base, identity);
+  auto *target = resolve_path_locked(new_path, &error, base, identity, false);
   if (!target && error != VfsError::NoEntry) {
     return -static_cast<long>(error);
   }
@@ -634,11 +671,26 @@ static long remove_node(const char *path, bool directory, void *fd_table_ptr, Ac
       return -static_cast<long>(VfsError::InvalidArg);
     }
   }
+  // Examine the final name itself, even when it is a link; a trailing slash still requires a directory.
+  char name[MAX_PATH_LEN];
+  usize length = __builtin_strlen(path);
+  if (length >= sizeof(name)) {
+    return -static_cast<long>(VfsError::NameTooLong);
+  }
+  const bool slash = length > 1 && path[length - 1] == '/';
+  while (length > 1 && path[length - 1] == '/') {
+    --length;
+  }
+  __builtin_memcpy(name, path, length);
+  name[length] = '\0';
   containers::LockGuard<containers::IrqSpinLock> guard(namespace_lock);
   VfsError error = VfsError::NoEntry;
-  auto *dentry = resolve_path_locked(path, &error, working_directory(fd_table_ptr), identity);
+  auto *dentry = resolve_path_locked(name, &error, working_directory(fd_table_ptr), identity, false);
   if (!dentry || !dentry->inode) {
     return -static_cast<long>(error);
+  }
+  if (slash && !dentry->inode->is_directory()) {
+    return -static_cast<long>(VfsError::NotDirectory);
   }
   if (dentry->inode->is_directory() != directory) {
     return -static_cast<long>(directory ? VfsError::NotDirectory : VfsError::IsDirectory);
@@ -661,6 +713,100 @@ long do_rmdir(const char *path, void *fd_table_ptr, AccessIdentity identity) noe
 }
 long do_unlink(const char *path, void *fd_table_ptr, AccessIdentity identity) noexcept {
   return remove_node(path, false, fd_table_ptr, identity);
+}
+
+// Resolve the parent of a new name; "/" and final "." or ".." name existing entries.
+static long new_name_locked(const char *path, Dentry *&parent, char *name, u32 &length, Dentry *base,
+                            AccessIdentity identity) noexcept {
+  bool trailing_slash = false;
+  const long resolved = resolve_parent_locked(path, parent, name, length, trailing_slash, base, identity);
+  if (resolved == -static_cast<long>(VfsError::Busy) || resolved == -static_cast<long>(VfsError::InvalidArg)) {
+    return -static_cast<long>(VfsError::FileExists);
+  }
+  if (resolved < 0) {
+    return resolved;
+  }
+  if (lookup_child_locked(parent, name, length)) {
+    return -static_cast<long>(VfsError::FileExists);
+  }
+  return trailing_slash ? -static_cast<long>(VfsError::NoEntry) : 0;
+}
+
+long do_symlink(const char *target, const char *path, AccessIdentity identity, void *fd_table_ptr) noexcept {
+  const usize target_length = target ? __builtin_strlen(target) : 0;
+  if (!target_length || !path) {
+    return -static_cast<long>(VfsError::NoEntry);
+  }
+  if (target_length >= MAX_PATH_LEN) {
+    return -static_cast<long>(VfsError::NameTooLong);
+  }
+  containers::LockGuard<containers::IrqSpinLock> guard(namespace_lock);
+  Dentry *parent = nullptr;
+  char name[MAX_NAME_LEN + 1];
+  u32 length = 0;
+  if (long error = new_name_locked(path, parent, name, length, working_directory(fd_table_ptr), identity)) {
+    return error;
+  }
+  auto *dir = parent->inode;
+  if (!dir->inode_ops || !dir->inode_ops->symlink) {
+    return -static_cast<long>(VfsError::NotPermitted);
+  }
+  const long result = dir->inode_ops->symlink(dir, name, length, target, static_cast<u32>(target_length));
+  if (!result) {
+    auto *created = lookup_child_locked(parent, name, length);
+    created->inode->uid = identity.uid;
+    created->inode->gid = identity.gid;
+  }
+  return result;
+}
+
+long do_readlink(void *fd_table_ptr, const char *path, char *target, AccessIdentity identity) noexcept {
+  if (!path || !target) {
+    return -static_cast<long>(VfsError::InvalidArg);
+  }
+  containers::LockGuard<containers::IrqSpinLock> guard(namespace_lock);
+  VfsError error = VfsError::NoEntry;
+  auto *entry = resolve_path_locked(path, &error, working_directory(fd_table_ptr), identity, false);
+  if (!entry || !entry->inode) {
+    return -static_cast<long>(error);
+  }
+  const auto &inode = *entry->inode;
+  if (inode.type != FileType::Symlink) {
+    return -static_cast<long>(VfsError::InvalidArg);
+  }
+  __builtin_memcpy(target, inode.data, inode.size);
+  return static_cast<long>(inode.size);
+}
+
+long do_link(const char *old_path, const char *new_path, AccessIdentity identity, void *fd_table_ptr) noexcept {
+  if (!old_path || !new_path) {
+    return -static_cast<long>(VfsError::InvalidArg);
+  }
+  containers::LockGuard<containers::IrqSpinLock> guard(namespace_lock);
+  auto *base = working_directory(fd_table_ptr);
+  VfsError error = VfsError::NoEntry;
+  // Like Linux link(), a final link in the existing path is linked itself.
+  auto *source = resolve_path_locked(old_path, &error, base, identity, false);
+  if (!source || !source->inode) {
+    return -static_cast<long>(error);
+  }
+  if (source->inode->is_directory()) {
+    return -static_cast<long>(VfsError::NotPermitted);
+  }
+  Dentry *parent = nullptr;
+  char name[MAX_NAME_LEN + 1];
+  u32 length = 0;
+  if (long result = new_name_locked(new_path, parent, name, length, base, identity)) {
+    return result;
+  }
+  auto *dir = parent->inode;
+  if (source->inode->sb != dir->sb) {
+    return -static_cast<long>(VfsError::CrossDevice);
+  }
+  if (!dir->inode_ops || !dir->inode_ops->link) {
+    return -static_cast<long>(VfsError::NotPermitted);
+  }
+  return dir->inode_ops->link(dir, name, length, source->inode);
 }
 
 long do_getdents(void *fd_table_ptr, long fd, OutputBuffer buffer) noexcept {

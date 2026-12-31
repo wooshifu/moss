@@ -41,7 +41,8 @@ long do_ioctl(void *fd_table_ptr, long fd, long command, u64 argument) noexcept;
 
 /// Get file status.
 long do_fstat(void *fd_table_ptr, long fd, void *stat_buf) noexcept;
-long do_stat(const char *path, void *stat_buf, void *fd_table_ptr = nullptr, AccessIdentity identity = {}) noexcept;
+long do_stat(const char *path, void *stat_buf, void *fd_table_ptr = nullptr, AccessIdentity identity = {},
+             bool follow = true) noexcept;
 long do_access(void *fd_table_ptr, const char *path, long mode, AccessIdentity identity) noexcept;
 long do_mkdir(const char *path, u32 mode, AccessIdentity identity, void *fd_table_ptr = nullptr) noexcept;
 long do_rmdir(const char *path, void *fd_table_ptr = nullptr, AccessIdentity identity = {}) noexcept;
@@ -56,13 +57,21 @@ long do_chdir(void *fd_table_ptr, const char *path, AccessIdentity identity = {}
 /// Change permission bits or ownership with effective credentials; 0xFFFFFFFF keeps an ID.
 long do_chmod(void *fd_table_ptr, const char *path, u32 mode, AccessIdentity identity) noexcept;
 long do_fchmod(void *fd_table_ptr, long fd, u32 mode, AccessIdentity identity) noexcept;
-long do_chown(void *fd_table_ptr, const char *path, u32 uid, u32 gid, AccessIdentity identity) noexcept;
+long do_chown(void *fd_table_ptr, const char *path, u32 uid, u32 gid, AccessIdentity identity,
+              bool follow = true) noexcept;
 long do_fchown(void *fd_table_ptr, long fd, u32 uid, u32 gid, AccessIdentity identity) noexcept;
 /// A non-root writer removes set-ID bits from a regular file open for writing.
 void do_clear_setid(void *fd_table_ptr, long fd, AccessIdentity identity) noexcept;
 /// Set access and modification times; null times or UTIME_NOW use the current time (ADR-0075).
-long do_utimens(void *fd_table_ptr, const char *path, const u64 *times, AccessIdentity identity) noexcept;
+long do_utimens(void *fd_table_ptr, const char *path, const u64 *times, AccessIdentity identity,
+                bool follow = true) noexcept;
 long do_futimens(void *fd_table_ptr, long fd, const u64 *times, AccessIdentity identity) noexcept;
+
+/// Symbolic and hard links (ADR-0076). readlink copies the target without a terminator into a
+/// MAX_PATH_LEN buffer and returns its length.
+long do_symlink(const char *target, const char *path, AccessIdentity identity, void *fd_table_ptr) noexcept;
+long do_readlink(void *fd_table_ptr, const char *path, char *target, AccessIdentity identity) noexcept;
+long do_link(const char *old_path, const char *new_path, AccessIdentity identity, void *fd_table_ptr) noexcept;
 
 /// Native duplication and descriptor/status flag operations.
 long do_fcntl(void *fd_table_ptr, long fd, long command, long argument = 0) noexcept;

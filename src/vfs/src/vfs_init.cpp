@@ -1666,11 +1666,15 @@ static Dentry *ramfs_dir_lookup(Inode *dir, const char *name, u32 name_len) noex
 static long ramfs_create(Inode *dir, const char *name, u32 length, FileType type, u32 mode) noexcept;
 static long ramfs_remove(Inode *dir, Dentry *child) noexcept;
 static long ramfs_rename(Dentry *source, Dentry *parent, const char *name, u32 name_len) noexcept;
+static long ramfs_symlink(Inode *dir, const char *name, u32 length, const char *target, u32 target_length) noexcept;
+static long ramfs_link(Inode *dir, const char *name, u32 length, Inode *inode) noexcept;
 static const InodeOps g_ramfs_dir_iops = {
     .lookup = ramfs_dir_lookup,
     .create = ramfs_create,
     .remove = ramfs_remove,
     .rename = ramfs_rename,
+    .symlink = ramfs_symlink,
+    .link = ramfs_link,
 };
 
 // -- ramfs superblock --
@@ -1720,6 +1724,67 @@ static long ramfs_create(Inode *dir, const char *name, u32 length, FileType type
   return 0;
 }
 
+static long ramfs_symlink(Inode *dir, const char *name, u32 length, const char *target, u32 target_length) noexcept {
+  if (!dir || !dir->is_directory()) {
+    return -static_cast<long>(VfsError::NotDirectory);
+  }
+  if (ramfs_dir_lookup(dir, name, length)) {
+    return -static_cast<long>(VfsError::FileExists);
+  }
+  Dentry *parent = find_dentry_for_inode(dir);
+  if (!parent) {
+    return -static_cast<long>(VfsError::NoEntry);
+  }
+  auto storage = mm::RuntimeHeapAllocator::allocate(target_length);
+  if (!storage) {
+    return -static_cast<long>(VfsError::NoMemory);
+  }
+  Inode *inode = alloc_inode();
+  if (!inode) {
+    (void)mm::RuntimeHeapAllocator::deallocate(*storage, target_length);
+    return -static_cast<long>(VfsError::NoMemory);
+  }
+  __builtin_memcpy(*storage, target, target_length);
+  inode->ino = g_ramfs_next_ino++;
+  inode->type = FileType::Symlink;
+  inode->mode = S_IFLNK | 0777U;
+  inode->sb = dir->sb;
+  // Mutable ramfs storage makes release_storage free the target with the last reference.
+  inode->ramfs_mutable = true;
+  inode->data = static_cast<const u8 *>(*storage);
+  inode->data_capacity = target_length;
+  inode->size = target_length;
+  if (!alloc_dentry(name, length, inode, parent)) {
+    inode->unref();
+    free_inode(inode);
+    return -static_cast<long>(VfsError::NoMemory);
+  }
+  dir->mark_modified();
+  return 0;
+}
+
+static long ramfs_link(Inode *dir, const char *name, u32 length, Inode *inode) noexcept {
+  if (!dir || !dir->is_directory()) {
+    return -static_cast<long>(VfsError::NotDirectory);
+  }
+  if (ramfs_dir_lookup(dir, name, length)) {
+    return -static_cast<long>(VfsError::FileExists);
+  }
+  Dentry *parent = find_dentry_for_inode(dir);
+  if (!parent) {
+    return -static_cast<long>(VfsError::NoEntry);
+  }
+  inode->ref(); // Every name holds one inode reference.
+  if (!alloc_dentry(name, length, inode, parent)) {
+    inode->unref();
+    return -static_cast<long>(VfsError::NoMemory);
+  }
+  ++inode->nlink;
+  inode->mark_changed();
+  dir->mark_modified();
+  return 0;
+}
+
 static long ramfs_detach(Inode *dir, Dentry *child) noexcept {
   u32 index = 0;
   while (index < dir->child_count && dir->children[index] != child) {
@@ -1751,7 +1816,9 @@ static long ramfs_remove(Inode *dir, Dentry *child) noexcept {
   if (long result = ramfs_detach(dir, child); result < 0) {
     return result;
   }
-  child->inode->nlink = 0;
+  // Directories lose both names at once; other files lose one of their links.
+  auto &links = child->inode->nlink;
+  links = child->inode->is_directory() || !links ? 0 : links - 1;
   release_dentry(child);
   return 0;
 }
@@ -1771,7 +1838,8 @@ static long ramfs_rename(Dentry *source, Dentry *parent, const char *name, u32 n
     }
   }
   auto *target = ramfs_dir_lookup(new_dir, name, name_len);
-  if (target == source) {
+  // POSIX: two names of one file leave both entries unchanged.
+  if (target == source || (target && target->inode == source->inode)) {
     return 0;
   }
   if (target) {

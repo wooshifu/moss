@@ -488,7 +488,7 @@ including failed changes, buffer/pointer/path boundaries, fork and relative
 exec, cross-CPU ancestor rename, and directories removed while retained.
 `vfs/working_directory_lifecycle` repeats directory-reference recovery 1000 times
 and checks exact root references, pool occupancy and heap recovery. Paths remain
-bounded by the kernel's 1024-byte buffer. Symlinks, dirfd-relative APIs and dynamic
+bounded by the kernel's 1024-byte buffer. Dirfd-relative APIs and dynamic
 mount behavior are not established by these checks.
 
 `users.libc/filesystem_permissions` uses mlibc to change effective IDs, restore
@@ -509,7 +509,7 @@ including `-1` IDs and `EPERM` for non-owners. It checks set-ID clearing after o
 unprivileged writes and truncation. A copied image runs as UID/GID 99 with set-user-ID and
 set-group-ID bits. The child checks its effective IDs and regains each saved ID.
 `users.busybox/chmod_chown` runs the `chmod`, `chown` and `chgrp` applets with numeric IDs.
-Symbolic links and managed-session permission policy remain outside these checks.
+Managed-session permission policy remains outside these checks.
 
 `users.libc/file_times` checks [ADR-0075](adr/0075-keep-wall-clock-time-and-file-timestamps.md).
 Wall-clock time starts near the epoch. Root sets it and unprivileged `clock_settime` returns `EPERM`.
@@ -517,6 +517,14 @@ The case covers creation times, exact and `UTIME_OMIT`/`UTIME_NOW` updates, reje
 writes, truncation, `relatime` reads, mode changes and directory entry changes. A non-owner with write
 access may only set both times to now. `users.busybox/touch_date` sets the clock with `date -s`, stamps a
 file with `touch -d` and reads it back through `ls -l --full-time` and `date -r`.
+
+`users.libc/links` checks [ADR-0076](adr/0076-link-ramfs-names.md). Hard links share an inode and count
+names. Renaming one name onto another changes nothing. Directories, existing names and other filesystems
+are rejected. Absolute, relative and directory links resolve through later components and physical `..`.
+The case covers `readlink` truncation, `stat` versus `lstat`, `DT_LNK` entries, `O_NOFOLLOW`, a 40-link
+chain with the 41st and a cycle failing with `ELOOP`, creation through a dangling link, trailing slashes
+on removal, renaming a link, `lchown`, no-follow `utimensat` and exec through a link.
+`users.busybox/ln_readlink` checks `ln`, `ln -s`, `readlink`, link counts in `ls -ln` and a dangling link.
 
 The `users.timers` suite requires at least three CPUs. `absolute_sleep` and
 `invalid_arguments` check [native clock IDs](adr/0073-validate-native-clock-ids.md),

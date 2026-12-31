@@ -56,6 +56,9 @@ struct InodeOps {
   long (*create)(Inode *dir, const char *name, u32 name_len, FileType type, u32 mode) noexcept;
   long (*remove)(Inode *dir, Dentry *child) noexcept = nullptr;
   long (*rename)(Dentry *source, Dentry *parent, const char *name, u32 name_len) noexcept = nullptr;
+  /// Add a symbolic link holding target, or another name for inode (ADR-0076).
+  long (*symlink)(Inode *dir, const char *name, u32 name_len, const char *target, u32 target_len) noexcept = nullptr;
+  long (*link)(Inode *dir, const char *name, u32 name_len, Inode *inode) noexcept = nullptr;
 };
 
 // ============================================================================

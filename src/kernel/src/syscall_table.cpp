@@ -2977,8 +2977,9 @@ long sys_getdents(long fd, long buffer, long size, long /*unused*/, long /*unuse
                                    user_output(space.get(), address, sizeof(vfs::DirEntry)));
 }
 
-long sys_stat(long path_addr, long stat_addr, long /*unused*/, long /*unused*/, long /*unused*/,
-              long /*unused*/) noexcept {
+template <bool Follow>
+static long stat_path(long path_addr, long stat_addr, long /*unused*/, long /*unused*/, long /*unused*/,
+                      long /*unused*/) noexcept {
   char path[vfs::MAX_PATH_LEN];
   if (long error = copy_string_from_user(path, static_cast<u64>(path_addr), sizeof(path)); error < 0) {
     return error;
@@ -2989,8 +2990,17 @@ long sys_stat(long path_addr, long stat_addr, long /*unused*/, long /*unused*/, 
     return -errc::ESRCH;
   }
   const auto ids = proc->credentials();
-  long result = vfs::syscall::do_stat(path, &status, proc->fd_table(), effective_identity(ids));
+  long result = vfs::syscall::do_stat(path, &status, proc->fd_table(), effective_identity(ids), Follow);
   return result < 0 ? result : copy_to_user(static_cast<u64>(stat_addr), &status, sizeof(status));
+}
+
+long sys_stat(long path_addr, long stat_addr, long arg2, long arg3, long arg4, long arg5) noexcept {
+  return stat_path<true>(path_addr, stat_addr, arg2, arg3, arg4, arg5);
+}
+
+// lstat reports a final symbolic link itself (ADR-0076).
+long sys_lstat(long path_addr, long stat_addr, long arg2, long arg3, long arg4, long arg5) noexcept {
+  return stat_path<false>(path_addr, stat_addr, arg2, arg3, arg4, arg5);
 }
 
 long sys_getcwd(long buffer, long size, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/) noexcept {
@@ -3075,8 +3085,11 @@ long sys_fchmod(long fd, long mode, long /*unused*/, long /*unused*/, long /*unu
 // 0xFFFFFFFF, the uid_t/gid_t value of -1, keeps the current owner or group.
 static bool valid_owner(long id) noexcept { return id >= 0 && id <= 0xFFFFFFFFL; }
 
-long sys_chown(long path_addr, long uid, long gid, long /*unused*/, long /*unused*/, long /*unused*/) noexcept {
-  if (!valid_owner(uid) || !valid_owner(gid)) {
+// Flag 1 leaves a final symbolic link unfollowed (ADR-0076).
+static constexpr long no_follow = 1;
+
+long sys_chown(long path_addr, long uid, long gid, long flags, long /*unused*/, long /*unused*/) noexcept {
+  if (!valid_owner(uid) || !valid_owner(gid) || (flags & ~no_follow)) {
     return -errc::EINVAL;
   }
   char path[vfs::MAX_PATH_LEN];
@@ -3089,7 +3102,7 @@ long sys_chown(long path_addr, long uid, long gid, long /*unused*/, long /*unuse
   }
   const auto ids = proc->credentials();
   return vfs::syscall::do_chown(proc->fd_table(), path, static_cast<u32>(uid), static_cast<u32>(gid),
-                                effective_identity(ids));
+                                effective_identity(ids), !(flags & no_follow));
 }
 
 long sys_fchown(long fd, long uid, long gid, long /*unused*/, long /*unused*/, long /*unused*/) noexcept {
@@ -3125,8 +3138,11 @@ static long copy_times(long times_addr, u64 (&times)[2], const u64 *&selected) n
   return 0;
 }
 
-long sys_utimens(long path_addr, long times_addr, long /*unused*/, long /*unused*/, long /*unused*/,
+long sys_utimens(long path_addr, long times_addr, long flags, long /*unused*/, long /*unused*/,
                  long /*unused*/) noexcept {
+  if (flags & ~no_follow) {
+    return -errc::EINVAL;
+  }
   char path[vfs::MAX_PATH_LEN];
   if (long error = copy_string_from_user(path, static_cast<u64>(path_addr), sizeof(path)); error < 0) {
     return error;
@@ -3141,7 +3157,7 @@ long sys_utimens(long path_addr, long times_addr, long /*unused*/, long /*unused
     return -errc::ESRCH;
   }
   const auto ids = proc->credentials();
-  return vfs::syscall::do_utimens(proc->fd_table(), path, selected, effective_identity(ids));
+  return vfs::syscall::do_utimens(proc->fd_table(), path, selected, effective_identity(ids), !(flags & no_follow));
 }
 
 long sys_futimens(long fd, long times_addr, long /*unused*/, long /*unused*/, long /*unused*/,
@@ -3157,6 +3173,63 @@ long sys_futimens(long fd, long times_addr, long /*unused*/, long /*unused*/, lo
   }
   const auto ids = proc->credentials();
   return vfs::syscall::do_futimens(proc->fd_table(), fd, selected, effective_identity(ids));
+}
+
+long sys_symlink(long target_addr, long path_addr, long /*unused*/, long /*unused*/, long /*unused*/,
+                 long /*unused*/) noexcept {
+  char target[vfs::MAX_PATH_LEN], path[vfs::MAX_PATH_LEN];
+  if (long error = copy_string_from_user(target, static_cast<u64>(target_addr), sizeof(target)); error < 0) {
+    return error;
+  }
+  if (long error = copy_string_from_user(path, static_cast<u64>(path_addr), sizeof(path)); error < 0) {
+    return error;
+  }
+  auto proc = process::current_process();
+  if (!proc) {
+    return -errc::ESRCH;
+  }
+  const auto ids = proc->credentials();
+  return vfs::syscall::do_symlink(target, path, effective_identity(ids), proc->fd_table());
+}
+
+// Copy at most size bytes of the target without a terminator and return the count.
+long sys_readlink(long path_addr, long buffer_addr, long size, long /*unused*/, long /*unused*/,
+                  long /*unused*/) noexcept {
+  if (size <= 0) {
+    return -errc::EINVAL;
+  }
+  char path[vfs::MAX_PATH_LEN], target[vfs::MAX_PATH_LEN];
+  if (long error = copy_string_from_user(path, static_cast<u64>(path_addr), sizeof(path)); error < 0) {
+    return error;
+  }
+  auto proc = process::current_process();
+  if (!proc) {
+    return -errc::ESRCH;
+  }
+  const auto ids = proc->credentials();
+  long length = vfs::syscall::do_readlink(proc->fd_table(), path, target, effective_identity(ids));
+  if (length < 0) {
+    return length;
+  }
+  length = length < size ? length : size;
+  return copy_to_user(static_cast<u64>(buffer_addr), target, static_cast<usize>(length)) < 0 ? -errc::EFAULT : length;
+}
+
+long sys_link(long old_addr, long new_addr, long /*unused*/, long /*unused*/, long /*unused*/,
+              long /*unused*/) noexcept {
+  char old_path[vfs::MAX_PATH_LEN], new_path[vfs::MAX_PATH_LEN];
+  if (long error = copy_string_from_user(old_path, static_cast<u64>(old_addr), sizeof(old_path)); error < 0) {
+    return error;
+  }
+  if (long error = copy_string_from_user(new_path, static_cast<u64>(new_addr), sizeof(new_path)); error < 0) {
+    return error;
+  }
+  auto proc = process::current_process();
+  if (!proc) {
+    return -errc::ESRCH;
+  }
+  const auto ids = proc->credentials();
+  return vfs::syscall::do_link(old_path, new_path, effective_identity(ids), proc->fd_table());
 }
 
 long sys_chdir(long path_addr, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/,
@@ -4189,20 +4262,20 @@ const SyscallDescriptor SYSCALL_TABLE[static_cast<int>(SyscallNumber::MAX_SYSCAL
     {"lseek", handlers::sys_lseek, 3, true, "文件定位"},
     {"stat", handlers::sys_stat, 2, true, "获取文件状态"},
     {"fstat", handlers::sys_fstat, 2, true, "获取文件描述符状态"},
-    {"lstat", handlers::sys_stat, 2, true, "获取链接文件状态"},
+    {"lstat", handlers::sys_lstat, 2, true, "Get file status without following a final link"},
     {"access", handlers::sys_access, 2, true, "Check access using real credentials"},
     {"chmod", handlers::sys_chmod, 2, true, "Change file mode bits"},
-    {"chown", handlers::sys_chown, 3, true, "Change file owner and group"},
+    {"chown", handlers::sys_chown, 4, true, "Change file owner and group"},
     {"umask", handlers::sys_umask, 1, true, "Set the file creation mask"},
     {"dup", handlers::sys_dup, 1, true, "复制文件描述符"},
     {"dup2", handlers::sys_dup2, 2, true, "复制文件描述符到指定位置"},
     {"pipe", handlers::sys_pipe, 1, true, "创建管道"},
     {"mkdir", handlers::sys_mkdir, 2, true, "创建目录"},
     {"rmdir", handlers::sys_rmdir, 1, true, "删除目录"},
-    {"link", handlers::sys_not_implemented, 2, false, "创建硬链接"},
+    {"link", handlers::sys_link, 2, true, "Add another name for a file"},
     {"unlink", handlers::sys_unlink, 1, true, "删除文件"},
-    {"symlink", handlers::sys_not_implemented, 2, false, "创建符号链接"},
-    {"readlink", handlers::sys_not_implemented, 3, false, "读取符号链接"},
+    {"symlink", handlers::sys_symlink, 2, true, "Create a symbolic link"},
+    {"readlink", handlers::sys_readlink, 3, true, "Read a symbolic link target"},
     {"chdir", handlers::sys_chdir, 1, true, "改变工作目录"},
     {"getcwd", handlers::sys_getcwd, 2, true, "获取当前目录"},
     {"rename", handlers::sys_rename, 2, true, "重命名文件"},
@@ -4359,7 +4432,7 @@ const SyscallDescriptor SYSCALL_TABLE[static_cast<int>(SyscallNumber::MAX_SYSCAL
     {"pwrite", handlers::sys_pwrite, 4, true, "Write at a file offset"},
     {"fchmod", handlers::sys_fchmod, 2, true, "Change open file mode bits"},
     {"fchown", handlers::sys_fchown, 3, true, "Change open file owner and group"},
-    {"utimens", handlers::sys_utimens, 2, true, "Set file times by path"},
+    {"utimens", handlers::sys_utimens, 3, true, "Set file times by path"},
     {"futimens", handlers::sys_futimens, 2, true, "Set open file times"}};
 
 // 系统调用分发器实现

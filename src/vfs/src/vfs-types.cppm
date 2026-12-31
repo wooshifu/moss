@@ -97,6 +97,7 @@ inline constexpr u32 O_EXCL = 0x0080;
 inline constexpr u32 O_TRUNC = 0x0200;
 inline constexpr u32 O_APPEND = 0x0400;
 inline constexpr u32 O_NONBLOCK = 0x0800;
+inline constexpr u32 O_NOFOLLOW = 0x20000; // Native value; mlibc translates each architecture's bit (ADR-0076).
 inline constexpr u32 O_CLOEXEC = 0x80000;
 
 // ============================================================================
@@ -197,6 +198,7 @@ enum class VfsError : u32 {
   NameTooLong = 36,    // ENAMETOOLONG
   NotImplemented = 38, // ENOSYS
   NotEmpty = 39,       // ENOTEMPTY
+  Loop = 40,           // ELOOP
   Overflow = 75,       // EOVERFLOW
   NotSupported = 95,   // EOPNOTSUPP
   IsPipe = 29,         // ESPIPE  (illegal seek on pipe)

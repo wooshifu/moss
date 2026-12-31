@@ -356,17 +356,19 @@ int Sysdeps<Pwrite>::operator()(int fd, const void *buffer, size_t size, off_t o
 int Sysdeps<Open>::operator()(const char *path, int flags, mode_t mode, int *fd) {
   static_assert(O_CREAT == 0x40 && O_EXCL == 0x80 && O_TRUNC == 0x200 && O_APPEND == 0x400 && O_CLOEXEC == 0x80000);
   constexpr auto moss_flags = [](int bits) {
-    // Moss has no symlinks. Enforce O_NOFOLLOW in VFS before introducing them (ADR-0054).
+    // Each architecture encodes O_NOFOLLOW differently; Moss uses one native bit (ADR-0076).
+    constexpr int native_nofollow = 0x20000;
+    const int nofollow = bits & O_NOFOLLOW ? native_nofollow : 0;
     bits &= ~O_NOFOLLOW;
     if (bits & ~(O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND | O_NONBLOCK | O_CLOEXEC))
       return -ENOSYS;
     // mlibc includes O_PATH in O_ACCMODE. Preserve VFS's invalid-mode check before EOPNOTSUPP.
     if (bits & O_PATH)
       return (bits & O_ACCMODE) == O_ACCMODE ? -EINVAL : -EOPNOTSUPP;
-    return bits;
+    return bits | nofollow;
   };
   constexpr int shm_create = O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NONBLOCK;
-  static_assert(moss_flags(shm_create | O_NOFOLLOW) == shm_create);
+  static_assert(moss_flags(shm_create | O_NOFOLLOW) == (shm_create | 0x20000));
   static_assert(moss_flags(O_NOFOLLOW | O_DIRECTORY) == -ENOSYS);
   static_assert(moss_flags(O_PATH) == -EOPNOTSUPP && moss_flags(O_ACCMODE) == -EINVAL);
   flags = moss_flags(flags);
@@ -391,7 +393,7 @@ int Sysdeps<Chmod>::operator()(const char *path, mode_t mode) {
 }
 int Sysdeps<Fchmod>::operator()(int fd, mode_t mode) { return error(syscall2(SYS_FCHMOD, fd, mode)); }
 int Sysdeps<Fchmodat>::operator()(int dirfd, const char *path, mode_t mode, int flags) {
-  // Moss has no symbolic links yet; refuse instead of guessing a no-follow result.
+  // Like Linux without fchmodat2, refuse to change a mode without following a link.
   if (flags & AT_SYMLINK_NOFOLLOW)
     return ENOTSUP;
   if (flags)
@@ -407,8 +409,9 @@ int Sysdeps<Fchownat>::operator()(int dirfd, const char *path, uid_t owner, gid_
     return error(syscall3(SYS_FCHOWN, dirfd, owner, group));
   if (dirfd != AT_FDCWD && (!path || *path != '/'))
     return ENOSYS;
-  // Without symbolic links, lchown's AT_SYMLINK_NOFOLLOW names the same file.
-  return error(syscall3(SYS_CHOWN, reinterpret_cast<long>(path), owner, group));
+  // Native flag 1 leaves a final link unfollowed, as lchown requires (ADR-0076).
+  return error(
+      syscall6(SYS_CHOWN, reinterpret_cast<long>(path), owner, group, flags & AT_SYMLINK_NOFOLLOW ? 1 : 0, 0, 0));
 }
 int Sysdeps<Umask>::operator()(mode_t mode, mode_t *old) {
   long result = syscall1(SYS_UMASK, mode);
@@ -426,12 +429,27 @@ int Sysdeps<Utimensat>::operator()(int dirfd, const char *path, const struct tim
       return result;
   }
   long pointer = times ? reinterpret_cast<long>(native) : 0;
-  // futimens passes no path; without symbolic links, AT_SYMLINK_NOFOLLOW names the same file.
+  // futimens passes no path.
   if (!path)
     return error(syscall2(SYS_FUTIMENS, dirfd, pointer));
   if (dirfd != AT_FDCWD && *path != '/')
     return ENOSYS;
-  return error(syscall2(SYS_UTIMENS, reinterpret_cast<long>(path), pointer));
+  return error(
+      syscall3(SYS_UTIMENS, reinterpret_cast<long>(path), pointer, flags & AT_SYMLINK_NOFOLLOW ? 1 : 0));
+}
+int Sysdeps<Link>::operator()(const char *old_path, const char *new_path) {
+  return error(syscall2(SYS_LINK, reinterpret_cast<long>(old_path), reinterpret_cast<long>(new_path)));
+}
+int Sysdeps<Symlink>::operator()(const char *target_path, const char *link_path) {
+  return error(syscall2(SYS_SYMLINK, reinterpret_cast<long>(target_path), reinterpret_cast<long>(link_path)));
+}
+int Sysdeps<Readlink>::operator()(const char *path, void *buffer, size_t max_size, ssize_t *length) {
+  long result = syscall3(SYS_READLINK, reinterpret_cast<long>(path), reinterpret_cast<long>(buffer),
+                         static_cast<long>(max_size > LONG_MAX ? LONG_MAX : max_size));
+  if (result < 0)
+    return error(result);
+  *length = result;
+  return 0;
 }
 int Sysdeps<Uname>::operator()(struct utsname *out) {
   // The pinned public layout matches Moss's six fixed-width native fields.

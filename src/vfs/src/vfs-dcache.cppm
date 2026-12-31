@@ -74,8 +74,14 @@ private:
 inline containers::IrqSpinLock namespace_lock;
 /// Internal walk; the caller holds namespace_lock while using the borrowed result.
 /// If supplied, error describes a failed walk; ignore it on success.
+/// Links in every component are followed, except a final link when follow is false and no slash follows it.
 [[nodiscard]] Dentry *resolve_path_locked(const char *path, VfsError *error = nullptr, Dentry *start = nullptr,
-                                          AccessIdentity identity = {}) noexcept;
+                                          AccessIdentity identity = {}, bool follow = true) noexcept;
+/// One directory entry by name, including a mount root; the caller holds namespace_lock.
+[[nodiscard]] Dentry *lookup_child_locked(Dentry *dir, const char *name, u32 name_len) noexcept;
+
+/// Linux's MAXSYMLINKS: the 41st link in one resolution fails with ELOOP (ADR-0076).
+inline constexpr u32 MAX_SYMLINK_DEPTH = 40;
 
 /// Requested R/W/X bits use the native access() mask (4/2/1).
 [[nodiscard]] constexpr bool can_access(const Inode &inode, AccessIdentity identity, u32 mask) noexcept {

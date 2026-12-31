@@ -92,7 +92,9 @@ The `setuid`, `setgid`, `seteuid` and `setegid` adapters use the production sysc
 `access` and returns `ENOSYS` for other requests.
 `chmod`, `fchmod`, `umask` and the path and descriptor forms of `fchownat` use the
 [ADR-0074](adr/0074-change-file-modes-owners-and-set-id-execution.md) slots. `fchmodat` and path `fchownat` accept
-the same directories as `faccessat`. `fchmodat` returns `ENOTSUP` for `AT_SYMLINK_NOFOLLOW` until Moss has links.
+the same directories as `faccessat`. `fchmodat` returns `ENOTSUP` for `AT_SYMLINK_NOFOLLOW`, as Linux does without
+`fchmodat2`. `lchown` and `utimensat` with `AT_SYMLINK_NOFOLLOW` pass native flag 1. `link`, `symlink` and
+`readlink` use the [ADR-0076](adr/0076-link-ramfs-names.md) slots.
 
 [Ordinary process groups](adr/0056-control-ordinary-process-groups-in-the-kernel.md) use
 `SYS_SETPGID` (slot 188) for both arguments. Slot 26 keeps its zero-argument behavior.
@@ -136,8 +138,8 @@ raises `SIGBUS` if the mapping permits the access. Shared archive mappings and d
 [Shared ramfs mappings](adr/0054-share-ramfs-pages-with-mappings.md) require a readable
 description. A read-only descriptor also limits later `mprotect` requests. The mlibc
 `shm_open` and `shm_unlink` wrappers use the volatile `/dev/shm` mount. Moss preserves
-`O_CLOEXEC` and `O_NONBLOCK`. Its open adapter consumes `O_NOFOLLOW` because the VFS
-has no symbolic links. Unlink and name reuse leave the original mapping intact.
+`O_CLOEXEC` and `O_NONBLOCK`. Its open adapter translates each architecture's `O_NOFOLLOW` to the native
+bit, so a final link fails with `ELOOP`. Unlink and name reuse leave the original mapping intact.
 
 With live `MAP_SHARED` mappings, ramfs files and `/dev/shm` objects can
 [grow across page boundaries](adr/0063-grow-live-shared-ramfs-mappings.md) and
@@ -186,10 +188,10 @@ while the public sleep adapter keeps its writable remainder. The
 checks both native sleep arguments.
 
 ARM64, x64 and RV64 use static mlibc. The [BusyBox configuration](../third_party/busybox/moss.config) and
-[CMake source list](../third_party/busybox/moss-sources.cmake) select 33 BusyBox applets including both shell names
+[CMake source list](../third_party/busybox/moss-sources.cmake) select 35 BusyBox applets including both shell names
 (`ash` and `sh`), `basename`, `cat`, `chgrp`, `chmod`, `chown`, `cmp`, `cp`, `cut`, `date`, `dirname`, `find`, `free`,
-`grep`, `head`, `kill`, `ls`, `mkdir`, `mv`, `nproc`, `ps`, `rm`, `rmdir`, `sleep`, `sort`, `tee`, `top`, `touch`,
-`tr`, `uname`, `uniq` and `wc`. `ls -l` shows timestamps.
+`grep`, `head`, `kill`, `ln`, `ls`, `mkdir`, `mv`, `nproc`, `ps`, `readlink`, `rm`, `rmdir`, `sleep`, `sort`, `tee`,
+`top`, `touch`, `tr`, `uname`, `uniq` and `wc`. `ls -l` shows timestamps and link targets.
 Ash supplies `echo`, `printf` and `test` as builtins. `find` supports name, path, type and size filters, depth
 bounds, Boolean expressions and NUL-delimited output. Time filters, execution, deletion and the `sed` applet
 are disabled. Verbose command help is uncompressed.

@@ -293,7 +293,7 @@ CATALOG = {
     ],
     "users.lifecycle": ["core_paths_recovery"],
     "users.applications": ["core_application_recovery"],
-    "users.libc": ["static_runtime", "filesystem_permissions", "file_modes", "file_times"],
+    "users.libc": ["static_runtime", "filesystem_permissions", "file_modes", "file_times", "links"],
     "users.sysinfo": ["snapshot", "affinity", "memory", "commands"],
     "users.exec": [
         "rejects_invalid_entry",
@@ -355,6 +355,7 @@ CATALOG = {
         "find_rejects_unsupported",
         "chmod_chown",
         "touch_date",
+        "ln_readlink",
     ],
     "users.timers": [
         "relative_sleep",
@@ -487,8 +488,8 @@ CATALOG = {
         )
     },
 }
-# Wall-clock time and file timestamps gained users.libc and users.busybox cases.
-CATALOG_VERSION = 142
+# Symbolic and hard links gained users.libc and users.busybox cases.
+CATALOG_VERSION = 143
 FUNCTIONAL = [
     "drivers",
     "storage",

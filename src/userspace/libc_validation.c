@@ -47,6 +47,18 @@ static const unsigned char snapshot_canary[8192] __attribute__((aligned(4096))) 
 
 static volatile sig_atomic_t delivered;
 
+// Measure through one helper warmed on a dummy mapping, so demand paging of this image's
+// code or stack inside the window cannot hide frames the unmap released.
+// LONG_MIN reports a failed call; the warm-up itself may see a negative difference.
+static __attribute__((noinline)) long pages_freed_by_unmap(void *address, size_t length) {
+  const long before = sysconf(_SC_AVPHYS_PAGES);
+  if (before < 0 || munmap(address, length)) {
+    return LONG_MIN;
+  }
+  const long after = sysconf(_SC_AVPHYS_PAGES);
+  return after < 0 ? LONG_MIN : after - before;
+}
+
 static int system_snapshot_runtime(void) {
   struct {
     unsigned long before;
@@ -924,6 +936,156 @@ static int file_times_runtime(void) {
     return 13;
   }
   return 37;
+}
+
+static int same_file(const char *path, const struct stat *expected) {
+  struct stat status;
+  return !stat(path, &status) && status.st_ino == expected->st_ino && status.st_dev == expected->st_dev;
+}
+
+static int has_link_entry(const char *name) {
+  DIR *dir = opendir("/");
+  struct dirent *entry;
+  int found = 0;
+  while (dir && (entry = readdir(dir))) {
+    found |= !strcmp(entry->d_name, name) && entry->d_type == DT_LNK;
+  }
+  return dir && !closedir(dir) && found;
+}
+
+static int link_chain(int count) {
+  char name[32], target[32];
+  for (int i = 0; i < count; ++i) {
+    snprintf(name, sizeof(name), "/link-chain/c%d", i);
+    if (i) {
+      snprintf(target, sizeof(target), "c%d", i - 1);
+    } else {
+      strcpy(target, "/link-hard");
+    }
+    if (symlink(target, name)) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static int links_runtime(void) {
+  // Hard links share one inode; unlink removes one name and keeps the data.
+  struct stat file, status;
+  int fd = open("/link-file", O_CREAT | O_EXCL | O_RDWR, 0644);
+  if (fd < 0 || write(fd, "moss", 4) != 4 || link("/link-file", "/link-hard") || stat("/link-hard", &file) ||
+      file.st_nlink != 2 || !same_file("/link-file", &file)) {
+    return 1;
+  }
+  if (rename("/link-file", "/link-hard") || !same_file("/link-file", &file) || unlink("/link-file") ||
+      fstat(fd, &status) || status.st_nlink != 1 || stat("/link-hard", &status) || status.st_size != 4) {
+    return 2;
+  }
+  errno = 0;
+  if (mkdir("/link-dir", 0755) || link("/link-dir", "/link-x") != -1 || errno != EPERM) {
+    return 3;
+  }
+  errno = 0;
+  if (link("/link-hard", "/link-dir") != -1 || errno != EEXIST || link("/dev/null", "/link-x") != -1 ||
+      errno != EXDEV) {
+    return 4;
+  }
+  // Absolute and relative targets, including one that leaves its directory.
+  char target[16];
+  if (symlink("/link-hard", "/link-abs") || symlink("link-abs", "/link-rel") ||
+      symlink("../link-hard", "/link-dir/up") || readlink("/link-rel", target, sizeof(target)) != 8 ||
+      memcmp(target, "link-abs", 8) || readlink("/link-abs", target, 3) != 3 || memcmp(target, "/li", 3)) {
+    return 5;
+  }
+  errno = 0;
+  if (readlink("/link-hard", target, sizeof(target)) != -1 || errno != EINVAL) {
+    return 6;
+  }
+  if (!same_file("/link-rel", &file) || !same_file("/link-dir/up", &file) || lstat("/link-rel", &status) ||
+      !S_ISLNK(status.st_mode) || status.st_size != 8 || (status.st_mode & 07777) != 0777 ||
+      !has_link_entry("link-rel")) {
+    return 7;
+  }
+  char data[4];
+  int via = open("/link-rel", O_RDONLY);
+  if (via < 0 || read(via, data, 4) != 4 || memcmp(data, "moss", 4) || close(via)) {
+    return 8;
+  }
+  errno = 0;
+  if (open("/link-rel", O_RDONLY | O_NOFOLLOW) != -1 || errno != ELOOP) {
+    return 9;
+  }
+  // Directory links: later components and ".." use the physical tree.
+  char cwd[32];
+  if (symlink("/link-dir", "/link-to-dir") || !same_file("/link-to-dir/up", &file) || lstat("/link-to-dir/", &status) ||
+      !S_ISDIR(status.st_mode) || chdir("/link-to-dir") || !getcwd(cwd, sizeof(cwd)) || strcmp(cwd, "/link-dir") ||
+      chdir("..") || !getcwd(cwd, sizeof(cwd)) || strcmp(cwd, "/")) {
+    return 10;
+  }
+  // Forty links resolve; the forty-first and a cycle fail with ELOOP.
+  errno = 0;
+  if (mkdir("/link-chain", 0755) || !link_chain(41) || !same_file("/link-chain/c39", &file) ||
+      stat("/link-chain/c40", &status) != -1 || errno != ELOOP) {
+    return 11;
+  }
+  errno = 0;
+  if (symlink("/link-loop-b", "/link-loop-a") || symlink("/link-loop-a", "/link-loop-b") ||
+      stat("/link-loop-a", &status) != -1 || errno != ELOOP) {
+    return 12;
+  }
+  // O_CREAT creates the file a dangling link names; O_EXCL treats the link as existing.
+  errno = 0;
+  if (symlink("/link-new", "/link-dangling") || open("/link-dangling", O_CREAT | O_EXCL | O_WRONLY, 0644) != -1 ||
+      errno != EEXIST) {
+    return 13;
+  }
+  int created = open("/link-dangling", O_CREAT | O_WRONLY, 0644);
+  if (created < 0 || close(created) || stat("/link-new", &status) || !S_ISREG(status.st_mode)) {
+    return 14;
+  }
+  // Removal and rename act on the link itself; a trailing slash rejects it.
+  errno = 0;
+  if (rmdir("/link-to-dir") != -1 || errno != ENOTDIR || rmdir("/link-to-dir/") != -1 || errno != ENOTDIR) {
+    return 15;
+  }
+  if (rename("/link-to-dir", "/link-moved") || lstat("/link-moved", &status) || !S_ISLNK(status.st_mode) ||
+      stat("/link-dir", &status) || !S_ISDIR(status.st_mode)) {
+    return 16;
+  }
+  // lchown and AT_SYMLINK_NOFOLLOW change the link; chown follows it.
+  struct timespec stamps[2] = {{10, 0}, {20, 0}};
+  if (lchown("/link-moved", 4242, 4243) || lstat("/link-moved", &status) || status.st_uid != 4242 ||
+      stat("/link-dir", &status) || status.st_uid != 0 ||
+      utimensat(AT_FDCWD, "/link-moved", stamps, AT_SYMLINK_NOFOLLOW) || lstat("/link-moved", &status) ||
+      status.st_mtim.tv_sec != 20 || stat("/link-moved", &status) || status.st_mtim.tv_sec == 20) {
+    return 17;
+  }
+  // Exec follows a link to an image.
+  pid_t child = fork();
+  if (!child) {
+    char *args[] = {"libc_validation", "umask-after-exec", NULL};
+    if (umask(027) == 022 && !symlink("/libc_validation.elf", "/link-exec")) {
+      execve("/link-exec", args, NULL);
+    }
+    _exit(70);
+  }
+  if (wait_exit(child) != 39 || close(fd)) {
+    return 18;
+  }
+  const char *names[] = {"/link-hard",   "/link-abs",    "/link-rel",      "/link-dir/up", "/link-moved",
+                         "/link-loop-a", "/link-loop-b", "/link-dangling", "/link-new",    "/link-exec"};
+  for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+    if (unlink(names[i])) {
+      return 19;
+    }
+  }
+  for (int i = 0; i < 41; ++i) {
+    snprintf(cwd, sizeof(cwd), "/link-chain/c%d", i);
+    if (unlink(cwd)) {
+      return 20;
+    }
+  }
+  return rmdir("/link-chain") || rmdir("/link-dir") ? 21 : 37;
 }
 
 static int terminal_mode_matches(int fd, const struct termios *expected) {
@@ -2750,6 +2912,9 @@ int main(int argc, char **argv) {
   if (!strcmp(argv[1], "file-times")) {
     return file_times_runtime();
   }
+  if (!strcmp(argv[1], "links")) {
+    return links_runtime();
+  }
   if (!strcmp(argv[1], "umask-after-exec")) {
     return umask(0) == 027 ? 39 : 72;
   }
@@ -3057,11 +3222,15 @@ int main(int argc, char **argv) {
     return 64;
   }
   // The parent now owns the last mapping of all three backing frames.
-  const long free_before = sysconf(_SC_AVPHYS_PAGES);
-  if (munmap(mapping, 3 * page)) {
+  void *warm = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (warm == MAP_FAILED || pages_freed_by_unmap(warm, page) == LONG_MIN) {
     return 64;
   }
-  if (free_before < 0 || sysconf(_SC_AVPHYS_PAGES) - free_before < 3) {
+  const long freed = pages_freed_by_unmap(mapping, 3 * page);
+  if (freed == LONG_MIN) {
+    return 64;
+  }
+  if (freed < 3) {
     return 70;
   }
   return write(1, "mlibc runtime ok\n", 17) == 17 ? 37 : 94;

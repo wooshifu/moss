@@ -28,11 +28,13 @@ set(BUSYBOX_SOURCES
     coreutils/echo.c
     coreutils/head.c
     coreutils/libcoreutils/cp_mv_stat.c
+    coreutils/ln.c
     coreutils/ls.c
     coreutils/mkdir.c
     coreutils/mv.c
     coreutils/nproc.c
     coreutils/printf.c
+    coreutils/readlink.c
     coreutils/rm.c
     coreutils/rmdir.c
     coreutils/sleep.c

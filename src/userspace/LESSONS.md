@@ -62,6 +62,13 @@ Warming a single library call did not cover all instructions. Exercise the same 
 `uv run scripts/kernel_validation.py run --manifest build/x64-debug/moss-artifacts.json
 --workload users.sysinfo` and compare the three free-memory samples.
 
+2026-12-31, recurrence in `users.libc/static_runtime` on x64 Debug after catalog 143 added
+runtime cases. Two consecutive `sysconf(_SC_AVPHYS_PAGES)` samples differed by one page, and
+releasing the last three shared frames measured two in five runs. The base image passed with the
+new kernel. A non-inlined helper now unmaps an untouched page first and then measures the real
+release. The three-frame requirement is unchanged. Run the command above with
+`--workload users.libc`.
+
 ## Declare non-returning syscall wrappers at the call site
 
 2026-12-30, Clang 24. The child path in [vm_fork_inheritance](validation/vm.c) ends in

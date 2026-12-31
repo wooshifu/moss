@@ -26,7 +26,31 @@ Dentry *resolve_path(const char *path) noexcept {
   return resolve_path_locked(path);
 }
 
-Dentry *resolve_path_locked(const char *path, VfsError *error, Dentry *start, AccessIdentity identity) noexcept {
+Dentry *lookup_child_locked(Dentry *dir, const char *name, u32 name_len) noexcept {
+  if (auto *mounted = g_mount_table.child_mount(dir, name, name_len)) {
+    return mounted;
+  }
+  if (auto *cached = g_dcache.lookup(dir, name, name_len)) {
+    return cached;
+  }
+  auto *inode = dir->inode;
+  if (inode->inode_ops && inode->inode_ops->lookup) {
+    if (auto *found = inode->inode_ops->lookup(inode, name, name_len)) {
+      return found;
+    }
+  }
+  // Fall back to the bounded child array if neither cache nor filesystem lookup found the entry.
+  for (u32 i = 0; i < inode->child_count; ++i) {
+    Dentry *d = inode->children[i];
+    if (d && d->name_len == name_len && !__builtin_memcmp(d->name, name, name_len)) {
+      return d;
+    }
+  }
+  return nullptr;
+}
+
+Dentry *resolve_path_locked(const char *path, VfsError *error, Dentry *start, AccessIdentity identity,
+                            bool follow) noexcept {
   if (error) {
     *error = VfsError::NoEntry;
   }
@@ -40,14 +64,18 @@ Dentry *resolve_path_locked(const char *path, VfsError *error, Dentry *start, Ac
   if (!g_mount_table.lookup("/", mount_result)) {
     return nullptr;
   }
+  Dentry *const root = mount_result.mount->root;
 
   // Start from the mount's root dentry
-  Dentry *current = *path == '/' || !start ? mount_result.mount->root : start;
+  Dentry *current = *path == '/' || !start ? root : start;
   if (current == nullptr) {
     return nullptr;
   }
 
-  // Walk each path component
+  // A link splices its target in front of the unresolved suffix. Alternating buffers keep that suffix intact.
+  char expanded[2][MAX_PATH_LEN];
+  u32 links = 0;
+  const char *base = path;
   const char *p = path;
   while (*p != '\0') {
     // Skip leading '/'
@@ -96,53 +124,47 @@ Dentry *resolve_path_locked(const char *path, VfsError *error, Dentry *start, Ac
       continue;
     }
 
-    if (auto *mounted = g_mount_table.child_mount(current, name_start, name_len)) {
-      current = mounted;
-      continue;
+    Dentry *child = lookup_child_locked(current, name_start, name_len);
+    if (!child) {
+      return nullptr;
     }
-
-    // Try dcache first
-    Dentry *child = g_dcache.lookup(current, name_start, name_len);
-    if (child != nullptr) {
-      current = child;
-      continue;
-    }
-
-    // dcache miss → ask the filesystem via inode_ops->lookup
-    if (current->inode->inode_ops != nullptr && current->inode->inode_ops->lookup != nullptr) {
-      child = current->inode->inode_ops->lookup(current->inode, name_start, name_len);
-      if (child != nullptr) {
-        current = child;
+    if (child->inode && child->inode->type == FileType::Symlink) {
+      const char *rest = p;
+      while (*rest == '/') {
+        ++rest;
+      }
+      // POSIX follows a final link that a trailing slash requires to be a directory.
+      if (*rest || follow || *p == '/') {
+        const usize target = child->inode->size;
+        const usize suffix = __builtin_strlen(p);
+        VfsError failure = VfsError::None;
+        if (++links > MAX_SYMLINK_DEPTH) {
+          failure = VfsError::Loop;
+        } else if (!target) {
+          failure = VfsError::NoEntry;
+        } else if (target + suffix >= MAX_PATH_LEN) {
+          failure = VfsError::NameTooLong;
+        }
+        if (failure != VfsError::None) {
+          if (error) {
+            *error = failure;
+          }
+          return nullptr;
+        }
+        char *next = expanded[links & 1];
+        __builtin_memcpy(next, child->inode->data, target);
+        __builtin_memcpy(next + target, p, suffix + 1);
+        if (*next == '/') {
+          current = root;
+        }
+        base = p = next;
         continue;
       }
     }
-
-    // Fall back to the bounded child array if neither cache nor filesystem
-    // lookup found the entry; mount transitions were already handled above.
-    bool found = false;
-    for (u32 i = 0; i < current->inode->child_count; ++i) {
-      Dentry *d = current->inode->children[i];
-      if (d != nullptr && d->name_len == name_len) {
-        bool eq = true;
-        for (u32 j = 0; j < name_len; ++j) {
-          if (d->name[j] != name_start[j]) {
-            eq = false;
-            break;
-          }
-        }
-        if (eq) {
-          current = d;
-          found = true;
-          break;
-        }
-      }
-    }
-    if (!found) {
-      return nullptr;
-    }
+    current = child;
   }
 
-  if (p > path && p[-1] == '/' && (!current->inode || !current->inode->is_directory())) {
+  if (p > base && p[-1] == '/' && (!current->inode || !current->inode->is_directory())) {
     if (error) {
       *error = VfsError::NotDirectory;
     }

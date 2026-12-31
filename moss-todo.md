@@ -4571,6 +4571,35 @@ follow wall-clock changes. `find` time filters stay disabled. Device and pipe in
 creation times. Pi runs remain open. The reports are in `moss-times170.tar.zst` (SHA-256 prefix
 `7ef8f76f0d7a`).
 
+### 3.171 Symbolic and hard links (2026-12-31)
+
+[ADR-0076](docs/adr/0076-link-ramfs-names.md) replaces the `ENOSYS` handlers for `link`, `symlink`
+and `readlink`. `lstat` no longer follows a final link. Path resolution follows up to 40 links,
+splicing each target in front of the unresolved suffix, and a trailing slash forces following.
+`O_NOFOLLOW` uses native bit `0x20000`, translated by mlibc on every architecture. `chown` and
+`utimens` gained a no-follow flag for `lchown` and `AT_SYMLINK_NOFOLLOW`. Every ramfs name holds an
+inode reference, so `unlink` drops one link count. BusyBox gained `ln` and `readlink`.
+
+Catalog 143 adds `users.libc/links` and `users.busybox/ln_readlink`. In the first full matrix,
+x64 Debug failed `users.libc/static_runtime` with exit 70 in five of five runs. The parent binary
+from `b6c52e4d` passed against the new kernel. With the new binary, two consecutive
+`sysconf(_SC_AVPHYS_PAGES)` samples differed by one page, and releasing the last three shared
+frames measured two. The new cases had moved a cold instruction page into the measured
+interval, as recorded in the [userspace lesson](src/userspace/LESSONS.md#warm-the-measured-instruction-path-before-counting-free-pages).
+A warmed helper now measures the release. It still requires three frames and passed four reruns.
+
+On top of `b6c52e4d`, the default functional selections passed 405 ARM64 Debug, 400 x64 Debug and
+400 RV64 Debug cases with validation images `5d4d686e1c7e`, `d12fe6089ff7` and `418cf49b56f1`.
+Serial production boots passed on all three Debug presets (`run-4w5_h1n7`, `run-d_rkigqr`,
+`run-6iysa0d3`). Lint then rejected a nested conditional in the resolver. After that change and
+formatting, `users.libc`, `users.busybox`, `vfs`, `syscall_contracts` and `users` passed again on all
+three architectures. The Release presets built, and lint, Ruff, formatting and 244 host tests passed.
+
+The ramfs directory limit of 64 entries and the global pools of 256 inodes and dentries also bound
+links. `fchmodat` with `AT_SYMLINK_NOFOLLOW` still returns `ENOTSUP`. Dirfd-relative calls other
+than `AT_FDCWD` remain unsupported. Pi runs remain open. The reports are in `moss-links171.tar.zst`
+(SHA-256 prefix `45b9466f4ac9`).
+
 ## 4. 问题总表与当前状态
 
 | 编号 | 优先级 | 审计主题 | 当前状态与下一步 |
