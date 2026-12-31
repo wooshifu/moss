@@ -511,10 +511,18 @@ set-group-ID bits. The child checks its effective IDs and regains each saved ID.
 `users.busybox/chmod_chown` runs the `chmod`, `chown` and `chgrp` applets with numeric IDs.
 Symbolic links and managed-session permission policy remain outside these checks.
 
+`users.libc/file_times` checks [ADR-0075](adr/0075-keep-wall-clock-time-and-file-timestamps.md).
+Wall-clock time starts near the epoch. Root sets it and unprivileged `clock_settime` returns `EPERM`.
+The case covers creation times, exact and `UTIME_OMIT`/`UTIME_NOW` updates, rejected nanoseconds,
+writes, truncation, `relatime` reads, mode changes and directory entry changes. A non-owner with write
+access may only set both times to now. `users.busybox/touch_date` sets the clock with `date -s`, stamps a
+file with `touch -d` and reads it back through `ls -l --full-time` and `date -r`.
+
 The `users.timers` suite requires at least three CPUs. `absolute_sleep` and
 `invalid_arguments` check [native clock IDs](adr/0073-validate-native-clock-ids.md),
 including equal tick resolution, a single nanosecond word, unchanged outputs
-on rejection and an already expired absolute deadline. Callers that do not
+on rejection and an already expired absolute deadline. Reads accept wall-clock ID 2
+and reject ID 3. Sleeps still reject ID 2. Callers that do not
 request a remainder must still pass a zero second argument to native `nanosleep`.
 The managed-fork [host probe](../scripts/tests/test_userspace_build.py) checks both
 arguments while retrying a transient child attachment error.
@@ -660,7 +668,7 @@ read-only/PROT_NONE output. It creates two adjacent anonymous VMAs and exercises
 copy-in, copy-out and pathname copying across their boundary, then removes one
 VMA and requires EFAULT. Bounded strings without a NUL return ENAMETOOLONG instead
 of silently using a truncated name. This follows the current Moss ABI:
-clock_gettime writes one u64 nanosecond value for ID 0 or 1 and rejects other IDs with EINVAL;
+clock_gettime writes one u64 nanosecond value for IDs 0–2 and rejects other IDs with EINVAL;
 zero-count read/write return EINVAL.
 For recoverable copy faults, check `mm.transactions/raw_copy_fixup` and
 `users.uaccess`. The `mm.uaccess` suite checks copies racing with unmap and

@@ -24,7 +24,11 @@ static Dentry *working_directory(void *table) noexcept {
 
 // Linux keeps S_ISGID without group execute, where it marks mandatory locking instead of set-group-ID.
 static void clear_setid_locked(Inode &inode) noexcept {
-  inode.mode &= ~(S_ISUID | ((inode.mode & S_IXGRP) ? S_ISGID : 0U));
+  const u32 cleared = inode.mode & ~(S_ISUID | ((inode.mode & S_IXGRP) ? S_ISGID : 0U));
+  if (cleared != inode.mode) {
+    inode.mode = cleared;
+    inode.mark_changed();
+  }
 }
 
 static long chmod_locked(Inode &inode, u32 mode, AccessIdentity identity) noexcept {
@@ -35,6 +39,7 @@ static long chmod_locked(Inode &inode, u32 mode, AccessIdentity identity) noexce
     mode &= ~S_ISGID;
   }
   inode.mode = (inode.mode & S_IFMT) | (mode & 07777U);
+  inode.mark_changed();
   return 0;
 }
 
@@ -48,9 +53,36 @@ static long chown_locked(Inode &inode, u32 uid, u32 gid, AccessIdentity identity
   }
   inode.uid = uid;
   inode.gid = gid;
+  inode.mark_changed();
   if (!inode.is_directory()) {
     clear_setid_locked(inode);
   }
+  return 0;
+}
+
+static long utimens_locked(Inode &inode, const u64 *times, AccessIdentity identity) noexcept {
+  const u64 access = times ? times[0] : UTIME_NOW;
+  const u64 modify = times ? times[1] : UTIME_NOW;
+  if (access == UTIME_OMIT && modify == UTIME_OMIT) {
+    return 0;
+  }
+  // As on Linux, write access only authorizes setting both times to now; anything else needs the owner.
+  if (identity.uid != 0 && identity.uid != inode.uid) {
+    if (access != UTIME_NOW || modify != UTIME_NOW) {
+      return -static_cast<long>(VfsError::NotPermitted);
+    }
+    if (!can_access(inode, identity, 2)) {
+      return -static_cast<long>(VfsError::PermDenied);
+    }
+  }
+  const u64 now = timestamp_now();
+  if (access != UTIME_OMIT) {
+    inode.atime_ns = access == UTIME_NOW ? now : access;
+  }
+  if (modify != UTIME_OMIT) {
+    inode.mtime_ns = modify == UTIME_NOW ? now : modify;
+  }
+  inode.ctime_ns = now;
   return 0;
 }
 
@@ -92,6 +124,15 @@ long do_chown(void *fd_table_ptr, const char *path, u32 uid, u32 gid, AccessIden
 
 long do_fchown(void *fd_table_ptr, long fd, u32 uid, u32 gid, AccessIdentity identity) noexcept {
   return change_fd(fd_table_ptr, fd, [&](Inode &inode) { return chown_locked(inode, uid, gid, identity); });
+}
+
+long do_utimens(void *fd_table_ptr, const char *path, const u64 *times, AccessIdentity identity) noexcept {
+  return change_path(fd_table_ptr, path, identity,
+                     [&](Inode &inode) { return utimens_locked(inode, times, identity); });
+}
+
+long do_futimens(void *fd_table_ptr, long fd, const u64 *times, AccessIdentity identity) noexcept {
+  return change_fd(fd_table_ptr, fd, [&](Inode &inode) { return utimens_locked(inode, times, identity); });
 }
 
 void do_clear_setid(void *fd_table_ptr, long fd, AccessIdentity identity) noexcept {
@@ -419,6 +460,9 @@ static void inode_stat(const Inode &inode, Stat &st) noexcept {
   st.st_uid = inode.uid;
   st.st_gid = inode.gid;
   st.st_dev = inode.sb ? inode.sb->device : NO_DEVICE;
+  st.st_atime_ns = inode.atime_ns;
+  st.st_mtime_ns = inode.mtime_ns;
+  st.st_ctime_ns = inode.ctime_ns;
 }
 
 long do_stat(const char *path, void *stat_buf, void *fd_table_ptr, AccessIdentity identity) noexcept {

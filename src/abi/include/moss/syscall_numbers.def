@@ -217,5 +217,7 @@
   SYS_PWRITE = 193,
   SYS_FCHMOD = 194,
   SYS_FCHOWN = 195,
+  SYS_UTIMENS = 196,
+  SYS_FUTIMENS = 197,
   // Total syscall count marker
-  MAX_SYSCALL = 196
+  MAX_SYSCALL = 198

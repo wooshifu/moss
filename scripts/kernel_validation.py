@@ -293,7 +293,7 @@ CATALOG = {
     ],
     "users.lifecycle": ["core_paths_recovery"],
     "users.applications": ["core_application_recovery"],
-    "users.libc": ["static_runtime", "filesystem_permissions", "file_modes"],
+    "users.libc": ["static_runtime", "filesystem_permissions", "file_modes", "file_times"],
     "users.sysinfo": ["snapshot", "affinity", "memory", "commands"],
     "users.exec": [
         "rejects_invalid_entry",
@@ -354,6 +354,7 @@ CATALOG = {
         "find",
         "find_rejects_unsupported",
         "chmod_chown",
+        "touch_date",
     ],
     "users.timers": [
         "relative_sleep",
@@ -486,8 +487,8 @@ CATALOG = {
         )
     },
 }
-# File modes, owners, the creation mask and set-ID execution gained users.libc and users.busybox cases.
-CATALOG_VERSION = 141
+# Wall-clock time and file timestamps gained users.libc and users.busybox cases.
+CATALOG_VERSION = 142
 FUNCTIONAL = [
     "drivers",
     "storage",

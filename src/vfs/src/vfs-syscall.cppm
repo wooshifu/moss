@@ -60,6 +60,9 @@ long do_chown(void *fd_table_ptr, const char *path, u32 uid, u32 gid, AccessIden
 long do_fchown(void *fd_table_ptr, long fd, u32 uid, u32 gid, AccessIdentity identity) noexcept;
 /// A non-root writer removes set-ID bits from a regular file open for writing.
 void do_clear_setid(void *fd_table_ptr, long fd, AccessIdentity identity) noexcept;
+/// Set access and modification times; null times or UTIME_NOW use the current time (ADR-0075).
+long do_utimens(void *fd_table_ptr, const char *path, const u64 *times, AccessIdentity identity) noexcept;
+long do_futimens(void *fd_table_ptr, long fd, const u64 *times, AccessIdentity identity) noexcept;
 
 /// Native duplication and descriptor/status flag operations.
 long do_fcntl(void *fd_table_ptr, long fd, long command, long argument = 0) noexcept;

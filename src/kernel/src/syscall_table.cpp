@@ -3112,6 +3112,53 @@ long sys_umask(long mask, long /*unused*/, long /*unused*/, long /*unused*/, lon
   return proc ? static_cast<long>(proc->exchange_umask(static_cast<u32>(mask))) : -errc::ESRCH;
 }
 
+// Copy two native nanosecond times; a null array selects the current time for both (ADR-0075).
+static long copy_times(long times_addr, u64 (&times)[2], const u64 *&selected) noexcept {
+  selected = nullptr;
+  if (!times_addr) {
+    return 0;
+  }
+  if (copy_from_user(times, static_cast<u64>(times_addr), sizeof(times)) < 0) {
+    return -errc::EFAULT;
+  }
+  selected = times;
+  return 0;
+}
+
+long sys_utimens(long path_addr, long times_addr, long /*unused*/, long /*unused*/, long /*unused*/,
+                 long /*unused*/) noexcept {
+  char path[vfs::MAX_PATH_LEN];
+  if (long error = copy_string_from_user(path, static_cast<u64>(path_addr), sizeof(path)); error < 0) {
+    return error;
+  }
+  u64 times[2];
+  const u64 *selected = nullptr;
+  if (long error = copy_times(times_addr, times, selected); error < 0) {
+    return error;
+  }
+  auto proc = process::current_process();
+  if (!proc) {
+    return -errc::ESRCH;
+  }
+  const auto ids = proc->credentials();
+  return vfs::syscall::do_utimens(proc->fd_table(), path, selected, effective_identity(ids));
+}
+
+long sys_futimens(long fd, long times_addr, long /*unused*/, long /*unused*/, long /*unused*/,
+                  long /*unused*/) noexcept {
+  u64 times[2];
+  const u64 *selected = nullptr;
+  if (long error = copy_times(times_addr, times, selected); error < 0) {
+    return error;
+  }
+  auto proc = process::current_process();
+  if (!proc) {
+    return -errc::ESRCH;
+  }
+  const auto ids = proc->credentials();
+  return vfs::syscall::do_futimens(proc->fd_table(), fd, selected, effective_identity(ids));
+}
+
 long sys_chdir(long path_addr, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/,
                long /*unused*/) noexcept {
   char path[vfs::MAX_PATH_LEN];
@@ -3696,18 +3743,48 @@ long sys_sched_setaffinity(long pid_arg, long mask_size, long mask_addr, long /*
 // ── Time syscalls ─────────────────────────────────────────────
 
 // 原生时钟 0 为兼容别名，与 1 一样返回启动后的单调时间。
+// IDs 0 and 1 count monotonic time since boot. ID 2 is wall-clock time (ADR-0075).
+static constexpr long realtime_clock = 2;
 static constexpr bool supported_clock(long clock_id) noexcept { return clock_id == 0 || clock_id == 1; }
+static constexpr bool readable_clock(long clock_id) noexcept {
+  return supported_clock(clock_id) || clock_id == realtime_clock;
+}
 
 long sys_clock_gettime(long clock_id, long time_ns_addr, long /*unused*/, long /*unused*/, long /*unused*/,
                        long /*unused*/) noexcept {
-  if (!supported_clock(clock_id)) {
+  if (!readable_clock(clock_id)) {
     return -errc::EINVAL;
   }
   if (time_ns_addr == 0) {
     return -errc::EFAULT;
   }
-  const u64 ns = timer::TimerSubsystem::instance().now_ns();
+  auto &clock = timer::TimerSubsystem::instance();
+  const u64 ns = clock_id == realtime_clock ? clock.realtime_ns() : clock.now_ns();
   return copy_to_user(static_cast<u64>(time_ns_addr), &ns, sizeof(ns));
+}
+
+// Only effective root may set wall-clock time; monotonic clocks are never settable.
+long sys_clock_settime(long clock_id, long time_ns_addr, long /*unused*/, long /*unused*/, long /*unused*/,
+                       long /*unused*/) noexcept {
+  if (clock_id != realtime_clock) {
+    return -errc::EINVAL;
+  }
+  auto proc = process::current_process();
+  if (!proc) {
+    return -errc::ESRCH;
+  }
+  if (proc->credentials().euid != 0) {
+    return -errc::EPERM;
+  }
+  u64 ns = 0;
+  if (copy_from_user(&ns, static_cast<u64>(time_ns_addr), sizeof(ns)) < 0) {
+    return -errc::EFAULT;
+  }
+  if (ns > static_cast<u64>(__INT64_MAX__)) {
+    return -errc::EINVAL;
+  }
+  timer::TimerSubsystem::instance().set_realtime_ns(ns);
+  return 0;
 }
 
 // sys_clock_getres(clock_id, resolution_ns_ptr)
@@ -3719,7 +3796,7 @@ long sys_clock_getres(long clock_id, long resolution_ns_addr, long /*unused*/, l
                       long /*unused*/) noexcept {
   constexpr u64 kNanosecondsPerSecond = 1000000000ULL;
 
-  if (!supported_clock(clock_id)) {
+  if (!readable_clock(clock_id)) {
     return -errc::EINVAL;
   }
   if (resolution_ns_addr == 0) {
@@ -4163,7 +4240,7 @@ const SyscallDescriptor SYSCALL_TABLE[static_cast<int>(SyscallNumber::MAX_SYSCAL
     {"gettimeofday", handlers::sys_not_implemented, 2, false, "获取时间(微秒精度)"},
     {"settimeofday", handlers::sys_not_implemented, 2, false, "设置时间"},
     {"clock_gettime", handlers::sys_clock_gettime, 2, true, "Get monotonic time (ns)"},
-    {"clock_settime", handlers::sys_not_implemented, 2, false, "设置时钟时间"},
+    {"clock_settime", handlers::sys_clock_settime, 2, true, "Set wall-clock time"},
     {"clock_getres", handlers::sys_clock_getres, 2, true, "Get clock resolution (ns)"},
     {"nanosleep", handlers::sys_nanosleep, 2, true, "Yield-loop nanosleep"},
     {"clock_nanosleep", handlers::sys_clock_nanosleep, 4, true, "Clock-based nanosleep"},
@@ -4281,7 +4358,9 @@ const SyscallDescriptor SYSCALL_TABLE[static_cast<int>(SyscallNumber::MAX_SYSCAL
     {"pread", handlers::sys_pread, 4, true, "Read at a file offset"},
     {"pwrite", handlers::sys_pwrite, 4, true, "Write at a file offset"},
     {"fchmod", handlers::sys_fchmod, 2, true, "Change open file mode bits"},
-    {"fchown", handlers::sys_fchown, 3, true, "Change open file owner and group"}};
+    {"fchown", handlers::sys_fchown, 3, true, "Change open file owner and group"},
+    {"utimens", handlers::sys_utimens, 2, true, "Set file times by path"},
+    {"futimens", handlers::sys_futimens, 2, true, "Set open file times"}};
 
 // 系统调用分发器实现
 long SyscallDispatcher::dispatch(long syscall_number, long arg0, long arg1, long arg2, long arg3, long arg4,

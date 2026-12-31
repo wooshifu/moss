@@ -2266,7 +2266,9 @@ void process_syscall_paths() {
   ut::expect(get(&time_ns, code + 960, sizeof(time_ns)) && time_ns > 0);
   ut::expect(sys_clock_getres(0, code + 960, 0, 0, 0, 0) == 0);
   ut::expect(sys_clock_getres(1, code + 960, 0, 0, 0, 0) == 0);
-  ut::expect(sys_clock_getres(2, code + 960, 0, 0, 0, 0) < 0);
+  // ADR-0075 adds wall-clock ID 2; the next ID remains invalid.
+  ut::expect(sys_clock_getres(2, code + 960, 0, 0, 0, 0) == 0);
+  ut::expect(sys_clock_getres(3, code + 960, 0, 0, 0, 0) < 0);
 
   ut::expect(call(number_for("uname"), code + 1024, 0, 0, 0, 0, 0) == 0);
   ut::expect(sys_domain_layout(code + 1280, 0, 0, 0, 0, 0) == 0);

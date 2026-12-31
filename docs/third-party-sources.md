@@ -82,8 +82,8 @@ The adapter supports echo, canonical editing, CR-to-LF conversion, eight-bit inp
 and unknown actions return `EINVAL` before any ioctl.
 Managed ash uses `tcgetattr` and `tcsetattr(TCSANOW)` for `read -s` and `read -n`.
 The [BusyBox profile](../third_party/busybox/moss.config)
-enables `CONFIG_MONOTONIC_SYSCALL` for timeouts because Moss provides `CLOCK_MONOTONIC`
-and its realtime clock is unavailable.
+enables `CONFIG_MONOTONIC_SYSCALL` so timeouts ignore wall-clock changes. `CLOCK_REALTIME`, `clock_settime`,
+`utimensat`, `futimens` and `stat` times use [ADR-0075](adr/0075-keep-wall-clock-time-and-file-timestamps.md).
 
 The `setuid`, `setgid`, `seteuid` and `setegid` adapters use the production syscall slots in
 [ADR-0038](adr/0038-keep-posix-credentials-in-process.md). The kernel retains the saved IDs across effective-only changes.
@@ -186,10 +186,10 @@ while the public sleep adapter keeps its writable remainder. The
 checks both native sleep arguments.
 
 ARM64, x64 and RV64 use static mlibc. The [BusyBox configuration](../third_party/busybox/moss.config) and
-[CMake source list](../third_party/busybox/moss-sources.cmake) select 31 BusyBox applets including both shell names
-(`ash` and `sh`), `basename`, `cat`, `chgrp`, `chmod`, `chown`, `cmp`, `cp`, `cut`, `dirname`, `find`, `free`, `grep`,
-`head`, `kill`, `ls`, `mkdir`, `mv`, `nproc`, `ps`, `rm`, `rmdir`, `sleep`, `sort`, `tee`, `top`, `tr`, `uname`,
-`uniq` and `wc`.
+[CMake source list](../third_party/busybox/moss-sources.cmake) select 33 BusyBox applets including both shell names
+(`ash` and `sh`), `basename`, `cat`, `chgrp`, `chmod`, `chown`, `cmp`, `cp`, `cut`, `date`, `dirname`, `find`, `free`,
+`grep`, `head`, `kill`, `ls`, `mkdir`, `mv`, `nproc`, `ps`, `rm`, `rmdir`, `sleep`, `sort`, `tee`, `top`, `touch`,
+`tr`, `uname`, `uniq` and `wc`. `ls -l` shows timestamps.
 Ash supplies `echo`, `printf` and `test` as builtins. `find` supports name, path, type and size filters, depth
 bounds, Boolean expressions and NUL-delimited output. Time filters, execution, deletion and the `sed` applet
 are disabled. Verbose command help is uncompressed.

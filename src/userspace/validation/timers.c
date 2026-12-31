@@ -40,13 +40,14 @@ unsigned long timer_invalid_arguments(void) {
   unsigned long duration = 0;
   unsigned long errors = syscall2(SYS_NANOSLEEP, 0, 0) != -14;
   errors |= (unsigned long)(syscall6(SYS_CLOCK_NANOSLEEP, 1, 0, 0, 0, 0, 0) != -14) << 1;
-  // Both clock IDs and sleep flags accept only 0 and 1. Rejection must leave outputs untouched.
-  const long unsupported[] = {-1, 2};
+  // Reads also accept wall-clock ID 2 (ADR-0075); sleeps and flags accept only 0 and 1.
+  // Rejection must leave outputs untouched.
+  const long unsupported[] = {-1, 2}, unreadable[] = {-1, 3};
   for (unsigned i = 0; i < 2; ++i) {
     const long value = unsupported[i];
     unsigned long now = ~0UL, tick = ~0UL, remaining = ~0UL;
-    errors |= (unsigned long)(syscall2(SYS_CLOCK_GETTIME, value, (long)&now) != -22 || now != ~0UL) << (7 + i);
-    errors |= (unsigned long)(syscall2(SYS_CLOCK_GETRES, value, (long)&tick) != -22 || tick != ~0UL) << (9 + i);
+    errors |= (unsigned long)(syscall2(SYS_CLOCK_GETTIME, unreadable[i], (long)&now) != -22 || now != ~0UL) << (7 + i);
+    errors |= (unsigned long)(syscall2(SYS_CLOCK_GETRES, unreadable[i], (long)&tick) != -22 || tick != ~0UL) << (9 + i);
     long result = syscall6(SYS_CLOCK_NANOSLEEP, value, 0, (long)&duration, (long)&remaining, 0, 0);
     errors |= (unsigned long)(result != -22 || remaining != ~0UL) << 2;
     result = syscall6(SYS_CLOCK_NANOSLEEP, 1, value, (long)&duration, (long)&remaining, 0, 0);

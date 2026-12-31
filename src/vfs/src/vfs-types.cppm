@@ -143,6 +143,10 @@ inline constexpr u32 S_IFSOCK = 0140000; // socket
 inline constexpr u32 S_IFLNK = 0120000;  // symbolic link
 
 inline constexpr u32 S_ISUID = 04000; // set user ID on execution
+
+/// Native utimens values that select the current time or keep a timestamp (ADR-0075).
+inline constexpr u64 UTIME_NOW = ~0ULL;
+inline constexpr u64 UTIME_OMIT = ~0ULL - 1;
 inline constexpr u32 S_ISGID = 02000; // set group ID on execution
 inline constexpr u32 S_ISVTX = 01000; // sticky directory
 
@@ -219,10 +223,12 @@ struct Stat {
   u32 st_uid, st_gid;
   u32 reserved;
   u64 st_dev;
+  u64 st_atime_ns, st_mtime_ns, st_ctime_ns; // ADR-0075 wall-clock nanoseconds.
 };
-// Native stat ABI: 40 bytes precede the final u64 device field, totaling 48.
+// Native stat ABI: 40 bytes precede the u64 device field and three u64 times follow, totaling 72.
 // The adapter copies this layout; accidental padding changes would break it.
-static_assert(sizeof(Stat) == 48 && __builtin_offsetof(Stat, st_dev) == 40);
+static_assert(sizeof(Stat) == 72 && __builtin_offsetof(Stat, st_dev) == 40 &&
+              __builtin_offsetof(Stat, st_atime_ns) == 48 && __builtin_offsetof(Stat, st_ctime_ns) == 64);
 
 // Native fixed-size directory record. Offsets match the pinned mlibc dirent
 // prefix; syscall numbers and record batching remain Moss-specific.

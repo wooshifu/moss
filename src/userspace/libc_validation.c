@@ -16,6 +16,7 @@
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/sysinfo.h>
+#include <sys/time.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -791,6 +792,136 @@ static int file_modes_runtime(void) {
   }
   if (unlink("/mode-setid.elf") || unlink("/mode-root") || unlink("/mode-file") || rmdir("/mode-dir")) {
     return 23;
+  }
+  return 37;
+}
+
+static int time_equals(struct timespec time, time_t seconds, long nanoseconds) {
+  return time.tv_sec == seconds && time.tv_nsec == nanoseconds;
+}
+
+static int time_at_least(struct timespec time, struct timespec floor) {
+  return time.tv_sec > floor.tv_sec || (time.tv_sec == floor.tv_sec && time.tv_nsec >= floor.tv_nsec);
+}
+
+static int set_clock(time_t seconds, struct timespec *now) {
+  const struct timespec value = {seconds, 0};
+  return !clock_settime(CLOCK_REALTIME, &value) && !clock_gettime(CLOCK_REALTIME, now);
+}
+
+static int file_times_unprivileged(void) {
+  const struct timespec value = {1, 0};
+  struct timespec stamps[2] = {{5, 0}, {6, 0}};
+  if (setgid(99) || setuid(99)) {
+    return 80;
+  }
+  // Only root sets the clock. Write access allows "now" for both times, but nothing else.
+  errno = 0;
+  if (clock_settime(CLOCK_REALTIME, &value) != -1 || errno != EPERM || utimensat(AT_FDCWD, "/time-file", NULL, 0)) {
+    return 81;
+  }
+  errno = 0;
+  if (utimensat(AT_FDCWD, "/time-file", stamps, 0) != -1 || errno != EPERM) {
+    return 82;
+  }
+  stamps[0].tv_nsec = UTIME_NOW;
+  stamps[1].tv_nsec = UTIME_OMIT;
+  errno = 0;
+  if (utimensat(AT_FDCWD, "/time-file", stamps, 0) != -1 || errno != EPERM) {
+    return 83;
+  }
+  errno = 0;
+  if (utimensat(AT_FDCWD, "/time-root", NULL, 0) != -1 || errno != EACCES) {
+    return 84;
+  }
+  return 37;
+}
+
+static int file_times_runtime(void) {
+  // Wall-clock time starts at the epoch on each boot and advances with the monotonic clock.
+  struct timespec now, later, stamps[2];
+  if (clock_gettime(CLOCK_REALTIME, &now) || now.tv_sec > 3600) {
+    return 1;
+  }
+  const time_t base = 1893553445; // 2030-01-02T03:04:05Z
+  struct timeval wall;
+  if (!set_clock(base, &now) || now.tv_sec < base || now.tv_sec > base + 60 || time(NULL) < base ||
+      gettimeofday(&wall, NULL) || wall.tv_sec < base) {
+    return 2;
+  }
+  const struct timespec bad = {base, 1000000000};
+  errno = 0;
+  if (clock_settime(CLOCK_MONOTONIC, &now) != -1 || errno != EINVAL || clock_settime(CLOCK_REALTIME, &bad) != -1 ||
+      errno != EINVAL) {
+    return 3;
+  }
+  // A new file starts with the current time in all three fields.
+  struct stat status;
+  int fd = open("/time-file", O_CREAT | O_EXCL | O_RDWR, 0644);
+  if (fd < 0 || fstat(fd, &status) || !time_at_least(status.st_mtim, now) ||
+      !time_equals(status.st_atim, status.st_mtim.tv_sec, status.st_mtim.tv_nsec) ||
+      !time_equals(status.st_ctim, status.st_mtim.tv_sec, status.st_mtim.tv_nsec)) {
+    return 4;
+  }
+  // Explicit times are exact. UTIME_OMIT keeps a field and UTIME_NOW reads the clock.
+  stamps[0] = (struct timespec){1000, 1};
+  stamps[1] = (struct timespec){2000, 2};
+  if (utimensat(AT_FDCWD, "/time-file", stamps, 0) || stat("/time-file", &status) ||
+      !time_equals(status.st_atim, 1000, 1) || !time_equals(status.st_mtim, 2000, 2) ||
+      !time_at_least(status.st_ctim, now)) {
+    return 5;
+  }
+  stamps[0].tv_nsec = UTIME_OMIT;
+  stamps[1].tv_nsec = UTIME_NOW;
+  if (futimens(fd, stamps) || fstat(fd, &status) || !time_equals(status.st_atim, 1000, 1) ||
+      !time_at_least(status.st_mtim, now)) {
+    return 6;
+  }
+  stamps[0] = (struct timespec){1, -1};
+  errno = 0;
+  if (futimens(fd, stamps) != -1 || errno != EINVAL) {
+    return 7;
+  }
+  // Writes update data and status times. Reads follow relatime: an access time older than
+  // the last change is refreshed once, then left alone.
+  stamps[0] = stamps[1] = (struct timespec){3000, 0};
+  if (futimens(fd, stamps) || !set_clock(base + 100, &now) || write(fd, "x", 1) != 1 || fstat(fd, &status) ||
+      !time_equals(status.st_atim, 3000, 0) || !time_at_least(status.st_mtim, now) ||
+      !time_at_least(status.st_ctim, now)) {
+    return 8;
+  }
+  char byte;
+  struct stat accessed;
+  if (pread(fd, &byte, 1, 0) != 1 || fstat(fd, &accessed) || !time_at_least(accessed.st_atim, now) ||
+      !set_clock(base + 200, &later) || pread(fd, &byte, 1, 0) != 1 || fstat(fd, &status) ||
+      !time_equals(status.st_atim, accessed.st_atim.tv_sec, accessed.st_atim.tv_nsec)) {
+    return 9;
+  }
+  // Mode changes and truncation: the first changes only ctime, the second both data times.
+  stamps[0] = stamps[1] = (struct timespec){4000, 0};
+  if (futimens(fd, stamps) || !set_clock(base + 300, &now) || fchmod(fd, 0666) || fstat(fd, &status) ||
+      !time_equals(status.st_mtim, 4000, 0) || !time_at_least(status.st_ctim, now) || ftruncate(fd, 0) ||
+      fstat(fd, &status) || !time_at_least(status.st_mtim, now)) {
+    return 10;
+  }
+  // Entry creation and removal update the directory's modification time.
+  stamps[0] = stamps[1] = (struct timespec){5000, 0};
+  if (mkdir("/time-dir", 0755) || utimensat(AT_FDCWD, "/time-dir", stamps, 0) || !set_clock(base + 400, &now) ||
+      mkdir("/time-dir/child", 0755) || stat("/time-dir", &status) || !time_at_least(status.st_mtim, now) ||
+      utimensat(AT_FDCWD, "/time-dir", stamps, 0) || rmdir("/time-dir/child") || stat("/time-dir", &status) ||
+      !time_at_least(status.st_mtim, now)) {
+    return 11;
+  }
+  int root_file = open("/time-root", O_CREAT | O_EXCL | O_WRONLY, 0644);
+  if (root_file < 0 || close(root_file)) {
+    return 12;
+  }
+  pid_t child = fork();
+  if (!child) {
+    _exit(file_times_unprivileged());
+  }
+  if (wait_exit(child) != 37 || close(fd) || unlink("/time-file") || unlink("/time-root") || rmdir("/time-dir")) {
+    return 13;
   }
   return 37;
 }
@@ -2615,6 +2746,9 @@ int main(int argc, char **argv) {
   }
   if (!strcmp(argv[1], "file-modes")) {
     return file_modes_runtime();
+  }
+  if (!strcmp(argv[1], "file-times")) {
+    return file_times_runtime();
   }
   if (!strcmp(argv[1], "umask-after-exec")) {
     return umask(0) == 027 ? 39 : 72;

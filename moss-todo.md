@@ -4544,6 +4544,33 @@ Symbolic links, managed-session permission policy and Pi runs remain open. The k
 does not pass `AT_SECURE`, so static set-ID programs must not trust their environment.
 The reports are in `moss-modes169.tar.zst` (SHA-256 prefix `edd0c8c4084d`).
 
+### 3.170 Wall-clock time and file timestamps (2026-12-31)
+
+[ADR-0075](docs/adr/0075-keep-wall-clock-time-and-file-timestamps.md) adds native clock ID 2.
+It is the monotonic count plus an offset that effective root sets through slot 84. Inodes
+record access, modification and status-change times. The native `stat` record grows to
+72 bytes. Slots 196 and 197 set file times by path or descriptor. mlibc now supports
+`CLOCK_REALTIME`, `clock_settime`, `gettimeofday`, `time`, `utimensat`, `futimens` and
+`stat` times. BusyBox gained `date` and `touch`, and `ls -l` shows timestamps.
+
+Catalog 142 adds `users.libc/file_times` and `users.busybox/touch_date`. Two older checks
+encoded ID 2 as invalid under ADR-0073: `users.timers/invalid_arguments` and
+`syscall_contracts/process_paths`. Both now expect reads of ID 2 to succeed and still reject
+ID 3. Sleeps still reject ID 2.
+
+On top of `0bb6e792`, the default functional selections passed 403 ARM64 Debug, 398 x64 Debug
+and 398 RV64 Debug cases with validation images `8f58a3334c3c`, `48a06928ced2` and `9ed4099cf97c`.
+The first full run failed only `process_paths` on each architecture because of the old clock check.
+Serial production boots passed on all three Debug presets (`run-e17mem92`, `run-ir7b2ake`,
+`run-niuhbra3`). After formatting, `users.libc`, `users.busybox`, `users.timers` and
+`syscall_contracts` passed again on all three architectures. The three Release presets built.
+Lint for changed sources on the three Debug presets, Ruff, formatting and 244 host tests passed.
+
+No real-time clock driver is used, so every boot starts at the epoch. Absolute sleeps do not
+follow wall-clock changes. `find` time filters stay disabled. Device and pipe inodes keep their
+creation times. Pi runs remain open. The reports are in `moss-times170.tar.zst` (SHA-256 prefix
+`7ef8f76f0d7a`).
+
 ## 4. 问题总表与当前状态
 
 | 编号 | 优先级 | 审计主题 | 当前状态与下一步 |

@@ -191,6 +191,16 @@ public:
   /// Convenience: current time in nanoseconds since boot.
   [[nodiscard]] u64 now_ns() const noexcept { return clocksource_.now_ns(); }
 
+  /// Wall-clock nanoseconds since 1970: boot time plus a settable offset (ADR-0075).
+  [[nodiscard]] u64 realtime_ns() const noexcept {
+    const auto now = static_cast<i64>(now_ns());
+    const auto offset = realtime_offset_ns_.load(memory_order_relaxed);
+    return offset < -now ? 0 : static_cast<u64>(now + offset);
+  }
+  void set_realtime_ns(u64 ns) noexcept {
+    realtime_offset_ns_.store(static_cast<i64>(ns) - static_cast<i64>(now_ns()), memory_order_relaxed);
+  }
+
   /// Insert a timer into the min-heap.
   [[nodiscard]] VoidResult enqueue(HrTimer *timer, u64 expires_ns, u64 interval_ns) noexcept;
 
@@ -233,6 +243,7 @@ public:
 
 private:
   Clocksource clocksource_;
+  atomic<i64> realtime_offset_ns_; // Zero; the defaulted constructor keeps the singleton constant-initialized.
   Stats stats_{};
   bool initialized_{false};
   mutable containers::IrqSpinLock queue_lock_; // Protects the min-heap and active state

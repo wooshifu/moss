@@ -250,6 +250,7 @@ Inode *alloc_inode() noexcept {
   inode->nlink = 1;
   inode->uid = inode->gid = 0;
   inode->size = 0;
+  inode->atime_ns = inode->mtime_ns = inode->ctime_ns = timestamp_now();
   inode->rdev = NO_DEVICE;
   inode->sb = nullptr;
   inode->file_ops = nullptr;
@@ -1285,7 +1286,11 @@ static long read_at_locked(const Inode &inode, OutputBuffer buffer, usize positi
 
 static long ramfs_pread(File *file, OutputBuffer buffer, usize position) noexcept {
   containers::LockGuard<containers::IrqSpinLock> guard(namespace_lock);
-  return read_at_locked(*file->inode, buffer, position);
+  const auto copied = read_at_locked(*file->inode, buffer, position);
+  if (copied > 0) {
+    file->inode->mark_accessed();
+  }
+  return copied;
 }
 
 static long ramfs_read(File *file, OutputBuffer buffer) noexcept {
@@ -1296,6 +1301,7 @@ static long ramfs_read(File *file, OutputBuffer buffer) noexcept {
   const auto copied = read_at_locked(*file->inode, buffer, static_cast<usize>(file->pos));
   if (copied > 0) {
     file->pos += copied;
+    file->inode->mark_accessed();
   }
   return copied;
 }
@@ -1370,6 +1376,7 @@ long resize_locked(Inode &inode, usize length) noexcept {
       return -static_cast<long>(VfsError::NoMemory);
     }
     inode.size = length;
+    inode.mark_modified();
     return 0;
   }
   if (length == 0) {
@@ -1387,6 +1394,7 @@ long resize_locked(Inode &inode, usize length) noexcept {
     commit_data(inode, data, capacity);
   }
   inode.size = length;
+  inode.mark_modified();
   return 0;
 }
 
@@ -1485,7 +1493,11 @@ static long write_at_locked(Inode *inode, InputBuffer buffer, usize position) no
 
 static long ramfs_pwrite(File *file, InputBuffer buffer, usize position) noexcept {
   containers::LockGuard<containers::IrqSpinLock> guard(namespace_lock);
-  return write_at_locked(file->inode, buffer, position);
+  const auto copied = write_at_locked(file->inode, buffer, position);
+  if (copied > 0) {
+    file->inode->mark_modified();
+  }
+  return copied;
 }
 
 static long ramfs_write(File *file, InputBuffer buffer) noexcept {
@@ -1497,6 +1509,7 @@ static long ramfs_write(File *file, InputBuffer buffer) noexcept {
   const auto copied = write_at_locked(file->inode, buffer, position);
   if (copied > 0) {
     file->pos = static_cast<i64>(position) + copied;
+    file->inode->mark_modified();
   }
   return copied;
 }
@@ -1507,7 +1520,11 @@ static long ramfs_open(File *file, Inode *inode, u32 flags) noexcept {
     return 0;
   }
   containers::LockGuard<containers::IrqSpinLock> guard(namespace_lock);
-  return resize_locked(*inode, 0);
+  const long result = resize_locked(*inode, 0);
+  if (!result) {
+    inode->mark_modified(); // POSIX O_TRUNC updates both times even when the file was already empty.
+  }
+  return result;
 }
 
 static long ramfs_lseek(File *file, i64 offset, SeekWhence whence) noexcept {
@@ -1699,6 +1716,7 @@ static long ramfs_create(Inode *dir, const char *name, u32 length, FileType type
   if (type == FileType::Directory) {
     ++dir->nlink;
   }
+  dir->mark_modified();
   return 0;
 }
 
@@ -1717,6 +1735,8 @@ static long ramfs_detach(Inode *dir, Dentry *child) noexcept {
   if (child->inode->is_directory()) {
     --dir->nlink;
   }
+  dir->mark_modified();
+  child->inode->mark_changed();
   g_dcache.remove(child);
   return 0;
 }
@@ -1779,6 +1799,7 @@ static long ramfs_rename(Dentry *source, Dentry *parent, const char *name, u32 n
   if (source->inode->is_directory()) {
     ++new_dir->nlink;
   }
+  new_dir->mark_modified();
   g_dcache.insert(source);
   release_dentry(old_parent);
   return 0;

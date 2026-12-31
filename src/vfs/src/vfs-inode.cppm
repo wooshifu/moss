@@ -8,10 +8,14 @@ export module moss.vfs:inode;
 
 import moss.std;
 import moss.types;
+import moss.timer;
 import :types;
 import :buffer;
 
 export namespace moss::kernel::vfs {
+
+/// Wall-clock time for inode timestamps (ADR-0075).
+[[nodiscard]] inline u64 timestamp_now() noexcept { return timer::TimerSubsystem::instance().realtime_ns(); }
 
 // Forward declarations
 struct File;
@@ -76,10 +80,12 @@ struct SuperBlock {
 struct Inode {
   InodeNumber ino;
   FileType type;
-  u32 mode;          // permission + type bits (S_IF... | rwxrwxrwx)
-  u32 nlink;         // hard link count
-  u32 uid, gid;      // inode owner, independent of the inspecting process
-  u64 size;          // file size in bytes (0 for devices/pipes)
+  u32 mode;     // permission + type bits (S_IF... | rwxrwxrwx)
+  u32 nlink;    // hard link count
+  u32 uid, gid; // inode owner, independent of the inspecting process
+  u64 size;     // file size in bytes (0 for devices/pipes)
+  // Wall-clock nanoseconds since 1970 (ADR-0075), updated under namespace_lock.
+  u64 atime_ns{}, mtime_ns{}, ctime_ns{};
   DeviceNumber rdev; // device number (char/block devices only)
 
   SuperBlock *sb; // owning superblock
@@ -114,6 +120,18 @@ struct Inode {
   void unref() noexcept {
     if (ref_count > 0) {
       --ref_count;
+    }
+  }
+
+  // Callers hold namespace_lock. Status covers mode, owner, links and entries; data also covers content.
+  void mark_changed() noexcept { ctime_ns = timestamp_now(); }
+  void mark_modified() noexcept { mtime_ns = ctime_ns = timestamp_now(); }
+  // Linux relatime: refresh only an access time older than the last change or than one day.
+  void mark_accessed() noexcept {
+    constexpr u64 day_ns = 86'400'000'000'000ULL;
+    const u64 now = timestamp_now();
+    if (atime_ns <= mtime_ns || atime_ns <= ctime_ns || now - atime_ns >= day_ns) {
+      atime_ns = now;
     }
   }
 };

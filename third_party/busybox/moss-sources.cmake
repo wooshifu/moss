@@ -23,6 +23,7 @@ set(BUSYBOX_SOURCES
     coreutils/chown.c
     coreutils/cp.c
     coreutils/cut.c
+    coreutils/date.c
     coreutils/dirname.c
     coreutils/echo.c
     coreutils/head.c
@@ -39,6 +40,7 @@ set(BUSYBOX_SOURCES
     coreutils/tee.c
     coreutils/test.c
     coreutils/test_ptr_hack.c
+    coreutils/touch.c
     coreutils/tr.c
     coreutils/uname.c
     coreutils/uniq.c

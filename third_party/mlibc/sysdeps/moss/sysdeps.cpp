@@ -212,8 +212,30 @@ struct MossStat {
   uint64_t size;
   uint32_t rdev, uid, gid, reserved;
   uint64_t dev;
+  uint64_t atime_ns, mtime_ns, ctime_ns;
 };
-static_assert(sizeof(MossStat) == 48);
+static_assert(sizeof(MossStat) == 72);
+
+// ADR-0075: wall-clock nanoseconds, with two reserved values for utimens.
+constexpr long moss_realtime_clock = 2;
+constexpr unsigned long moss_utime_now = ~0UL, moss_utime_omit = ~0UL - 1;
+
+timespec moss_timespec(uint64_t ns) {
+  return {static_cast<time_t>(ns / 1000000000), static_cast<long>(ns % 1000000000)};
+}
+
+int moss_time(const timespec &time, unsigned long &ns) {
+  if (time.tv_nsec == UTIME_NOW || time.tv_nsec == UTIME_OMIT) {
+    ns = time.tv_nsec == UTIME_NOW ? moss_utime_now : moss_utime_omit;
+    return 0;
+  }
+  // Native times count unsigned nanoseconds and reserve the two values above.
+  if (time.tv_sec < 0 || time.tv_nsec < 0 || time.tv_nsec >= 1000000000 ||
+      static_cast<unsigned long>(time.tv_sec) >= (moss_utime_omit - 999999999) / 1000000000)
+    return EINVAL;
+  ns = static_cast<unsigned long>(time.tv_sec) * 1000000000 + static_cast<unsigned long>(time.tv_nsec);
+  return 0;
+}
 } // namespace
 
 extern "C" int moss_monitor_process(uint64_t cursor, uint64_t ceiling, int exact, moss_process_info *info) {
@@ -395,6 +417,22 @@ int Sysdeps<Umask>::operator()(mode_t mode, mode_t *old) {
   *old = static_cast<mode_t>(result);
   return 0;
 }
+int Sysdeps<Utimensat>::operator()(int dirfd, const char *path, const struct timespec times[2], int flags) {
+  if (flags & ~AT_SYMLINK_NOFOLLOW)
+    return EINVAL;
+  unsigned long native[2];
+  for (int i = 0; times && i < 2; ++i) {
+    if (int result = moss_time(times[i], native[i]))
+      return result;
+  }
+  long pointer = times ? reinterpret_cast<long>(native) : 0;
+  // futimens passes no path; without symbolic links, AT_SYMLINK_NOFOLLOW names the same file.
+  if (!path)
+    return error(syscall2(SYS_FUTIMENS, dirfd, pointer));
+  if (dirfd != AT_FDCWD && *path != '/')
+    return ENOSYS;
+  return error(syscall2(SYS_UTIMENS, reinterpret_cast<long>(path), pointer));
+}
 int Sysdeps<Uname>::operator()(struct utsname *out) {
   // The pinned public layout matches Moss's six fixed-width native fields.
   static_assert(sizeof(*out) == 6 * 65 && offsetof(utsname, sysname) == 0 && offsetof(utsname, nodename) == 65 &&
@@ -556,7 +594,10 @@ int Sysdeps<Stat>::operator()(fsfd_target target, int fd, const char *path, int 
   out->st_uid = native.uid;
   out->st_gid = native.gid;
   out->st_blksize = 4096;
-  // The current in-memory VFS tracks neither timestamps nor allocated disk blocks.
+  out->st_atim = moss_timespec(native.atime_ns);
+  out->st_mtim = moss_timespec(native.mtime_ns);
+  out->st_ctim = moss_timespec(native.ctime_ns);
+  // The in-memory VFS does not track allocated disk blocks.
   return 0;
 }
 int Sysdeps<Fcntl>::operator()(int fd, int command, va_list args, int *out) {
@@ -712,15 +753,24 @@ int Sysdeps<AnonAllocate>::operator()(size_t size, void **out) {
 }
 int Sysdeps<AnonFree>::operator()(void *address, size_t size) { return sysdep<VmUnmap>(address, size); }
 int Sysdeps<ClockGet>::operator()(int clock, time_t *seconds, long *nanoseconds) {
-  if (clock != CLOCK_MONOTONIC)
+  if (clock != CLOCK_MONOTONIC && clock != CLOCK_REALTIME)
     return ENOSYS;
   unsigned long value = 0;
-  long result = syscall2(SYS_CLOCK_GETTIME, 1, reinterpret_cast<long>(&value));
+  long result =
+      syscall2(SYS_CLOCK_GETTIME, clock == CLOCK_REALTIME ? moss_realtime_clock : 1, reinterpret_cast<long>(&value));
   if (result < 0)
     return error(result);
   *seconds = value / 1000000000;
   *nanoseconds = value % 1000000000;
   return 0;
+}
+int Sysdeps<ClockSet>::operator()(int clock, time_t seconds, long nanoseconds) {
+  if (clock != CLOCK_REALTIME)
+    return EINVAL;
+  unsigned long value = 0;
+  if (int result = moss_time({seconds, nanoseconds}, value); result || value >= moss_utime_omit)
+    return result ? result : EINVAL;
+  return error(syscall2(SYS_CLOCK_SETTIME, moss_realtime_clock, reinterpret_cast<long>(&value)));
 }
 int Sysdeps<Sleep>::operator()(time_t *seconds, long *nanoseconds) {
   constexpr unsigned long nanos_per_second = 1000000000UL;

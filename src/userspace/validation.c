@@ -724,18 +724,25 @@ void _start(long argc, const char **argv) {
         "/busybox.elf chown 7:8 /mode-busybox && /busybox.elf chgrp 9 /mode-busybox && "
         "/busybox.elf ls -ln /mode-busybox | /busybox.elf tr -s ' ' | /busybox.elf cut -d' ' -f1,3,4 && "
         "/busybox.elf chmod g+s,o=r /mode-busybox && /busybox.elf ls -l /mode-busybox | /busybox.elf cut -c1-10 && "
-        "/busybox.elf rm /mode-busybox && exit 37; exit 98"};
+        "/busybox.elf rm /mode-busybox && exit 37; exit 98",
+        // --full-time prints a fixed format; without TZ, mlibc formats UTC.
+        "/busybox.elf date -u -s '2031-02-03 04:05:06' >/dev/null && "
+        "[ \"$(/busybox.elf date -u +%Y-%m-%d)\" = 2031-02-03 ] && "
+        "/busybox.elf touch -d '2030-01-02 03:04:05' /time-busybox && "
+        "/busybox.elf ls -l --full-time /time-busybox | /busybox.elf tr -s ' ' | /busybox.elf cut -d' ' -f4-5 && "
+        "/busybox.elf touch /time-busybox && /busybox.elf date -u -r /time-busybox +%Y-%m-%d && "
+        "/busybox.elf rm /time-busybox && exit 37; exit 98"};
     // Keep fixture order aligned with the kernel and host users.busybox catalogs.
     // Exact stdout and the existing exit marker must both match for each applet.
-    const char *expected[] = {"", "moss\n", "", "pipeline ok\n",
-                              // The pinned minimal ls profile has sorting disabled.
-                              "beta\nalpha\n", "moss data\nappended\nnew\n", "copy payload\n",
-                              "move payload\nmove payload\n", "application ok\n", "first\nsecond\n", "one\ntwo\n",
-                              "apple\nbanana\npear\npear\n1\n2\n10\n", "apple\npear\nbanana\n", "MOSS 123\nmoss\n",
-                              "tee payload\n", "cmp ok\n", "moss\n", "/usr/local\n", "rmdir ok\n", "Moss\nmoss\nMoss\n",
-                              "kill ok\n",
-                              "/find-work/keep.txt\n/find-work/drop.log\n/find-work/keep.txt\n/find-work/keep.txt\n",
-                              "find restrictions ok\n", "-rwsr-x---\n-rwxr-x--- 7 9\n-rwxr-sr--\n"};
+    const char *expected[] = {
+        "", "moss\n", "", "pipeline ok\n",
+        // The pinned minimal ls profile has sorting disabled.
+        "beta\nalpha\n", "moss data\nappended\nnew\n", "copy payload\n", "move payload\nmove payload\n",
+        "application ok\n", "first\nsecond\n", "one\ntwo\n", "apple\nbanana\npear\npear\n1\n2\n10\n",
+        "apple\npear\nbanana\n", "MOSS 123\nmoss\n", "tee payload\n", "cmp ok\n", "moss\n", "/usr/local\n",
+        "rmdir ok\n", "Moss\nmoss\nMoss\n", "kill ok\n",
+        "/find-work/keep.txt\n/find-work/drop.log\n/find-work/keep.txt\n/find-work/keep.txt\n",
+        "find restrictions ok\n", "-rwsr-x---\n-rwxr-x--- 7 9\n-rwxr-sr--\n", "2030-01-02 03:04:05\n2031-02-03\n"};
     _Static_assert(sizeof(scripts) / sizeof(scripts[0]) == sizeof(expected) / sizeof(expected[0]),
                    "Every BusyBox fixture needs exact expected stdout");
     for (long test = 0; test < (long)(sizeof(scripts) / sizeof(scripts[0])); ++test) {
@@ -785,7 +792,7 @@ void _start(long argc, const char **argv) {
     }
     control(3, 0, 0);
   } else if (mode == 20 || mode == 26) {
-    const char *libc_programs[] = {"runtime", "permissions", "file-modes"};
+    const char *libc_programs[] = {"runtime", "permissions", "file-modes", "file-times"};
     const char *system_programs[] = {"system-snapshot", "system-affinity", "system-memory", "system-commands"};
     const char **programs = mode == 20 ? libc_programs : system_programs;
     const long count = mode == 20 ? sizeof(libc_programs) / sizeof(libc_programs[0])
