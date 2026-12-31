@@ -169,7 +169,7 @@ void fault_paths() {
                                .backing_offset = 0,
                                .backing_size = 0,
                                .shared_pages = nullptr,
-                               .shared_page_count = 0};
+                               .first_page = 0};
   ut::expect(!mm::resolve_user_demand_fault(invalid, fault, mm::UserFaultAccess::Read));
   invalid.root = 0x1000;
   ut::expect(!mm::resolve_user_demand_fault(invalid, 0, mm::UserFaultAccess::Read));
@@ -188,7 +188,7 @@ void fault_paths() {
                                .backing_offset = 0,
                                .backing_size = sizeof(backing),
                                .shared_pages = nullptr,
-                               .shared_page_count = 0};
+                               .first_page = 0};
   ut::expect(mm::resolve_user_demand_fault(context, fault, mm::UserFaultAccess::Read));
   ut::expect(Tables::get_user_pte(root_pa, fault) != nullptr);
   ut::expect(mm::resolve_user_demand_fault(context, fault, mm::UserFaultAccess::Read));
@@ -197,13 +197,17 @@ void fault_paths() {
   context.flags = vma_read;
   ut::expect(!mm::resolve_user_demand_fault(context, fault + moss::kernel::PAGE_SIZE, mm::UserFaultAccess::Write));
 
-  const PhysAddr shared[] = {0};
+  auto shared = mm::SharedPages::create(moss::kernel::PAGE_SIZE);
+  if (!ut::expect(static_cast<bool>(shared))) {
+    Tables::free_user_page_tables(root_pa);
+    return;
+  }
   context.flags = vma_read;
-  context.shared_pages = shared;
-  context.shared_page_count = 0;
+  context.shared_pages = shared.get();
+  context.first_page = ~usize{0};
   ut::expect(!mm::resolve_user_demand_fault(context, fault + moss::kernel::PAGE_SIZE, mm::UserFaultAccess::Read));
   context.flags = vma_read | vma_exec;
-  context.shared_page_count = 1;
+  context.first_page = 0;
   ut::expect(!mm::resolve_user_demand_fault(context, fault + moss::kernel::PAGE_SIZE, mm::UserFaultAccess::Read));
   context.flags = vma_read;
   ut::expect(!mm::resolve_user_demand_fault(context, fault + moss::kernel::PAGE_SIZE, mm::UserFaultAccess::Read));
@@ -220,7 +224,7 @@ void fault_paths() {
                            .backing_offset = 0,
                            .backing_size = 0,
                            .shared_pages = nullptr,
-                           .shared_page_count = 0};
+                           .first_page = 0};
   auto *pte = Tables::get_user_pte(cow_root.root_pa, fault);
   if (!ut::expect(pte != nullptr)) {
     return;

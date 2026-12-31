@@ -175,6 +175,13 @@ quit
     # content across multiple positional calls.
     page_crossing_size = 4096 + 1
     page_crossing_data = b"0" * page_crossing_size
+    canary = b"Z"
+    echo_probe = b"echo MOSS_ECHO_RESTORED\n"
+    # cat must drain both lines and reach EOF; the interactive parent must see the writer's failure.
+    pipeline_probe = (
+        b"/busybox.elf ash -c 'set -o pipefail && (echo one; echo two; exit 7) | /busybox.elf cat'; "
+        b"echo MOSS_PIPE_STATUS=$?\n"
+    )
     # Require native process observation, namespace lookup and direct file
     # capabilities alongside shell workflows and independent service recovery.
     steps = [
@@ -254,6 +261,16 @@ quit
             b"mkdir /shell-check && printf 'moss\\nskip\\nmoss\\n' > /shell-check/input && "
             b"cp /shell-check/input /shell-check/copy && mv /shell-check/copy /shell-check/result\n",
         ),
+        # Managed ash polls redirected stdin before each byte. A zero timeout would only probe readiness.
+        (b"moss$ ", b'read -t 2 poll_line < /shell-check/result && printf "MOSS_POLL_READ=%s\\n" "$poll_line"\n'),
+        (b"\nMOSS_POLL_READ=moss\n", None),
+        (
+            b"moss$ ",
+            b'read -s -n 1 -t 2 -p MOSS_READ_BYTE: byte && printf "MOSS_SILENT_READ=%s\\n" "$byte"\n',
+        ),
+        # Only the read prompt starts on a new line. Send the public byte without a terminator.
+        (b"\nMOSS_READ_BYTE:", canary),
+        (b"moss$ ", echo_probe),
         (
             b"moss$ ",
             b"count=$(cat /shell-check/result | grep moss | wc -l); "
@@ -388,15 +405,32 @@ quit
         (b"moss$ ", b"/moss-process.elf console-fd-probe\n"),
         (b"MOSS_CONSOLE_OBJECT_WRITE\n", None),
         (b"MOSS_CONSOLE_READY\n", None),
-        (b"moss$ ", None),
     ]
+    # Cross the historical 28th launch with a fresh external process and prompt each time.
+    for cycle in range(1, 33):
+        command = f"/busybox.elf ash -c 'echo hello-{cycle}' && echo reaped-{cycle}\n"
+        steps.append((b"moss$ ", command.encode()))
+        steps.append((f"\nhello-{cycle}\nreaped-{cycle}\n".encode(), None))
+    # Ctrl-U discards "bad" before cat reads "ok". Neither EOF byte may appear.
+    steps.extend(
+        [
+            (b"moss$ ", pipeline_probe),
+            (b"moss$ ", b"printf 'MOSS_EOF_READY\\n'; /busybox.elf cat && printf '\\nMOSS_EOF_DONE\\n'\n"),
+            (b"\nMOSS_EOF_READY\n", b"bad\x15ok\x04\x04"),
+            (b"bad^U\nokok\nMOSS_EOF_DONE\n", None),
+            (b"moss$ ", None),
+        ]
+    )
     started = time.monotonic()
-    previous_handler = signal.getsignal(signal.SIGTERM)
+    cancelled = False
 
-    def cancelled(_signum, _frame):
-        raise KeyboardInterrupt
+    def request_cancel(_signum, _frame):
+        nonlocal cancelled
+        cancelled = True
 
-    signal.signal(signal.SIGTERM, cancelled)
+    # Keep ownership of a just-started guest through cleanup and report publication.
+    previous_term = signal.signal(signal.SIGTERM, request_cancel)
+    previous_int = signal.signal(signal.SIGINT, request_cancel)
     try:
         with (
             serial.open("wb") as out,
@@ -405,14 +439,14 @@ quit
             (output / "gdb.log").open("wb") as debug_log,
         ):
             child = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=out, stderr=err)
-            if console_listener:
+            if console_listener and not cancelled:
                 console = console_listener.accept()[0]
                 console.setblocking(False)
-            if gdb:
+            if gdb and not cancelled:
                 debugger = subprocess.Popen(
                     [gdb, "-nx", "-batch", "-x", str(capture)], stdout=debug_log, stderr=subprocess.STDOUT
                 )
-            while time.monotonic() - started < timeout:
+            while not cancelled and time.monotonic() - started < timeout:
                 try:
                     chunk = console.recv(2**20) if console else incoming.read(2**20)
                 except (BlockingIOError, ConnectionResetError):
@@ -432,13 +466,22 @@ quit
                     raise ValueError("production process probe failed")
                 pending = KERNEL_DIAGNOSTIC.sub(b"", pending)
                 old_child_started |= b"MOSS_OLD_CHILD_STARTED" in pending
-                while stage < len(steps) and steps[stage][0] in pending:
+                while not cancelled and stage < len(steps) and steps[stage][0] in pending:
                     if gdb and stage == 0 and pause_marker.encode() not in (output / "gdb.log").read_bytes():
                         break
                     marker, command = steps[stage]
                     if command == b"/moss-domain.elf terminate process\n" and not old_child_started:
                         break
-                    after = pending.split(marker, 1)[1]
+                    before, _, after = pending.partition(marker)
+                    if marker == b"moss$ ":
+                        # A substring match would accept an echoed canary before the correct result.
+                        previous = steps[stage - 1][1]
+                        if previous == canary and before != b"MOSS_SILENT_READ=" + canary + b"\n":
+                            raise ValueError("unexpected silent console read response")
+                        if previous == echo_probe and before != echo_probe + b"MOSS_ECHO_RESTORED\n":
+                            raise ValueError("console echo was not restored")
+                        if previous == pipeline_probe and before != pipeline_probe + b"one\ntwo\nMOSS_PIPE_STATUS=7\n":
+                            raise ValueError("unexpected pipeline output or exit status")
                     if marker in (
                         b"moss-init: file service started",
                         b"moss-init: namespace service started",
@@ -519,42 +562,49 @@ quit
     except KeyboardInterrupt:
         result["observed"] = "cancelled"
     finally:
-        signal.signal(signal.SIGTERM, previous_handler)
-        if child:
-            if child.poll() is None:
-                child.terminate()
-                try:
-                    child.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    child.kill()
-                    child.wait()
-            child.stdin.close()
-            result["raw_exit"] = child.returncode
-        if console:
-            console.close()
-        if console_listener:
-            console_listener.close()
-        if debugger:
-            if debugger.poll() is None:
-                debugger.terminate()
-                try:
-                    debugger.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    debugger.kill()
-                    debugger.wait()
-            result["gdb_exit"] = debugger.returncode
-            if debugger.returncode != 0 or b"MOSS_CONSOLE_INPUT_QUEUED" not in (output / "gdb.log").read_bytes():
-                barrier = "registration input barrier" if registration_race else "first-read input barrier"
-                result.update(status="error", observed=f"{barrier} not verified")
-        evidence = serial.read_bytes() if serial.exists() else b""
-        if any(marker in evidence for marker in (b"[P]", b"KERNEL PANIC", b"KERNEL PAGE FAULT", b"@@MOSS")):
-            result.update(status="error", observed="production boot panicked or entered validation")
-        if b"mlibc: fatal runtime error" in evidence:
-            result.update(status="error", observed="production service hit a fatal runtime error")
-        if b"MOSS_PROCESS_ERROR" in evidence:
-            result.update(status="error", observed="production process probe failed")
-        result.update(elapsed_seconds=time.monotonic() - started, completed_steps=stage)
-        (output / "results.json").write_text(json.dumps(result, indent=2) + "\n")
+        try:
+            if child:
+                if child.poll() is None:
+                    child.terminate()
+                    try:
+                        child.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        child.wait()
+                child.stdin.close()
+                result["raw_exit"] = child.returncode
+            if console:
+                console.close()
+            if console_listener:
+                console_listener.close()
+            if debugger:
+                if debugger.poll() is None:
+                    debugger.terminate()
+                    try:
+                        debugger.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        debugger.kill()
+                        debugger.wait()
+                result["gdb_exit"] = debugger.returncode
+                if debugger.returncode != 0 or b"MOSS_CONSOLE_INPUT_QUEUED" not in (output / "gdb.log").read_bytes():
+                    barrier = "registration input barrier" if registration_race else "first-read input barrier"
+                    result.update(status="error", observed=f"{barrier} not verified")
+            evidence = serial.read_bytes() if serial.exists() else b""
+            if any(marker in evidence for marker in (b"[P]", b"KERNEL PANIC", b"KERNEL PAGE FAULT", b"@@MOSS")):
+                result.update(status="error", observed="production boot panicked or entered validation")
+            if b"mlibc: fatal runtime error" in evidence:
+                result.update(status="error", observed="production service hit a fatal runtime error")
+            if b"MOSS_PROCESS_ERROR" in evidence:
+                result.update(status="error", observed="production process probe failed")
+            if cancelled:
+                result["cancelled"] = True
+                if result["status"] == "passed" or result["observed"] == "timeout":
+                    result.update(status="error", observed="cancelled")
+            result.update(elapsed_seconds=time.monotonic() - started, completed_steps=stage)
+            (output / "results.json").write_text(json.dumps(result, indent=2) + "\n")
+        finally:
+            signal.signal(signal.SIGINT, previous_int)
+            signal.signal(signal.SIGTERM, previous_term)
     return result
 
 

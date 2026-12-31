@@ -31,6 +31,7 @@ target_link_libraries(
             moss_logging
             moss_initramfs
             moss_hal_uart
+            moss_hal_timer
 )
 
 message(STATUS "VFS module configured")

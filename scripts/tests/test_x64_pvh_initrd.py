@@ -68,7 +68,10 @@ def test_gate_checks_all_initrd_ranges(tmp_path, monkeypatch, padded_start, relo
         sys, "argv", ["pvh", "--manifest", str(cfg.manifest), "--output", str(output), "--qemu", sys.executable]
     )
 
-    def replay(cfg, *, output, initrd, positive, **kwargs):
+    calls = {}
+
+    def replay(cfg, *, output, initrd, positive, mutation, expected, **kwargs):
+        calls[output.name] = (mutation, expected, positive)
         result = {"status": "passed", "observed": "expected_marker"}
         if positive:
             start = {"base-512": 0x1FE00000, "padded-512": padded_start, "base-768": 0x2FE00000}[output.name]
@@ -81,13 +84,18 @@ def test_gate_checks_all_initrd_ranges(tmp_path, monkeypatch, padded_start, relo
     monkeypatch.setattr(pvh, "run_case", replay)
     exit_code = pvh.main()
     report = json.loads((output / "results.json").read_text())
-    assert len(report["cases"]) == 15
+    assert len(report["cases"]) == 19
+    for name in ("empty-memory-map", "oversized-memory-map"):
+        assert calls[name] == (name, b"BOOT ERROR: invalid PVH start info", False)
+    for name in ("null-memory-map", "memory-map-cross-limit"):
+        assert calls[name] == (name, MAP_ERROR, False)
+    for name in ("ram-above-limit", "ram-cross-limit"):
+        assert calls[name] == (name, b"BOOT ERROR: invalid PVH RAM range", False)
     assert report["range_checks"] is valid
     assert exit_code == (0 if valid else 1)
 
 
-@pytest.mark.parametrize("module_size", [0x800000, 0x7FFC04])
-def test_cross_limit_reservation_overlaps_only_last_initrd_page(monkeypatch, tmp_path, module_size):
+def replay_pvh_mutation(monkeypatch, tmp_path, mutation, module_size=0x800000):
     # A 512 MiB guest with low firmware reservations and ACPI data above the initrd.
     entries = [
         (0, 0x9FC00, 1, 0),
@@ -118,7 +126,38 @@ def test_cross_limit_reservation_overlaps_only_last_initrd_page(monkeypatch, tmp
     monkeypatch.setattr(pvh, "connect_socket", lambda *args: nullcontext())
     monkeypatch.setattr(pvh, "elf64_entry", lambda kernel: 0x100000)
     monkeypatch.setattr(pvh.GdbRemote, "command", command)
-    details = pvh.mutate_pvh_boot_info(tmp_path / "kernel", tmp_path / "socket", None, "reserved-cross-limit")
+    details = pvh.mutate_pvh_boot_info(tmp_path / "kernel", tmp_path / "socket", None, mutation)
+    return writes, details
+
+
+@pytest.mark.parametrize("mutation, count", [("empty-memory-map", 0), ("oversized-memory-map", 129)])
+def test_invalid_memory_map_count_preserves_pointer(monkeypatch, tmp_path, mutation, count):
+    writes, details = replay_pvh_mutation(monkeypatch, tmp_path, mutation)
+    assert writes == ["M5030,4:" + struct.pack("<I", count).hex()]
+    assert details == {"memory_map_entries": count}
+
+
+@pytest.mark.parametrize("mutation, address", [("null-memory-map", 0), ("memory-map-cross-limit", 0xFFFFFF90)])
+def test_invalid_memory_map_pointer_preserves_count(monkeypatch, tmp_path, mutation, address):
+    # Five 24-byte entries at 0xFFFFFF90 end eight bytes beyond 4 GiB.
+    writes, details = replay_pvh_mutation(monkeypatch, tmp_path, mutation)
+    assert writes == ["M5028,8:" + struct.pack("<Q", address).hex()]
+    assert details == {"memory_map_address": address, "memory_map_entries": 5}
+
+
+@pytest.mark.parametrize(
+    "mutation, base, size",
+    [("ram-above-limit", 0x100000000, 1), ("ram-cross-limit", 0xFFFFF000, 0x1001)],
+)
+def test_ram_range_exceeds_limit_by_one_byte(monkeypatch, tmp_path, mutation, base, size):
+    writes, details = replay_pvh_mutation(monkeypatch, tmp_path, mutation)
+    assert writes == ["M6018,18:" + struct.pack("<QQII", base, size, 1, 0).hex()]
+    assert details == {"ram_base": base, "ram_size": size, "replaced_entry": 1}
+
+
+@pytest.mark.parametrize("module_size", [0x800000, 0x7FFC04])
+def test_cross_limit_reservation_overlaps_only_last_initrd_page(monkeypatch, tmp_path, module_size):
+    writes, details = replay_pvh_mutation(monkeypatch, tmp_path, "reserved-cross-limit", module_size)
 
     base = 0x1FEFF000
     size = 0x100001000 - base

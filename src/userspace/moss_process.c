@@ -194,7 +194,7 @@ static int observe_child(unsigned long root, unsigned long parent_session, unsig
       break;
     }
     unsigned long delay = status_retry_ns;
-    if (syscall1(SYS_NANOSLEEP, (long)&delay) != 0) {
+    if (nanosleep_ns(&delay) != 0) {
       valid = 0;
       break;
     }
@@ -419,7 +419,7 @@ static int observe_family(unsigned long root, unsigned long *last_id) {
       break;
     }
     unsigned long delay = status_retry_ns;
-    if (syscall1(SYS_NANOSLEEP, (long)&delay) != 0) {
+    if (nanosleep_ns(&delay) != 0) {
       valid = 0;
     }
   }
@@ -483,7 +483,7 @@ static int managed_libc_probe(void) {
   pid_t signaled = fork();
   if (signaled == 0) {
     unsigned long delay = 1000000000UL;
-    (void)syscall1(SYS_NANOSLEEP, (long)&delay);
+    (void)nanosleep_ns(&delay);
     _exit(97); // Bound a lost-signal regression instead of hanging the probe.
   }
   return signaled > 0 && kill(signaled, SIGTERM) == 0 && waitpid(signaled, &status, 0) == signaled &&
@@ -506,7 +506,7 @@ static int managed_wait_probe(void) {
   pid_t child = fork();
   if (child == 0) {
     unsigned long delay = child_delay_ns;
-    (void)syscall1(SYS_NANOSLEEP, (long)&delay);
+    (void)nanosleep_ns(&delay);
     _exit(37);
   }
   if (child < 0 || waitpid(child, &status, WNOHANG) != 0) {
@@ -540,7 +540,7 @@ static int managed_wait_probe(void) {
   child = fork();
   if (child == 0) {
     unsigned long delay = child_delay_ns;
-    (void)syscall1(SYS_NANOSLEEP, (long)&delay);
+    (void)nanosleep_ns(&delay);
     // Native domains require explicit signal authority, including from a
     // child. Inherit the exact parent's capability rather than a numeric PID.
     long sent = syscall2(SYS_DOMAIN_SIGNAL, parent_domain, SIGUSR1);
@@ -549,7 +549,7 @@ static int managed_wait_probe(void) {
       _exit(41);
     }
     delay = child_delay_ns;
-    (void)syscall1(SYS_NANOSLEEP, (long)&delay);
+    (void)nanosleep_ns(&delay);
     _exit(37);
   }
   (void)syscall1(SYS_CAP_CLOSE, parent_domain);
@@ -569,7 +569,7 @@ static int managed_wait_probe(void) {
     // The identity/group request after sleep must succeed while the parent
     // waits, proving that one retained wait does not stall the registry.
     unsigned long delay = 6000000000UL;
-    (void)syscall1(SYS_NANOSLEEP, (long)&delay);
+    (void)nanosleep_ns(&delay);
     _exit(getpid() > 0 && getpgid(0) > 0 && getppid() > 0 ? 37 : 41);
   }
   if (child <= 0 || waitpid(-1, &status, 0) != child || status != (37 << 8)) {
@@ -679,7 +679,7 @@ static int managed_group_probe(void) {
       }
       // Bound a lost group signal instead of hanging the boot probe.
       unsigned long delay = 1000000000UL;
-      (void)syscall1(SYS_NANOSLEEP, (long)&delay);
+      (void)nanosleep_ns(&delay);
       _exit(97);
     }
     if (children[i] < 0) {
@@ -763,7 +763,7 @@ static int managed_orphan_probe(void) {
             _exit(write(channel[1], &adopted, 1) == 1 ? 0 : 1);
           }
           unsigned long delay = status_retry_ns;
-          (void)syscall1(SYS_NANOSLEEP, (long)&delay);
+          (void)nanosleep_ns(&delay);
         }
         _exit(1);
       }
@@ -785,7 +785,7 @@ static int managed_orphan_probe(void) {
       return 0;
     }
     unsigned long delay = status_retry_ns;
-    (void)syscall1(SYS_NANOSLEEP, (long)&delay);
+    (void)nanosleep_ns(&delay);
   }
   return 1;
 }
@@ -811,7 +811,7 @@ static int managed_fanout_probe(void) {
         break;
       }
       unsigned long delay = status_retry_ns;
-      syscall1(SYS_NANOSLEEP, (long)&delay);
+      nanosleep_ns(&delay);
     }
     if (child == 0) {
       close(channel[1]);
@@ -844,7 +844,7 @@ static int managed_fanout_probe(void) {
       break;
     }
     unsigned long delay = status_retry_ns;
-    syscall1(SYS_NANOSLEEP, (long)&delay);
+    nanosleep_ns(&delay);
   }
   valid &= result == ESRCH && observed == count;
   if (!valid) {
@@ -861,7 +861,7 @@ static int managed_fanout_probe(void) {
         break;
       }
       unsigned long delay = status_retry_ns;
-      syscall1(SYS_NANOSLEEP, (long)&delay);
+      nanosleep_ns(&delay);
     }
     if (waited != children[i] || status != 0) {
       printf("MOSS_FANOUT_CHILD pid=%ld waited=%ld status=%d errno=%d\n", (long)children[i], (long)waited, status,
@@ -1952,7 +1952,7 @@ static int monitor_state(pid_t pid, unsigned int state) {
       return 1;
     }
     unsigned long delay = status_retry_ns;
-    (void)syscall1(SYS_NANOSLEEP, (long)&delay);
+    (void)nanosleep_ns(&delay);
   }
   return 0;
 }
@@ -2026,7 +2026,7 @@ static int monitor_probe(void) {
   if (child == 0) {
     for (;;) {
       unsigned long delay = process_call_timeout_ns;
-      (void)syscall1(SYS_NANOSLEEP, (long)&delay);
+      (void)nanosleep_ns(&delay);
     }
   }
   if (child < 0) {
@@ -2171,7 +2171,7 @@ int main(int argc, char **argv) {
         break;
       }
       unsigned long delay = status_retry_ns;
-      (void)syscall1(SYS_NANOSLEEP, (long)&delay);
+      (void)nanosleep_ns(&delay);
     }
     if (!adopted) {
       _exit(1);
@@ -2183,7 +2183,7 @@ int main(int argc, char **argv) {
     // could fire before the terminate command reaches the old service.
     for (;;) {
       unsigned long delay = survivor_report_interval_ns;
-      (void)syscall1(SYS_NANOSLEEP, (long)&delay);
+      (void)nanosleep_ns(&delay);
       (void)write(STDOUT_FILENO, survived, sizeof(survived) - 1);
     }
   }

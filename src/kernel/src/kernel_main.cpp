@@ -220,6 +220,14 @@ void user_return_handler(void *raw_frame) noexcept {
   if (signal_pending(thread)) {
     signo = do_signal_checkpoint(thread);
   }
+  // A handler takes the saved mask into its frame. Ignored or withdrawn signals leave it here.
+  if (thread->interrupted_wait_mask) {
+    thread->signal_mask = *thread->interrupted_wait_mask;
+    thread->interrupted_wait_mask.reset();
+    if (!signo && signal_pending(thread)) {
+      signo = do_signal_checkpoint(thread);
+    }
+  }
   // The saved context belongs only to this syscall return, not a later IRQ.
   thread->restart_syscall_pending = false;
   if (signo) {

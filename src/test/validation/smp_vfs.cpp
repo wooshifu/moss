@@ -48,10 +48,15 @@ long FileReferences::peer() {
   __atomic_store_n(&offset_phase, 6U, __ATOMIC_RELEASE);
   for (u32 cycle = 0; cycle < cycles; ++cycle) {
     const u32 start = 2 * cycle + 1;
-    wait_for_phase(phase, start);
+    if (!wait_for_pressure(phase, start)) {
+      return 0;
+    }
+    shared_open_result = vfs::syscall::do_open(&reader, "/fixture.bin", vfs::O_RDONLY | vfs::O_CLOEXEC, 0);
     auto *copy = writers[1].clone();
     __atomic_store_n(&arrived, start + 1, __ATOMIC_RELEASE);
-    wait_for_phase(phase, start + 1);
+    if (!wait_for_pressure(phase, start + 1)) {
+      return 0;
+    }
     copy->close_all();
     delete copy;
     __atomic_store_n(&arrived, start + 2, __ATOMIC_RELEASE);
@@ -188,18 +193,20 @@ usize FileReferences::copy_after_reuse(u64 destination, const void *source, usiz
 }
 
 // The four dup variants use milestones 18 through 29 after the clone cycles.
-static constexpr u32 console_phase = 2 * FileReferences::cycles + 30;
-static constexpr u32 native_copyout = console_phase + 1;
+static constexpr u32 console_write_phase = 2 * FileReferences::cycles + 30;
+static constexpr u32 console_drain_phase = console_write_phase + 1;
+static constexpr u32 native_copyout = console_drain_phase + 1;
 static constexpr u32 native_published = native_copyout + 1;
 static constexpr u32 native_returned = native_published + 1;
 
-static usize copy_after_writer_blocks(void *target, u64 source, usize count) noexcept {
+static usize copy_after_peer_blocks(void *context, void *target, u64 source, usize count) noexcept {
+  const auto phase = *static_cast<const u32 *>(context);
   auto &fixture = *file_references;
   auto *peer = fixture.peer_thread;
   // CPU0 owns the console here. Wait for CPU1's saved continuation before releasing it.
   const auto timeout = hal::timer::frequency();
   const auto start = hal::timer::read_counter();
-  __atomic_store_n(&fixture.phase, console_phase, __ATOMIC_RELEASE);
+  __atomic_store_n(&fixture.phase, phase, __ATOMIC_RELEASE);
   for (;;) {
     {
       containers::LockGuard<containers::IrqSpinLock> guard(peer->sleep_lock);
@@ -207,44 +214,45 @@ static usize copy_after_writer_blocks(void *target, u64 source, usize count) noe
         break;
       }
     }
-    const bool returned = __atomic_load_n(&fixture.arrived, __ATOMIC_ACQUIRE) >= console_phase;
+    const bool returned = __atomic_load_n(&fixture.arrived, __ATOMIC_ACQUIRE) >= phase;
     if (returned || hal::timer::read_counter() - start >= timeout) {
-      logging::klog::error("CPU1 console writer failed to block, returned early={}", returned);
+      logging::klog::error("CPU1 failed to block in console phase {}, returned early={}", phase, returned);
       return count;
     }
     arch::cpu_yield();
   }
-  // The sleeping write must keep its own File alive after losing the descriptor.
+  // The sleeping write or drain must keep its own File alive after losing the descriptor.
   FileReferences::require(ut::eq(fixture.reader.close_fd(fixture.shared_write_fd), 0L));
+  FileReferences::require(!fixture.reader.get_file(fixture.shared_write_fd));
   FileReferences::require(ut::eq(vfs::file_pool_usage(), fixture.before_fork.files + 2U));
   __builtin_memcpy(target, reinterpret_cast<const void *>(source), count);
   return 0;
 }
 
-static void console_writer_handoff() {
+static void console_writer_handoff(u32 phase, long expected) {
   auto &fixture = *file_references;
   const long owner_fd = vfs::syscall::do_open(&fixture.reader, "/dev/console", vfs::O_WRONLY, 0);
   fixture.shared_write_fd = vfs::syscall::do_open(&fixture.reader, "/dev/console", vfs::O_WRONLY, 0);
   FileReferences::require(owner_fd >= 0 && fixture.shared_write_fd >= 0 && owner_fd != fixture.shared_write_fd);
-  auto input = vfs::InputBuffer::user(reinterpret_cast<u64>("\n"), 1, copy_after_writer_blocks);
+  auto input = vfs::InputBuffer::user(reinterpret_cast<u64>("\n"), 1, &phase, copy_after_peer_blocks);
   FileReferences::require(ut::eq(vfs::syscall::do_write(&fixture.reader, owner_fd, input), 1L));
   const auto timeout = hal::timer::frequency();
   const auto start = hal::timer::read_counter();
-  while (__atomic_load_n(&fixture.arrived, __ATOMIC_ACQUIRE) < console_phase) {
+  while (__atomic_load_n(&fixture.arrived, __ATOMIC_ACQUIRE) < phase) {
     if (hal::timer::read_counter() - start >= timeout) {
-      logging::klog::error("CPU1 console writer stalled after CPU0 released the console");
+      logging::klog::error("CPU1 stalled in console phase {} after CPU0 released the console", phase);
       FileReferences::require(false);
     }
     arch::cpu_yield();
   }
-  FileReferences::require(ut::eq(fixture.shared_write_result, 1L));
+  FileReferences::require(ut::eq(fixture.shared_write_result, expected));
   FileReferences::require(ut::eq(fixture.reader.close_fd(owner_fd), 0L));
   FileReferences::require(vfs::pool_usage() == fixture.before_fork);
-  __atomic_store_n(&fixture.phase, native_copyout, __ATOMIC_RELEASE);
 }
 
 static void native_flagged_pipe() {
   auto &fixture = *file_references;
+  __atomic_store_n(&fixture.phase, native_copyout, __ATOMIC_RELEASE);
   wait_for_phase(fixture.arrived, native_copyout);
   FileReferences::require(__atomic_load_n(&fixture.arrived, __ATOMIC_ACQUIRE) == native_copyout);
   FileReferences::require(fixture.native_fds[0] == 3 && fixture.native_fds[1] == 4);
@@ -316,10 +324,14 @@ long vfs_smp_control(long op, long arg1, long arg2) {
       wait_for_phase(file_references->phase, 2 * FileReferences::cycles + 17);
       const bool dup_ok = file_references->dup_peer();
       auto &fixture = *file_references;
-      wait_for_phase(fixture.phase, console_phase);
+      wait_for_phase(fixture.phase, console_write_phase);
       fixture.shared_write_result =
           vfs::syscall::do_write(&fixture.reader, fixture.shared_write_fd, vfs::InputBuffer::kernel("\n", 1));
-      __atomic_store_n(&fixture.arrived, console_phase, __ATOMIC_RELEASE);
+      __atomic_store_n(&fixture.arrived, console_write_phase, __ATOMIC_RELEASE);
+      wait_for_phase(fixture.phase, console_drain_phase);
+      fixture.shared_write_result = vfs::syscall::do_ioctl(&fixture.reader, fixture.shared_write_fd,
+                                                           moss::abi::TerminalIoctl::MOSS_IOCTL_DRAIN_OUTPUT, 0);
+      __atomic_store_n(&fixture.arrived, console_drain_phase, __ATOMIC_RELEASE);
       wait_for_phase(fixture.phase, native_copyout);
       return dup_ok && arch::get_current_cpu_id() == 1;
     }
@@ -332,7 +344,8 @@ long vfs_smp_control(long op, long arg1, long arg2) {
       FileReferences::require(arg1 && affinity_valid());
       arch::enable_interrupts();
       file_references->owner();
-      console_writer_handoff();
+      console_writer_handoff(console_write_phase, 1L);
+      console_writer_handoff(console_drain_phase, 0L);
       native_flagged_pipe();
       return 0;
     }

@@ -80,11 +80,13 @@ __attribute__((naked, noinline, used, aligned(16))) static void spawned_stack_ex
 _Static_assert(SYS_NANOSLEEP == 86 && SYS_EXIT == 1, "raw domain syscall numbers changed");
 __attribute__((naked, noinline, used, aligned(64))) static void spawned_delayed_exit(void) {
 #if defined(__x86_64__)
-  __asm__ volatile("mov %rsi, %rdi\n\tmov $86, %eax\n\tsyscall\n\tmov $37, %edi\n\tmov $1, %eax\n\tsyscall\n\tud2");
+  __asm__ volatile("mov %rsi, %rdi\n\txor %esi, %esi\n\tmov $86, %eax\n\tsyscall\n\t"
+                   "mov $37, %edi\n\tmov $1, %eax\n\tsyscall\n\tud2");
 #elif defined(__riscv)
-  __asm__ volatile("mv a0, a1\n\tli a7, 86\n\tecall\n\tli a0, 37\n\tli a7, 1\n\tecall\n\tebreak");
+  __asm__ volatile("mv a0, a1\n\tli a1, 0\n\tli a7, 86\n\tecall\n\tli a0, 37\n\tli a7, 1\n\tecall\n\tebreak");
 #else
-  __asm__ volatile("mov x0, x1\n\tmov x8, #86\n\tsvc #0\n\tmov x0, #37\n\tmov x8, #1\n\tsvc #0\n\tbrk #0");
+  __asm__ volatile("mov x0, x1\n\tmov x1, xzr\n\tmov x8, #86\n\tsvc #0\n\t"
+                   "mov x0, #37\n\tmov x8, #1\n\tsvc #0\n\tbrk #0");
 #endif
 }
 
@@ -1132,10 +1134,34 @@ unsigned long ipc_peer_death(void) {
     unsigned long reply = 0;
     long size = ipc_receive(pair.receive, &received, &reply);
     errors |= (unsigned long)(size != 1 || received.payload[0] != 20 || !reply) << 9;
-    // Delivery transfers authority to the Reply holder, so closing the
-    // receiver must not cancel this already delivered call.
-    errors |= (unsigned long)(syscall1(SYS_CAP_CLOSE, (long)pair.receive) != 0) << 10;
-    pair.receive = 0;
+    // Keep the first Reply live. A blocking object wait could bind the second caller to this thread.
+    long ready = syscall6(SYS_OBJECT_WAIT, (long)&pair.receive, 1, MOSS_WAIT_NONBLOCK, 0, 0, 0);
+    errors |= (unsigned long)(ready != -IPC_EAGAIN) << 16;
+    deadline = deadline_after(ipc_call_timeout_ns);
+    const long queued = fork();
+    if (queued == 0) {
+      const struct moss_ipc_message pending = {.size = 1, .payload = {21}};
+      const long outcome = deadline > 0 ? ipc_call(pair.send, &pending, &response, deadline) : -1;
+      const long closed = syscall1(SYS_CAP_CLOSE, (long)pair.send);
+      _exit(outcome == -IPC_EPIPE && closed == 0 ? 39 : 95);
+    }
+    unsigned long now = 0;
+    while (queued > 0 && ready == -IPC_EAGAIN && deadline > 0 && clock_gettime_ns(&now) == 0 &&
+           now < (unsigned long)deadline) {
+      (void)sched_yield();
+      ready = syscall6(SYS_OBJECT_WAIT, (long)&pair.receive, 1, MOSS_WAIT_NONBLOCK, 0, 0, 0);
+    }
+    errors |= (unsigned long)(ready != 0) << 17;
+    // Closing the last receiver must release only the queued caller, before the first reply.
+    if (syscall1(SYS_CAP_CLOSE, (long)pair.receive) == 0) {
+      pair.receive = 0;
+    } else {
+      errors |= 1UL << 10;
+      if (queued > 0) {
+        (void)kill(queued, SIGKILL);
+      }
+    }
+    errors |= (unsigned long)!wait_exit(queued, 39) << 18;
     const struct moss_ipc_message answer = {.size = 1, .payload = {'r'}};
     errors |= (unsigned long)(ipc_reply(reply, &answer) != 0) << 12;
     errors |= (unsigned long)!wait_exit(child, 38) << 11;
@@ -1212,32 +1238,72 @@ unsigned long ipc_nested_roundtrip(void) {
   return errors;
 }
 
-enum ipc_handoff { IPC_HANDOFF_REPLY, IPC_HANDOFF_DROP, IPC_HANDOFF_QUEUED_EXIT };
+enum ipc_handoff {
+  IPC_HANDOFF_REPLY,
+  IPC_HANDOFF_DROP,
+  IPC_HANDOFF_QUEUED_EXIT,
+  IPC_HANDOFF_RECEIVED_EXIT,
+  IPC_HANDOFF_CANCEL_EXIT
+};
 
-static unsigned long ipc_reply_handoff_case(enum ipc_handoff mode) {
+static int ipc_handoff_reuses_channels(enum ipc_handoff mode) {
+  return mode == IPC_HANDOFF_DROP || mode == IPC_HANDOFF_RECEIVED_EXIT || mode == IPC_HANDOFF_CANCEL_EXIT;
+}
+
+static unsigned long ipc_reply_handoff_round(enum ipc_handoff mode, struct moss_ipc_endpoints front,
+                                             struct moss_ipc_endpoints *back) {
   const int queued_exit = mode == IPC_HANDOFF_QUEUED_EXIT;
+  const int cancel_exit = mode == IPC_HANDOFF_CANCEL_EXIT;
+  const int received_exit = mode == IPC_HANDOFF_RECEIVED_EXIT || cancel_exit;
+  const int backend_exit = queued_exit || received_exit;
   const int drop = mode != IPC_HANDOFF_REPLY;
-  struct moss_ipc_endpoints front = {0, 0}, back = {0, 0};
-  if (syscall1(SYS_IPC_CREATE, (long)&front) != 0 || syscall1(SYS_IPC_CREATE, (long)&back) != 0 ||
-      syscall2(SYS_CAP_SET_INHERIT, (long)front.receive, 1) != 0 ||
-      syscall2(SYS_CAP_SET_INHERIT, (long)back.receive, 1) != 0 ||
-      syscall2(SYS_CAP_SET_INHERIT, (long)back.send, 1) != 0) {
-    return 1;
-  }
   long backend = fork();
   if (backend == 0) {
-    if (queued_exit) {
+    unsigned long next_reply = 0;
+    if (queued_exit || cancel_exit) {
       // Observe enqueue without receiving the request or installing its delegated Reply.
       long deadline = deadline_after(ipc_call_timeout_ns);
-      _exit(deadline > 0 && syscall6(SYS_OBJECT_WAIT, (long)&back.receive, 1, 0, deadline, 0, 0) == 0 ? 37 : 98);
+      if (deadline <= 0 || syscall6(SYS_OBJECT_WAIT, (long)&back->receive, 1, 0, deadline, 0, 0) != 0) {
+        _exit(98);
+      }
+      if (queued_exit) {
+        _exit(37);
+      }
+      // The caller sends 'n' only after EINTR. Claim the old Reply while its caller has a new wait.
+      const long parent = getppid();
+      struct moss_ipc_message next = {0};
+      if (parent <= 0 || kill(parent, SIGUSR1) != 0 ||
+          syscall6(SYS_OBJECT_WAIT, (long)&front.receive, 1, 0, deadline, 0, 0) != 0 ||
+          syscall3(SYS_IPC_TRY_RECEIVE, (long)front.receive, (long)&next, (long)&next_reply) != 1 ||
+          next.payload[0] != 'n' || !next_reply) {
+        _exit(100);
+      }
     }
     struct moss_ipc_message request = {0};
     unsigned long nested_reply = 0;
-    if (ipc_receive(back.receive, &request, &nested_reply) != 1 || request.payload[0] != 'b' ||
-        request.capability == 0 || request.rights != (MOSS_CAP_SEND | MOSS_CAP_TRANSFER) ||
+    const long received = cancel_exit
+                              ? syscall3(SYS_IPC_TRY_RECEIVE, (long)back->receive, (long)&request, (long)&nested_reply)
+                              : ipc_receive(back->receive, &request, &nested_reply);
+    if (received != 1 || request.payload[0] != 'b' || request.capability == 0 ||
+        request.rights != (MOSS_CAP_SEND | MOSS_CAP_TRANSFER) ||
         syscall2(SYS_CAP_DUPLICATE, (long)request.capability, MOSS_CAP_SEND) != -IPC_EACCES ||
         syscall2(SYS_CAP_SET_INHERIT, (long)request.capability, 1) != -IPC_EACCES) {
       _exit(91);
+    }
+    if (received_exit) {
+      if (!nested_reply || nested_reply == request.capability ||
+          syscall2(SYS_CAP_DUPLICATE, (long)nested_reply, MOSS_CAP_SEND) != -IPC_EACCES) {
+        _exit(99);
+      }
+      if (cancel_exit) {
+        // Only the canceled Reply is terminal. Both live calls must wait for backend teardown.
+        const unsigned long replies[] = {next_reply, nested_reply, request.capability};
+        if (syscall6(SYS_OBJECT_WAIT, (long)replies, 3, MOSS_WAIT_NONBLOCK, 0, 0, 0) != 2) {
+          _exit(101);
+        }
+      }
+      // Leave all installed Replies for process teardown.
+      _exit(37);
     }
     const struct moss_ipc_message original_response = {.size = 1, .payload = {'d'}};
     long completed =
@@ -1257,7 +1323,7 @@ static unsigned long ipc_reply_handoff_case(enum ipc_handoff mode) {
     unsigned long original_reply = 0;
     if (ipc_receive(front.receive, &request, &original_reply) != 1 || request.payload[0] != 'a' ||
         syscall2(SYS_CAP_DUPLICATE, (long)original_reply, MOSS_CAP_SEND) != -IPC_EACCES ||
-        (queued_exit && syscall1(SYS_CAP_CLOSE, (long)back.receive) != 0)) {
+        (queued_exit && syscall1(SYS_CAP_CLOSE, (long)back->receive) != 0)) {
       _exit(94);
     }
     const struct moss_ipc_message self = {
@@ -1276,8 +1342,8 @@ static unsigned long ipc_reply_handoff_case(enum ipc_handoff mode) {
       }
     }
     long deadline = deadline_after(ipc_call_timeout_ns);
-    long result = deadline > 0 ? ipc_call(back.send, &nested, &response, deadline) : -1;
-    if (result != (queued_exit ? -IPC_EPIPE : 1) || (!queued_exit && response.payload[0] != 'c') ||
+    long result = deadline > 0 ? ipc_call(back->send, &nested, &response, deadline) : -1;
+    if (result != (backend_exit ? -IPC_EPIPE : 1) || (!backend_exit && response.payload[0] != 'c') ||
         syscall1(SYS_CAP_CLOSE, (long)original_reply) != -IPC_EBADF || ipc_reply(original_reply, &self) != -IPC_EBADF) {
       _exit(96);
     }
@@ -1288,11 +1354,24 @@ static unsigned long ipc_reply_handoff_case(enum ipc_handoff mode) {
     wait_exit(backend, 37);
     return 4;
   }
-  unsigned long errors = syscall1(SYS_CAP_CLOSE, (long)back.receive) != 0;
+  // Keep both receivers open during recovery so only losing an installed Reply can cause EPIPE.
+  unsigned long errors = 0;
+  if (!ipc_handoff_reuses_channels(mode)) {
+    errors = syscall1(SYS_CAP_CLOSE, (long)back->receive) != 0;
+    if (!errors) {
+      back->receive = 0;
+    }
+  }
   const struct moss_ipc_message request = {.size = 1, .payload = {'a'}};
   struct moss_ipc_message response = {0};
   long deadline = deadline_after(ipc_call_timeout_ns);
   long result = deadline > 0 ? ipc_call(front.send, &request, &response, deadline) : -1;
+  if (cancel_exit) {
+    const int canceled = result == -IPC_EINTR && ipc_signal_seen == SIGUSR1;
+    errors |= (unsigned long)!canceled << 7;
+    const struct moss_ipc_message next = {.size = 1, .payload = {'n'}};
+    result = canceled ? ipc_call(front.send, &next, &response, deadline) : -1;
+  }
   if (result != (drop ? -IPC_EPIPE : 1)) {
     kill(frontend, SIGKILL);
   }
@@ -1302,10 +1381,45 @@ static unsigned long ipc_reply_handoff_case(enum ipc_handoff mode) {
     kill(backend, SIGKILL);
   }
   errors |= (unsigned long)!wait_exit(backend, 37) << 3;
-  errors |=
-      (unsigned long)(syscall1(SYS_CAP_CLOSE, (long)front.receive) != 0 ||
-                      syscall1(SYS_CAP_CLOSE, (long)front.send) != 0 || syscall1(SYS_CAP_CLOSE, (long)back.send) != 0)
-      << 4;
+  return errors;
+}
+
+static unsigned long ipc_reply_handoff_case(enum ipc_handoff mode) {
+  struct moss_ipc_endpoints front = {0, 0}, back = {0, 0};
+  unsigned long errors = 0;
+  if (syscall1(SYS_IPC_CREATE, (long)&front) != 0 || syscall1(SYS_IPC_CREATE, (long)&back) != 0 ||
+      syscall2(SYS_CAP_SET_INHERIT, (long)front.receive, 1) != 0 ||
+      syscall2(SYS_CAP_SET_INHERIT, (long)back.receive, 1) != 0 ||
+      syscall2(SYS_CAP_SET_INHERIT, (long)back.send, 1) != 0) {
+    errors = 1;
+  } else {
+    errors = ipc_reply_handoff_round(mode, front, &back);
+  }
+  if (!errors && ipc_handoff_reuses_channels(mode)) {
+    const unsigned long receivers[] = {front.receive, back.receive};
+    for (unsigned long i = 0; i < sizeof(receivers) / sizeof(receivers[0]); ++i) {
+      struct moss_ipc_message message = {0};
+      unsigned long reply = 0;
+      if (syscall3(SYS_IPC_TRY_RECEIVE, (long)receivers[i], (long)&message, (long)&reply) != -IPC_EAGAIN) {
+        errors |= 1UL << (5 + i);
+        if (reply) {
+          (void)syscall1(SYS_CAP_CLOSE, (long)reply);
+        }
+        if (message.capability) {
+          (void)syscall1(SYS_CAP_CLOSE, (long)message.capability);
+        }
+      }
+    }
+    if (!errors) {
+      errors = ipc_reply_handoff_round(IPC_HANDOFF_REPLY, front, &back) << 8;
+    }
+  }
+  const unsigned long handles[] = {front.receive, front.send, back.receive, back.send};
+  for (unsigned long i = 0; i < sizeof(handles) / sizeof(handles[0]); ++i) {
+    if (handles[i] && syscall1(SYS_CAP_CLOSE, (long)handles[i]) != 0) {
+      errors |= 1UL << 4;
+    }
+  }
   return errors;
 }
 
@@ -1314,6 +1428,8 @@ unsigned long ipc_reply_handoff(void) { return ipc_reply_handoff_case(IPC_HANDOF
 unsigned long ipc_reply_handoff_drop(void) { return ipc_reply_handoff_case(IPC_HANDOFF_DROP); }
 
 unsigned long ipc_queued_reply_exit(void) { return ipc_reply_handoff_case(IPC_HANDOFF_QUEUED_EXIT); }
+
+unsigned long ipc_received_reply_exit(void) { return ipc_reply_handoff_case(IPC_HANDOFF_RECEIVED_EXIT); }
 
 static unsigned long ipc_priority_latency_case(int handoff) {
   // All participants share the validation worker's CPU. A low-priority
@@ -1789,6 +1905,10 @@ unsigned long ipc_signal_cancel(void) {
   }
   if (!errors) {
     errors |= ipc_reply_signal_races(pair) << 9;
+  }
+  if (!errors) {
+    ipc_signal_seen = 0;
+    errors |= ipc_reply_handoff_case(IPC_HANDOFF_CANCEL_EXIT) << 17;
   }
   errors |= (unsigned long)(moss_sigaction(SIGUSR1, &old_action, 0) != 0) << 3;
   errors |= (unsigned long)(syscall1(SYS_CAP_CLOSE, (long)pair.receive) != 0) << 4;

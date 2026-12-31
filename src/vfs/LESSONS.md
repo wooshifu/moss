@@ -1,5 +1,26 @@
 # VFS regression lessons
 
+## Copy each contiguous pipe span once
+
+2026-12-31, RV64 Debug CTest `moss-functional-users`, report `1798659521269420307`.
+A 65,600-byte streaming check exposed the cost of taking a VM copy lease for
+each byte. The guest reached `end` but the five-second outer timeout interrupted
+reporting. Shorter transfers hid the cost. Moving the writer to a second CPU did
+not materially change it. Run `uv run ctest --preset riscv64-debug-test -j 1
+-R '^moss-functional-users$'` and `vfs/pipe_edges`. The latter requires two
+copy calls across wrap, a short second copy and an intact unread suffix.
+The original scheduling delay at the deadline remains unattributed.
+
+## Preserve the source across overlapping shared file transfers
+
+2026-12-31, ARM64 RelWithDebInfo, catalog 136, `users.libc/static_runtime`, mask `0x8300`.
+Earlier checks used distinct file and buffer storage. With `ABC` straddling a page boundary,
+copying `AB` one byte to the right through the file's own mapping produced `AAA` instead
+of `AAB` for both `pread` and `pwrite`. Per-page copying cannot protect the next chunk.
+See [ADR-0072](../../docs/adr/0072-preserve-overlapping-ramfs-transfers.md). Run
+`uv run scripts/kernel_validation.py run --manifest build/arm64-relwithdebinfo/moss-artifacts.json
+--workload users.libc --workload syscall_contracts` for overlap, short transfers and heap recovery.
+
 ## Enumerate mount points alongside ordinary directory entries
 
 2026-12-30, `arm64-debug` report `1798584360361823314`, `users.libc/static_runtime`,

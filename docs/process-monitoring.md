@@ -20,7 +20,10 @@
 - 命令摘要上限由 IPC 消息容量决定，包含 argv、不包含环境变量，保证 NUL 结尾。
 - 进程退出、exec、fork 可与扫描并发；扫描不是全系统原子事务。游标和上限使并发 fork 下遍历仍可结束。
 - 内存的 VSZ 为已授权 VMA 总长，RSS 为当前映射的常驻页，包含各进程对共享页的引用；不是独占物理内存。
-- 生产 libc 的标准输入仍走内核控制台，Console Service 的 FD_WAIT 不接收这条输入流。新增可读控制台描述符可用的 TRY_GETC ioctl，复用驱动的非阻塞字节读取。libc 以最多每秒 100 次、每次间隔 10 ms 的睡眠轮询实现刷新期限；不切换共享终端模式。今后控制台支持带期限的 readiness wait 时替换轮询。
+- Interactive `top` reads standard input from the kernel console. The Console Service's `FD_WAIT` does not receive
+  this input. [`moss_monitor_key`](../third_party/mlibc/sysdeps/moss/sysdeps.cpp) tries `MOSS_IOCTL_TRY_GETC`
+  without changing the terminal mode. On `EAGAIN`, it waits with `SYS_POLL` on fd 0 and retries the read
+  within the original monotonic refresh deadline.
 - 控制台尚无窗口尺寸协议，沿用 BusyBox 的 LINES/COLUMNS 环境变量及 80×24 默认值。ps 的 STIME 受当前系统时钟限制，是启动相对时钟，并非真实日历时间。
 
 ## 验收
@@ -43,7 +46,9 @@
 - 主机验证：生产回归驱动 24 项测试、用户态编号/构建检查 13 项通过；未运行其中 6 项独立冷构建/编译数据库用例。主机测试不替代上述真实内核 QEMU 运行。
 - 相关自有 C/C++ 文件格式检查、Python Ruff、CMake 格式及 `git diff --check` 通过。第三方代码沿用各自格式，未整库重排。
 
-以上为主机与 QEMU 记录；物理硬件结果见下节。本次不实现 procfs、smaps、线程列表、Linux load average 或 POSIX poll/termios；终端尺寸和输入轮询限制见上文。
+The 2026-10-16 host and QEMU results cover the earlier implementation, which used 10 ms sleeps between
+input checks. Its scope excluded procfs, smaps, thread lists, Linux load averages, POSIX `poll` and `termios`.
+The next section records the board results.
 
 ### Raspberry Pi 3B+ 真机验收
 

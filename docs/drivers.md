@@ -32,4 +32,7 @@ The ring has a 255-byte usable capacity and drops newly arriving bytes when full
 
 `uv run scripts/kernel_validation.py run --manifest build/arm64-debug/moss-artifacts.json --workload drivers` exercises the validation-only registry's registration orders, matching, rollback and ownership, plus the production console's boot readiness, repeat initialization and RX ring. The `users.signals` suite covers console reads interrupted from another CPU. Host console interleaving tests execute the production queue, receive and blocking bodies with modeled IRQ/scheduler bridges; they supplement QEMU checks.
 
-Use the matching Debug, Release and RelWithDebInfo workflows for all three ISAs to check the production boot, userspace and validation paths. These are emulator checks; physical-machine acceptance and isolated-driver crash, mapping and DMA cleanup remain separate.
+The Debug, Release and RelWithDebInfo workflows for all three ISAs run short functional suites,
+framework self-tests and `moss-supervisor-reset`. To check shell commands and service recovery,
+run the [production boot probe](kernel-validation-usage.md#production-boot) separately with each preset's manifest.
+These QEMU checks leave physical-machine acceptance and isolated-driver crash, mapping and DMA cleanup open.

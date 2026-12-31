@@ -287,7 +287,7 @@ void fault_backing_and_cow_contents() {
                                  .backing_offset = offset,
                                  .backing_size = initialized,
                                  .shared_pages = nullptr,
-                                 .shared_page_count = 0};
+                                 .first_page = 0};
     // These address spaces are inactive and owned exclusively by this test,
     // satisfying the fault resolver's exclusion of concurrent clone/unmap.
     if (!ut::expect(mm::resolve_user_demand_fault(context, address, mm::UserFaultAccess::Read))) {

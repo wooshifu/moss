@@ -7,6 +7,7 @@ export module moss.vfs:syscall;
 
 import moss.std;
 import moss.types;
+import moss.containers;
 import :types;
 import :buffer;
 
@@ -19,11 +20,14 @@ long do_open(void *fd_table_ptr, const char *path, u32 flags, u32 mode, AccessId
 /// Close a file descriptor.
 long do_close(void *fd_table_ptr, long fd) noexcept;
 
-/// Read from a file descriptor.
-long do_read(void *fd_table_ptr, long fd, OutputBuffer buffer) noexcept;
+/// Probe one descriptor without consuming input. Only set periodic, never clear it.
+[[nodiscard]] u16 do_poll(void *fd_table_ptr, int fd, u16 events, bool &periodic) noexcept;
 
-/// Write to a file descriptor.
-long do_write(void *fd_table_ptr, long fd, InputBuffer buffer) noexcept;
+/// An explicit offset leaves the open description's position untouched.
+long do_read(void *fd_table_ptr, long fd, OutputBuffer buffer, containers::Optional<i64> offset = {}) noexcept;
+
+/// Only sequential writes honor O_APPEND.
+long do_write(void *fd_table_ptr, long fd, InputBuffer buffer, containers::Optional<i64> offset = {}) noexcept;
 
 /// Seek within a file.
 long do_lseek(void *fd_table_ptr, long fd, i64 offset, u32 whence) noexcept;

@@ -8,6 +8,7 @@ import select
 import subprocess
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -17,7 +18,7 @@ pty = pytest.importorskip("pty", reason="POSIX serial tests require a PTY")
 
 from scripts import rpi  # noqa: E402
 from scripts.artifacts import Artifacts  # noqa: E402
-from scripts.kernel_validation import CATALOG, Protocol  # noqa: E402
+from scripts.kernel_validation import CATALOG, RESOURCE_FIELDS, Protocol  # noqa: E402
 from scripts.rpi import INITRD_BASE, TRANSFER_CHUNK, OpenOCD  # noqa: E402
 
 
@@ -236,19 +237,36 @@ with uart(sys.argv[1]) as fd:
 @pytest.mark.parametrize(
     "workload",
     [
+        "containers",
+        "containers.smp",
+        "drivers",
+        "fdt",
+        "heap",
+        "interrupts.smp",
         "mm.concurrent",
+        "mm.lifetime",
         "mm.permissions",
+        "mm.tlb_broadcast",
         "mm.transactions",
+        "mm.uaccess",
+        "process",
+        "resources",
+        "scheduler.smp",
         "storage",
+        "timers",
+        "vfs.smp",
         "users",
         "users.busybox",
+        "users.console_irq",
         "users.exec",
         "users.libc",
+        "users.lifecycle",
+        "users.signals",
         "users.sysinfo",
         "users.timers",
     ],
 )
-def test_validate_selects_noninteractive_suite(monkeypatch, workload):
+def test_validate_selects_suite(monkeypatch, workload):
     selected = []
     monkeypatch.setattr(sys, "argv", ["rpi.py", "validate", "--dtb", "firmware.dtb", "--workload", workload])
     monkeypatch.setattr(rpi, "validate", lambda args: selected.append(args.workload))
@@ -256,11 +274,33 @@ def test_validate_selects_noninteractive_suite(monkeypatch, workload):
     assert selected == [workload]
 
 
+@pytest.mark.parametrize(
+    "workload",
+    [
+        "irqchip",
+        "storage.virtio",
+        "mm.tlb_join.cpu_first",
+        "mm.tlb_join.request_first",
+        "users.simd_fault",
+        "bench.timer",
+    ],
+)
+def test_validate_rejects_unsupported_suite_before_setup(monkeypatch, workload):
+    with pytest.raises(ValueError, match="unsupported Pi 3B"):
+        rpi.validate(argparse.Namespace(workload=workload))
+    monkeypatch.setattr(sys, "argv", ["rpi.py", "validate", "--dtb", "firmware.dtb", "--workload", workload])
+    monkeypatch.setattr(rpi, "validate", lambda args: pytest.fail("unsupported suite reached board setup"))
+    with pytest.raises(SystemExit) as error:
+        rpi.main()
+    assert error.value.code == 2
+
+
 def validation_stream(workload, scenario):
     records = []
 
-    def emit(event, **fields):
-        records.append(dict(v=1, event=event, workload=workload, **fields))
+    def emit(event, reply=b"", **fields):
+        record = dict(v=1, event=event, workload=workload, **fields)
+        records.append((b"@@MOSS " + json.dumps(record).encode() + b"\r\n", reply))
 
     # Four physical A53 cores and 948 MiB match the recorded Pi firmware DTB;
     # page count stays below that allocation, as required by Protocol.
@@ -274,10 +314,77 @@ def validation_stream(workload, scenario):
     if scenario == "missing_last":
         executed = cases[:-1]
     for name in executed:
-        emit("case_start", case=name)
+        emit("case_start", case=name, reply=b"kk" if name == "console_partial_interrupt" else b"")
+        if name == "console_partial_interrupt":
+            records.append((b"kk\r\nMOSS_CONSOLE_RESTART_READY\r\n", b""))
+        elif name == "console_restarted":
+            records.append((b"echo MOSS_CONSOLE_RESTART_READY\r\n", b""))
+            records.append((b"MOSS_CONSOLE_RESTART_READY\r\n", b"r"))
+        elif name == "console_multi_reader":
+            records.extend([(b"MOSS_CONSOLE_FLUSH_READY\r\n", b"z")] * 2)
+            records.append((b"MOSS_CONSOLE_MULTI_READY\r\n", b"ab"))
+        elif name == "console_eof":
+            records.append((b"MOSS_CONSOLE_EOF_READY\r\n", b"a\x04\x04b\n\x04"))
+        elif name == "console_kill":
+            records.append((b"MOSS_CONSOLE_KILL_READY\r\n", b"\x15bad\x15ok\n\x15"))
+        elif name == "irq_before_registration":
+            records.extend([(b"MOSS_CONSOLE_IRQ_READY\r\n", b"r")] * 2)
+        elif name == "core_paths_recovery" and not failed:
+            for cycle in range(0, 1001, 100):
+                emit(
+                    "checkpoint",
+                    case=name,
+                    cycles=cycle,
+                    application_cycles=0,
+                    elapsed_ns=cycle * 1000,
+                    **dict.fromkeys(RESOURCE_FIELDS, 1),
+                )
         emit("case_end", case=name, passed=int(not failed), failed=int(failed))
-    emit("end", completed=len(executed), selected=len(cases), failed=int(failed))
-    return b"".join(b"@@MOSS " + json.dumps(record).encode() + b"\r\n" for record in records)
+    reason = "invalid_control" if scenario == "error_reason" else "complete"
+    emit("end", completed=len(executed), selected=len(cases), failed=int(failed), reason=reason)
+    return records
+
+
+@pytest.mark.parametrize("workload", ["users.signals", "users.console_irq"])
+def test_users_signals_serial_inputs(tmp_path, monkeypatch, workload):
+    # Force split reads even when the PTY coalesces consecutive writes.
+    monkeypatch.setattr(rpi, "CHUNK", 8)
+    log = tmp_path / "serial.log"
+    state = Protocol(workload, 4, 948, 5, 30)
+    master, slave = pty.openpty()
+    try:
+        with rpi.uart(os.ttyname(slave)) as fd, ThreadPoolExecutor(max_workers=1) as pool:
+            collector = pool.submit(
+                rpi.collect_validation, fd, log, state, startup_timeout=1, case_timeout=1, timeout=3
+            )
+            for line, reply in validation_stream(workload, "complete"):
+                if not reply:
+                    rpi.write_all(master, line)
+                    continue
+                # Withhold CRLF for one collector poll to catch premature or echoed triggers.
+                rpi.write_all(master, line[:-2])
+                assert not select.select([master], [], [], 0.02)[0], f"input before completing {line!r}"
+                rpi.write_all(master, line[-2:])
+                assert select.select([master], [], [], 1)[0], f"missing {reply!r} after {line!r}"
+                assert os.read(master, 4096) == reply
+            result = collector.result()
+            assert not select.select([master], [], [], 0)[0]
+        assert result["status"] == "passed"
+        expected = [
+            {"case": "console_partial_interrupt", "hex": "6b6b"},
+            {"case": "console_restarted", "hex": "72"},
+            {"case": "console_multi_reader", "hex": "7a"},
+            {"case": "console_multi_reader", "hex": "7a"},
+            {"case": "console_multi_reader", "hex": "6162"},
+            {"case": "console_eof", "hex": "610404620a04"},
+            {"case": "console_kill", "hex": "15626164156f6b0a15"},
+        ]
+        if workload == "users.console_irq":
+            expected = [{"case": "irq_before_registration", "hex": "72"}] * 2
+        assert result["serial_inputs"] == expected
+    finally:
+        os.close(master)
+        os.close(slave)
 
 
 @pytest.mark.parametrize("workload", rpi.VALIDATION_WORKLOADS)
@@ -289,6 +396,7 @@ def validation_stream(workload, scenario):
         ("text", "error", "startup_timeout"),
         ("incomplete", "error", "guest_timeout"),
         ("missing_last", "error", "infrastructure: missing cases"),
+        ("error_reason", "error", "infrastructure: invalid completion reason"),
         ("panic", "error", "unexpected_kernel_panic"),
         ("wrong_workload", "error", "infrastructure:"),
         ("after_end", "error", "infrastructure:"),
@@ -297,7 +405,7 @@ def validation_stream(workload, scenario):
 )
 def test_hardware_collector_requires_complete_protocol(tmp_path, workload, scenario, status, observed):
     master, slave = pty.openpty()
-    serial = validation_stream(workload, scenario)
+    serial = b"".join(line for line, _ in validation_stream(workload, scenario))
     if scenario == "text":
         serial = b"PASS all tests passed\r\n"
     elif scenario == "incomplete":
@@ -307,7 +415,8 @@ def test_hardware_collector_requires_complete_protocol(tmp_path, workload, scena
     elif scenario == "wrong_workload":
         # Rejection is immediate at ready. Do not leave a PTY writer blocked
         # on a full catalog after the collector has correctly stopped reading.
-        serial = serial.splitlines(keepends=True)[0].replace(workload.encode(), b"users.signals")
+        other = b"users" if workload == "mm" else b"mm"
+        serial = serial.splitlines(keepends=True)[0].replace(workload.encode(), other)
     elif scenario == "after_end":
         serial += serial.splitlines(keepends=True)[0]
     elif scenario == "partial_after_end":
@@ -336,7 +445,15 @@ def test_hardware_collector_requires_complete_protocol(tmp_path, workload, scena
             assert log.read_bytes() == serial
         assert [case["name"] for case in result["cases"]] == CATALOG[workload]
         statuses = [case["status"] for case in result["cases"]]
-        if scenario == "missing_last":
+        if scenario == "complete":
+            assert statuses == ["passed"] * len(CATALOG[workload])
+            if not workload.startswith("users."):
+                assert result["serial_inputs"] == []
+        if workload == "users.lifecycle" and scenario == "complete":
+            assert [row["cycles"] for row in result["checkpoints"]] == list(range(0, 1001, 100))
+        if scenario == "error_reason":
+            assert statuses == ["passed"] * len(CATALOG[workload]) and result["completion"] is None
+        elif scenario == "missing_last":
             assert statuses == ["passed"] * (len(CATALOG[workload]) - 1) + ["not_run"]
         elif scenario == "assertion":
             assert statuses == ["failed"] + ["not_run"] * (len(CATALOG[workload]) - 1)
@@ -400,8 +517,8 @@ def test_validation_deploys_only_matched_snapshot_and_preserves_failure(tmp_path
         assert snapshot.validation_provenance() == dict(
             Artifacts.load(manifest).validation_provenance(), schema_version=1
         )
-        assert f"moss.validation={workload}" in bootargs.split() and "moss.memory=948" in bootargs
-        assert state.cpus == 4
+        assert set(bootargs.split()) == {f"moss.validation={workload}", "moss.cpus=4", "moss.memory=948"}
+        assert (state.workload, state.cpus, state.memory_mib) == (workload, 4, 948)
         # A transfer failure must leave finalized evidence and no passing cases.
         raise RuntimeError("readback differs")
 

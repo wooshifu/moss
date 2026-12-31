@@ -28,6 +28,7 @@ import moss.drivers.console;
 #include "validation/memory_cases.hpp"
 #include "validation/memory_internal.hpp"
 #include "validation/memory_layout.hpp"
+#include "validation/runtime.hpp"
 
 using namespace moss::kernel;
 namespace ut = boost::ut;
@@ -74,7 +75,10 @@ void vma_boundaries() {
       const auto stats = Pfa::get_memory_stats();
       const auto *pte = Tables::get_user_pte(space.pgd_phys, address);
       const auto raw = pte ? pte->raw : 0;
-      ut::expect(!space.resolve_fault(address, access, cow_only));
+      VirtAddr grown = address;
+      bool past_eof = true;
+      ut::expect(!space.resolve_fault(address, access, cow_only, &grown, &past_eof));
+      ut::expect(grown == 0 && !past_eof);
       const auto after = Pfa::get_memory_stats();
       const auto *current = Tables::get_user_pte(space.pgd_phys, address);
       ut::expect(after.free_pages == stats.free_pages && after.used_pages == stats.used_pages);
@@ -113,7 +117,15 @@ void vma_boundaries() {
     ut::expect(!space.add_vma(base, base + page_size, ~u32{0}, VmaType::MMAP));
     ut::expect(
         !space.add_vma(base, base + page_size, vma_flags::READ | vma_flags::WRITE | vma_flags::EXEC, VmaType::MMAP));
-    ut::expect(space.add_vma(base, base + page_size, vma_flags::READ | vma_flags::WRITE, VmaType::MMAP));
+    // The child in users.vm/access_permissions dies on SIGSEGV, so inspect an equivalent mapping here.
+    constexpr u32 nx_flags = vma_flags::READ | vma_flags::WRITE | vma_flags::DEMAND_ZERO;
+    ut::expect(space.add_vma(base, base + page_size, nx_flags, VmaType::MMAP));
+    ut::expect(Tables::resident_user_pages(space.pgd_phys) == 0);
+    denied(base, Access::Execute);
+    const auto nx = space.find_vma(base);
+    ut::expect(nx && nx->start_addr == base && nx->end_addr == base + page_size && nx->type == VmaType::MMAP &&
+               nx->flags == nx_flags && !nx->has_backing() && !nx->memory_object);
+    ut::expect(Tables::resident_user_pages(space.pgd_phys) == 0);
     ut::expect(space.add_vma(base + page_size, base + 2 * page_size, vma_flags::READ, VmaType::MMAP));
     ut::expect(space.allows_user_access(base + page_size - 8, 16, vma_flags::READ));
     ut::expect(!space.allows_user_access(base + page_size - 8, 16, vma_flags::WRITE));
@@ -170,29 +182,34 @@ void vma_boundaries() {
     if (!ut::expect(static_cast<bool>(memory))) {
       return;
     }
-    const auto *pages = memory->pages();
-    ut::expect(
-        !space.add_vma(base, base + page_size, vma_flags::READ, VmaType::MMAP, nullptr, 0, 0, memory, nullptr, 1));
-    ut::expect(!space.add_vma(base, base + page_size, vma_flags::READ, VmaType::DATA, nullptr, 0, 0, memory, pages, 1));
-    ut::expect(!space.add_vma(base, base + page_size, vma_flags::READ, VmaType::MMAP, nullptr, 0, 0, memory, pages, 0));
-    ut::expect(
-        !space.add_vma(base, base + 2 * page_size, vma_flags::READ, VmaType::MMAP, nullptr, 0, 0, memory, pages, 1));
-    ut::expect(!space.add_vma(base, base + page_size, vma_flags::READ | vma_flags::EXEC, VmaType::MMAP, nullptr, 0, 0,
-                              memory, pages, 1));
-    ut::expect(!space.add_vma(base, base + page_size, vma_flags::READ | vma_flags::DEMAND_ZERO, VmaType::MMAP, nullptr,
-                              0, 0, memory, pages, 1));
+    // Leave the range free so overlap cannot mask a bad page index.
     ut::expect(space.remove_vma(base, base + page_size));
     ut::expect(space.remove_vma(base + page_size, base + 2 * page_size));
-    const PhysAddr unrelated[] = {pages[0]};
-    ut::expect(
-        !space.add_vma(base, base + page_size, vma_flags::READ, VmaType::MMAP, nullptr, 0, 0, memory, unrelated, 1));
-    ut::expect(!space.add_vma(base, base + 2 * page_size, vma_flags::READ, VmaType::MMAP, nullptr, 0, 0, memory,
-                              pages + 1, 2));
-    ut::expect(
-        space.add_vma(base, base + page_size, vma_flags::READ, VmaType::MMAP, nullptr, 0, 0, memory, pages + 1, 1));
+    ut::expect(!memory->page(2) && !memory->page(~usize{0}));
+    ut::expect(!space.add_vma(base, base + page_size, vma_flags::READ, VmaType::MMAP, nullptr, 0, 0, {}, 1));
+    ut::expect(!space.add_vma(base, base + page_size, vma_flags::READ, VmaType::DATA, nullptr, 0, 0, memory));
+    ut::expect(!space.add_vma(base, base + page_size, vma_flags::READ, VmaType::MMAP, nullptr, 0, 0, memory, 2));
+    ut::expect(!space.add_vma(base, base + 2 * page_size, vma_flags::READ, VmaType::MMAP, nullptr, 0, 0, memory, 1));
+    ut::expect(!space.add_vma(base, base + page_size, vma_flags::READ | vma_flags::EXEC, VmaType::MMAP, nullptr, 0, 0,
+                              memory));
+    ut::expect(!space.add_vma(base, base + page_size, vma_flags::READ | vma_flags::DEMAND_ZERO, VmaType::MMAP, nullptr,
+                              0, 0, memory));
+    ut::expect(!space.add_vma(base, base + page_size, vma_flags::READ, VmaType::MMAP, &backing, 0, 1, memory));
+    ut::expect(!space.add_vma(base, base + page_size, vma_flags::READ | vma_flags::FILE_MAPPING, VmaType::MMAP, nullptr,
+                              0, 0, memory, ~usize{0}));
+    ut::expect(space.add_vma(base, base + page_size, vma_flags::READ, VmaType::MMAP, nullptr, 0, 0, memory, 1));
     ut::expect(space.remove_vma(base, base + page_size));
-    ut::expect(space.add_vma(base, base + page_size, vma_flags::READ, VmaType::MMAP, nullptr, 0, 0, memory, pages, 1));
+    ut::expect(space.add_vma(base, base + page_size, vma_flags::READ, VmaType::MMAP, nullptr, 0, 0, memory));
     ut::expect(space.remove_vma(base, base + page_size));
+
+    // An empty or short write may commit fewer pages than the allocation reserved.
+    const auto original = *memory->page(1);
+    const auto free = Pfa::get_memory_stats().free_pages;
+    ut::expect(memory->grow(4 * page_size, [](const mm::SharedPages &) { return usize{0}; }));
+    ut::expect(memory->count() == 2 && *memory->page(1) == original && Pfa::get_memory_stats().free_pages == free);
+    ut::expect(memory->grow(4 * page_size, [](const mm::SharedPages &) { return 2 * page_size + 1; }));
+    ut::expect(memory->count() == 3 && *memory->page(1) == original && memory->page(2) && !memory->page(3));
+    ut::expect(Pfa::get_memory_stats().free_pages == free - 1 && Pfa::page_ref_get(original) == 1);
 
     // Fork can replay adjacent stack fragments in either order. Only the bottom needs a gap.
     ut::expect(space.add_vma(base + page_size, base + 2 * page_size, heap_flags, VmaType::STACK));
@@ -202,7 +219,7 @@ void vma_boundaries() {
     const auto cut = space.unmap_range(base + page_size, base + 2 * page_size);
     ut::expect(!cut && cut.error() == ErrorCode::InvalidArgument);
     ut::expect(space.allows_user_access(base, 3 * page_size, vma_flags::WRITE));
-    ut::expect(!space.add_vma(base - page_size, base, vma_flags::READ, VmaType::MMAP, nullptr, 0, 0, memory, pages, 1));
+    ut::expect(!space.add_vma(base - page_size, base, vma_flags::READ, VmaType::MMAP, nullptr, 0, 0, memory));
     ut::expect(space.add_vma(base - 2 * page_size, base - page_size, vma_flags::READ, VmaType::MMAP));
     ut::expect(space.add_vma(base + 3 * page_size, base + 4 * page_size, vma_flags::READ, VmaType::MMAP));
   }
@@ -391,6 +408,15 @@ void page_exhaustion() {
   ut::expect(Pfa::get_memory_stats().used_pages == before.used_pages + pages_owned);
   ut::expect(!Pfa::allocate_pages(0));
   ut::expect(initrd_hash() == original_hash);
+  if (numeric_boot_option("moss.pfa_reservation", 0) == 1 && ut::expect(Pfa::get_memory_stats().free_pages == 0)) {
+    // Hold the allocations until the host has sampled its own QEMU RAM fixture.
+    hal::uart::puts("MOSS_PFA_RESERVED_PEAK\n");
+    int permit = -1;
+    while ((permit = moss::abi::bridge::console_try_getc()) < 0) {
+      arch::cpu_yield();
+    }
+    ut::expect(permit == 'R' && Pfa::get_memory_stats().free_pages == 0);
+  }
   while (count) {
     const auto &block = owned[--count];
     if (valid) {

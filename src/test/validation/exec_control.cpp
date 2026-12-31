@@ -56,14 +56,14 @@ struct ExecAllocationPressure {
   bool holding = false, exhausted = false;
 };
 ExecAllocationPressure *exec_allocation_pressure = nullptr;
-// Validation controls 48/49 are the next unused pair in this private protocol.
-// Six stages cover arguments, both SharedPtr allocations, image bytes, the
-// address space and a partially populated VMA list; keep userspace in sync.
 inline constexpr long EXEC_HEAP_PRESSURE_ARM = 48;
 inline constexpr long EXEC_HEAP_PRESSURE_RELEASE = 49;
 inline constexpr long EXEC_REGISTER_DORMANT_PEER = 52;
-inline constexpr unsigned EXEC_HEAP_ALLOCATION_STAGES = 6;
+// Stages 0-5 match exec_allocation_stage. Stage 6 targets the second allocation inside stage 4.
+inline constexpr unsigned EXEC_ADDRESS_SPACE_STAGE = 4;
 inline constexpr unsigned EXEC_VMA_ALLOCATION_STAGE = 5;
+inline constexpr unsigned EXEC_ADDRESS_SPACE_CONTROL_STAGE = 6;
+inline constexpr unsigned EXEC_HEAP_ALLOCATION_STAGES = EXEC_ADDRESS_SPACE_CONTROL_STAGE + 1;
 PagePressure *exec_pressure = nullptr;
 LifecycleResources exec_baseline;
 process::AddressSpace *exec_original = nullptr;
@@ -74,22 +74,36 @@ char exec_name[16]{};
 
 extern "C" void moss_validation_exec_allocation(unsigned stage, bool entering, usize allocation_size) noexcept {
   auto *probe = exec_allocation_pressure;
-  if (!probe || probe->stage != stage) {
+  if (!probe) {
+    return;
+  }
+  const bool control_block = probe->stage == EXEC_ADDRESS_SPACE_CONTROL_STAGE;
+  if (stage != (control_block ? EXEC_ADDRESS_SPACE_STAGE : probe->stage)) {
     return;
   }
   if (entering) {
     if (probe->holding || probe->exhausted) {
       return;
     }
-    // The final stage is the VMA-node boundary. Let one node become owned first so the
-    // failure proves cleanup of a partially prepared address space.
+    // Let one VMA become owned first to check cleanup of a partially prepared address space.
     if (stage == EXEC_VMA_ALLOCATION_STAGE && probe->vmas++ == 0) {
       return;
     }
     probe->holding = true;
-    probe->exhausted = ut::expect(probe->heap.acquire(allocation_size));
+    if (control_block) {
+      address_space_control_exhausted = false;
+      address_space_control_pressure = &probe->heap;
+    } else {
+      probe->exhausted = ut::expect(probe->heap.acquire(allocation_size));
+    }
   } else if (probe->holding) {
-    probe->heap.release();
+    if (control_block) {
+      address_space_control_pressure = nullptr;
+      probe->exhausted = address_space_control_exhausted;
+      address_space_control_exhausted = false;
+    } else {
+      probe->heap.release();
+    }
     probe->holding = false;
   }
 }
@@ -198,8 +212,13 @@ long exec_control(long op, long arg1, [[maybe_unused]] long arg2) {
     }
     if (op == EXEC_HEAP_PRESSURE_RELEASE && exec_allocation_pressure) {
       auto *probe = exec_allocation_pressure;
+      // A missing factory exit must fail the check without leaving a pointer to the deleted probe.
+      if (address_space_control_pressure == &probe->heap) {
+        address_space_control_pressure = nullptr;
+        address_space_control_exhausted = false;
+      }
       bool valid = ut::expect(arg1 >= 0 && static_cast<unsigned>(arg1) == probe->stage);
-      valid = ut::expect(probe->exhausted && !probe->holding) && valid;
+      valid = ut::expect(probe->exhausted && !probe->holding && !probe->heap.head) && valid;
       if (probe->stage == EXEC_VMA_ALLOCATION_STAGE) {
         valid = ut::expect(probe->vmas >= 2) && valid;
       }
@@ -215,9 +234,11 @@ long exec_control(long op, long arg1, [[maybe_unused]] long arg2) {
     }
   }
   if (ut::same_id(selection, "users.exec") && ut::same_id(active_case, "allocation_rollback") && affinity_valid()) {
-    const long stages = mm::PageTableManager::is_user_range(1ULL << 39, page_size) ? 5 : 4;
+    // Both modes need a root and one stack page. Four levels add a private low PUD
+    // and three tables for the high stack. Sv39 adds only two stack tables.
+    const long stages = mm::PageTableManager::is_user_range(1ULL << 39, page_size) ? 6 : 4;
     if (op == 35) {
-      return stages; // Root, stack leaf, then every missing intermediate table.
+      return stages;
     }
     auto *thread = process::CfsScheduler::get_current_task();
     auto owner = process::g_process_manager->find_process(thread->owner_pid);

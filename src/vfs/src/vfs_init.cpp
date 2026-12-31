@@ -5,13 +5,16 @@ module moss.vfs;
 
 import moss.abi;
 import moss.arch;
+import moss.hal.timer;
 import moss.mm;
 import moss.smart_ptr;
+import moss.std;
 
 // Validation can exhaust/restore the real heap around this fallible allocation.
 extern "C" [[gnu::weak, gnu::noinline]] void moss_validation_fd_clone(bool /*unused*/) noexcept {}
 
 namespace moss::kernel::vfs {
+using enum moss::abi::PollEvent;
 
 // -- MountTable implementation --
 
@@ -263,7 +266,10 @@ Inode *alloc_inode() noexcept {
   return inode;
 }
 
-using SharedStorage = shared_ptr<mm::SharedPages>;
+struct SharedStorage {
+  shared_ptr<mm::SharedPages> pages;
+  mm::SharedPages::Revoke &revoke;
+};
 
 // Keep the static inode pool trivially destructible. Only mapped ramfs files need an owner.
 static SharedStorage *shared_storage(const Inode &inode) noexcept {
@@ -440,6 +446,9 @@ FdTable::~FdTable() noexcept {
 }
 
 namespace {
+constexpr u16 poll_input = MOSS_POLLIN | MOSS_POLLRDNORM;
+constexpr u16 poll_output = MOSS_POLLOUT | MOSS_POLLWRNORM;
+
 struct IoWaiter {
   void *thread;
   IoWaiter *next;
@@ -485,6 +494,8 @@ static void wake_waiters(IoWaiter *head) noexcept {
   for (auto *waiter = head; waiter; waiter = waiter->next) {
     moss::abi::bridge::moss_wake_io_waiter(waiter->thread);
   }
+  // Poll waiters use a separate queue, so an empty local list still needs notification.
+  moss::abi::bridge::moss_poll_notify();
 }
 
 } // namespace
@@ -545,6 +556,15 @@ static void free_pipe_state(PipeState *ps) noexcept {
   }
 }
 
+static u16 pipe_poll(File *file, [[maybe_unused]] u16 events, [[maybe_unused]] bool &periodic) noexcept {
+  auto *ps = static_cast<PipeState *>(file->private_data);
+  IoGuard guard(ps->lock);
+  if ((file->flags & O_ACCMODE) == O_RDONLY) {
+    return static_cast<u16>((ps->count ? poll_input : 0) | (ps->writers ? 0 : MOSS_POLLHUP));
+  }
+  return static_cast<u16>((ps->count < PIPE_BUF_SIZE ? poll_output : 0) | (ps->readers ? 0 : MOSS_POLLERR));
+}
+
 // -- Pipe read-end file operations --
 
 static long pipe_read_release(File *file) noexcept {
@@ -586,28 +606,20 @@ static long pipe_read(File *file, OutputBuffer buffer) noexcept {
     }
   }
 
-  // Read up to min(count, available)
-  usize count = buffer.size();
-  usize avail = ps->count;
-  if (count > avail) {
-    count = avail;
+  // 环形缓冲区至多分两段；短复制后只消费已交付的前缀。
+  const usize count = moss::min<usize>(buffer.size(), ps->count);
+  const usize first = moss::min<usize>(count, PIPE_BUF_SIZE - ps->read_pos);
+  usize copied = buffer.copy_from(0, &ps->buffer[ps->read_pos], first);
+  if (copied == first && first < count) {
+    copied += buffer.copy_from(first, ps->buffer, count - first);
   }
-
-  usize copied = 0;
-  // Copy one byte before consuming it: a user fault must leave the unread
-  // suffix in the ring and return any successfully delivered prefix.
-  for (; copied < count; ++copied) {
-    if (buffer.copy_from(copied, &ps->buffer[ps->read_pos], 1) != 1) {
-      break;
-    }
-    ps->read_pos = (ps->read_pos + 1) % PIPE_BUF_SIZE;
+  if (!copied) {
+    return -static_cast<long>(VfsError::BadAddress);
   }
+  ps->read_pos = (ps->read_pos + static_cast<u32>(copied)) % PIPE_BUF_SIZE;
   ps->count -= static_cast<u32>(copied);
-  if (copied) {
-    wake_waiters(ps->write_waiters);
-  }
-
-  return !copied && count ? -static_cast<long>(VfsError::BadAddress) : static_cast<long>(copied);
+  wake_waiters(ps->write_waiters);
+  return static_cast<long>(copied);
 }
 
 static long pipe_read_write([[maybe_unused]] File *file, [[maybe_unused]] InputBuffer buffer) noexcept {
@@ -626,6 +638,7 @@ static const FileOps g_pipe_read_fops = {
     .write = pipe_read_write,
     .lseek = pipe_lseek,
     .ioctl = nullptr,
+    .poll = pipe_poll,
 };
 
 // -- Pipe write-end file operations --
@@ -704,6 +717,7 @@ static const FileOps g_pipe_write_fops = {
     .write = pipe_write,
     .lseek = pipe_lseek,
     .ioctl = nullptr,
+    .poll = pipe_poll,
 };
 
 // -- Pipe inode (shared between read/write ends) --
@@ -788,6 +802,11 @@ static constexpr InodeNumber DEVFS_ZERO_INO = 103;
 
 // -- /dev/console file operations --
 
+using enum moss::abi::TerminalFlag;
+using enum moss::abi::TerminalIoctl;
+static constexpr u32 input_flags = MOSS_TTY_ECHO | MOSS_TTY_ICANON | MOSS_TTY_ICRNL;
+static atomic<u32> input_mode{input_flags};
+
 static long console_open([[maybe_unused]] File *file, [[maybe_unused]] Inode *inode,
                          [[maybe_unused]] u32 flags) noexcept {
   return 0;
@@ -796,7 +815,7 @@ static long console_open([[maybe_unused]] File *file, [[maybe_unused]] Inode *in
 static long console_release([[maybe_unused]] File *file) noexcept { return 0; }
 
 static long console_read(File *file, OutputBuffer buffer) noexcept {
-  // Console input is line-buffered with echo. ARM64/x64 read from an RX ring
+  // ARM64/x64 read from an RX ring
   // filled by UART interrupts; RISC-V polls the 16550 between idle waits.
   // Actual host CPU usage while waiting depends on the platform.
   const usize count = buffer.size();
@@ -814,67 +833,90 @@ static long console_read(File *file, OutputBuffer buffer) noexcept {
       continue;
     }
 
-    // Handle backspace (DEL=0x7F or BS=0x08)
-    if (ch == 0x7F || ch == 0x08) {
+    const u32 mode = input_mode.load(memory_order_relaxed);
+    const bool echo = (mode & MOSS_TTY_ECHO) != 0;
+    const bool canonical = (mode & MOSS_TTY_ICANON) != 0;
+    if (ch == '\r' && (mode & MOSS_TTY_ICRNL)) {
+      ch = '\n';
+    }
+    if (canonical && ch == moss::abi::MOSS_TTY_VEOF) {
+      break;
+    }
+    if (canonical && (ch == 0x7F || ch == 0x08)) {
       if (pos > 0) {
         --pos;
-        uart::putc('\b');
-        uart::putc(' ');
-        uart::putc('\b');
+        if (echo) {
+          uart::putc('\b');
+          uart::putc(' ');
+          uart::putc('\b');
+        }
       }
       continue;
     }
 
-    // Handle Ctrl+C → discard line, print "^C\n", restart
-    if (ch == 0x03) {
-      uart::putc('^');
-      uart::putc('C');
-      uart::putc('\r');
-      uart::putc('\n');
+    if (canonical && (ch == 0x03 || ch == moss::abi::MOSS_TTY_VKILL)) {
+      if (echo) {
+        uart::putc('^');
+        uart::putc(ch == 0x03 ? 'C' : 'U');
+        uart::putc('\r');
+        uart::putc('\n');
+      }
       pos = 0;
       continue;
     }
 
-    // Handle Enter (CR or LF)
-    if (ch == '\r' || ch == '\n') {
-      const u8 newline = '\n';
-      if (buffer.copy_from(pos, &newline, 1) != 1) {
-        return pos ? static_cast<long>(pos) : -static_cast<long>(VfsError::BadAddress);
-      }
-      ++pos;
-      uart::putc('\r');
-      uart::putc('\n');
-      break;
-    }
-
-    // Echo printable characters and store in buffer
     const auto byte = static_cast<u8>(ch);
     if (buffer.copy_from(pos, &byte, 1) != 1) {
       return pos ? static_cast<long>(pos) : -static_cast<long>(VfsError::BadAddress);
     }
-    uart::putc(static_cast<char>(ch));
+    if (echo) {
+      if (ch == '\n') {
+        uart::putc('\r');
+      }
+      uart::putc(static_cast<char>(ch));
+    }
     ++pos;
+    if (!canonical || ch == '\n') {
+      break;
+    }
   }
 
   return static_cast<long>(pos);
 }
 
-static long console_write(File *file, InputBuffer buffer) noexcept {
-  if (!buffer.size()) {
-    return 0;
+static containers::IrqSpinLock writer_lock;
+static bool writing = false;
+static IoWaiter *writer_waiters = nullptr;
+
+static u16 console_poll([[maybe_unused]] File *file, u16 events, bool &periodic) noexcept {
+  u16 ready = 0;
+  if (events & poll_input) {
+    if constexpr (arch::is_riscv64) {
+      periodic = true;
+    }
+    if (moss::abi::bridge::console_rx_ready()) {
+      ready |= poll_input;
+    }
   }
+  if (events & poll_output) {
+    IoGuard guard(writer_lock);
+    if (!writing) {
+      ready |= poll_output;
+    }
+  }
+  return ready;
+}
+
+static long with_console_writer(File *file, auto operation) noexcept {
   // All opens share the UART. Keep ownership while copying and transmitting, but
   // hold the event lock only for handoff so that RX interrupts can still run.
-  static containers::IrqSpinLock writer_lock;
-  static IoWaiter *waiters = nullptr;
-  static bool writing = false;
   {
     IoGuard guard(writer_lock);
     while (writing) {
       if (file->flags & O_NONBLOCK) {
         return -static_cast<long>(VfsError::WouldBlock);
       }
-      if (long error = guard.wait(waiters)) {
+      if (long error = guard.wait(writer_waiters)) {
         return error;
       }
     }
@@ -882,28 +924,53 @@ static long console_write(File *file, InputBuffer buffer) noexcept {
   }
   const bool restore_irqs = arch::interrupts_enabled();
   arch::enable_interrupts();
-  const usize count = buffer.size();
-  long result = static_cast<long>(count);
-  for (usize i = 0; i < count; ++i) {
-    char c = 0;
-    if (buffer.copy_to(i, &c, 1) != 1) {
-      result = i ? static_cast<long>(i) : -static_cast<long>(VfsError::BadAddress);
-      break;
-    }
-    if (c == '\n') {
-      uart::putc('\r');
-    }
-    uart::putc(c);
-  }
+  const long result = operation();
   if (!restore_irqs) {
     arch::disable_interrupts();
   }
   {
     IoGuard guard(writer_lock);
     writing = false;
-    wake_waiters(waiters);
+    wake_waiters(writer_waiters);
   }
   return result;
+}
+
+static long console_write(File *file, InputBuffer buffer) noexcept {
+  if (!buffer.size()) {
+    return 0;
+  }
+  return with_console_writer(file, [&] {
+    for (usize i = 0; i < buffer.size(); ++i) {
+      char c = 0;
+      if (buffer.copy_to(i, &c, 1) != 1) {
+        return i ? static_cast<long>(i) : -static_cast<long>(VfsError::BadAddress);
+      }
+      if (c == '\n') {
+        uart::putc('\r');
+      }
+      uart::putc(c);
+    }
+    return static_cast<long>(buffer.size());
+  });
+}
+
+static long drain_console_output(const File *file) noexcept {
+  const auto start = hal::timer::read_counter();
+  const auto timeout = hal::timer::frequency();
+  while (!uart::tx_idle()) {
+    if (file->flags & O_NONBLOCK) {
+      return -static_cast<long>(VfsError::WouldBlock);
+    }
+    if (moss::abi::bridge::moss_io_wait_interrupted()) {
+      return -static_cast<long>(VfsError::Interrupted);
+    }
+    if (hal::timer::read_counter() - start >= timeout) {
+      return -static_cast<long>(VfsError::IoError);
+    }
+    arch::cpu_yield();
+  }
+  return 0;
 }
 
 static long console_lseek([[maybe_unused]] File *file, [[maybe_unused]] i64 offset,
@@ -912,6 +979,38 @@ static long console_lseek([[maybe_unused]] File *file, [[maybe_unused]] i64 offs
 }
 
 static long console_ioctl(File *file, u32 command, u64 argument) noexcept {
+  if (command == MOSS_IOCTL_GET_MODE) {
+    return argument ? -static_cast<long>(VfsError::InvalidArg)
+                    : static_cast<long>(input_mode.load(memory_order_relaxed));
+  }
+  if (command == MOSS_IOCTL_DRAIN_OUTPUT || command == MOSS_IOCTL_SET_MODE || command == MOSS_IOCTL_SET_MODE_DRAIN ||
+      command == MOSS_IOCTL_SET_MODE_FLUSH) {
+    const u64 allowed = command == MOSS_IOCTL_DRAIN_OUTPUT ? 0U : input_flags;
+    if (argument & ~allowed) {
+      return -static_cast<long>(VfsError::InvalidArg);
+    }
+    if (command == MOSS_IOCTL_SET_MODE) {
+      input_mode.store(static_cast<u32>(argument), memory_order_relaxed);
+      return 0;
+    }
+    return with_console_writer(file, [&] {
+      const long result = drain_console_output(file);
+      if (result || command == MOSS_IOCTL_DRAIN_OUTPUT) {
+        return result;
+      }
+      if (command == MOSS_IOCTL_SET_MODE_FLUSH && !moss::abi::bridge::console_flush_input()) {
+        return -static_cast<long>(VfsError::WouldBlock);
+      }
+      input_mode.store(static_cast<u32>(argument), memory_order_relaxed);
+      return 0L;
+    });
+  }
+  if (command == MOSS_IOCTL_FLUSH_INPUT) {
+    if (argument) {
+      return -static_cast<long>(VfsError::InvalidArg);
+    }
+    return moss::abi::bridge::console_flush_input() ? 0 : -static_cast<long>(VfsError::WouldBlock);
+  }
   if (command == MOSS_IOCTL_TRY_GETC) {
     if (argument) {
       return -static_cast<long>(VfsError::InvalidArg);
@@ -935,6 +1034,7 @@ static const FileOps g_console_fops = {
     .write = console_write,
     .lseek = console_lseek,
     .ioctl = console_ioctl,
+    .poll = console_poll,
 };
 
 // -- /dev/null file operations --
@@ -1125,7 +1225,11 @@ static usize transfer_pages(const mm::SharedPages &storage, usize position, usiz
     const usize offset = (position + done) % PAGE_SIZE;
     const usize page = (position + done) / PAGE_SIZE;
     const usize chunk = count - done < PAGE_SIZE - offset ? count - done : PAGE_SIZE - offset;
-    auto *data = reinterpret_cast<u8 *>(phys_to_virt(storage.pages()[page]));
+    const auto frame = storage.page(page);
+    if (!frame) {
+      break;
+    }
+    auto *data = reinterpret_cast<u8 *>(phys_to_virt(*frame));
     const usize copied = copy(done, data + offset, chunk);
     done += copied;
     if (copied != chunk) {
@@ -1142,22 +1246,58 @@ usize read_locked(const Inode &inode, usize position, OutputBuffer buffer) noexc
   const usize available = inode.size - position;
   const usize count = buffer.size() < available ? buffer.size() : available;
   if (const auto *owner = shared_storage(inode)) {
-    return transfer_pages(**owner, position, count,
+    return transfer_pages(*owner->pages, position, count,
                           [&](usize done, const u8 *data, usize chunk) { return buffer.copy_from(done, data, chunk); });
   }
   return inode.data ? buffer.copy_from(0, inode.data + position, count) : 0;
 }
 
+static bool allocate_image(mm::FileImage &image, usize size) noexcept {
+  auto storage = mm::RuntimeHeapAllocator::allocate(size);
+  if (!storage) {
+    return false;
+  }
+  image.data = static_cast<u8 *>(*storage);
+  image.size = size;
+  return true;
+}
+
+static long read_at_locked(const Inode &inode, OutputBuffer buffer, usize position) noexcept {
+  if (!buffer.size() || position >= inode.size) {
+    return 0;
+  }
+  const usize count = moss::min<usize>(buffer.size(), inode.size - position);
+  usize copied;
+  if (const auto *owner = shared_storage(inode); owner && buffer.overlaps(*owner->pages, position, count)) {
+    mm::FileImage image;
+    if (!allocate_image(image, count)) {
+      return -static_cast<long>(VfsError::NoMemory);
+    }
+    if (read_locked(inode, position, OutputBuffer::kernel(image.data, count)) != count) {
+      return -static_cast<long>(VfsError::IoError);
+    }
+    copied = buffer.copy_from(0, image.data, count);
+  } else {
+    copied = read_locked(inode, position, buffer);
+  }
+  return copied ? static_cast<long>(copied) : -static_cast<long>(VfsError::BadAddress);
+}
+
+static long ramfs_pread(File *file, OutputBuffer buffer, usize position) noexcept {
+  containers::LockGuard<containers::IrqSpinLock> guard(namespace_lock);
+  return read_at_locked(*file->inode, buffer, position);
+}
+
 static long ramfs_read(File *file, OutputBuffer buffer) noexcept {
   containers::LockGuard<containers::IrqSpinLock> guard(namespace_lock);
-  if (file == nullptr || file->inode == nullptr) {
+  if (!file || !file->inode) {
     return -static_cast<long>(VfsError::InvalidArg);
   }
-  const auto pos = static_cast<usize>(file->pos);
-  const usize copied = read_locked(*file->inode, pos, buffer);
-  file->pos += static_cast<i64>(copied);
-  return !copied && buffer.size() && pos < file->inode->size ? -static_cast<long>(VfsError::BadAddress)
-                                                             : static_cast<long>(copied);
+  const auto copied = read_at_locked(*file->inode, buffer, static_cast<usize>(file->pos));
+  if (copied > 0) {
+    file->pos += copied;
+  }
+  return copied;
 }
 
 // Keep the old bytes published until allocation and any first user copy succeed.
@@ -1195,10 +1335,14 @@ static void commit_data(Inode &inode, u8 *data, usize capacity) noexcept {
   inode.data_capacity = capacity;
 }
 
-// Both endpoints lie in the last retained frame, or exactly at its end.
+// Fresh pages are already zero. A mapped writer may have dirtied the old partial page.
 static void clear_shared_tail(const mm::SharedPages &pages, usize begin, usize end) noexcept {
-  auto *data = reinterpret_cast<u8 *>(phys_to_virt(pages.pages()[pages.count() - 1]));
-  __builtin_memset(data + begin % PAGE_SIZE, 0, end - begin);
+  const usize offset = begin % PAGE_SIZE;
+  if (offset && end > begin) {
+    const auto frame = pages.page(begin / PAGE_SIZE);
+    auto *data = reinterpret_cast<u8 *>(phys_to_virt(*frame));
+    __builtin_memset(data + offset, 0, moss::min<usize>(end - begin, PAGE_SIZE - offset));
+  }
 }
 
 long resize_locked(Inode &inode, usize length) noexcept {
@@ -1212,19 +1356,21 @@ long resize_locked(Inode &inode, usize length) noexcept {
     return 0;
   }
   auto *owner = shared_storage(inode);
-  if (owner && length && (length - 1) / PAGE_SIZE + 1 == (*owner)->count()) {
-    // Mapped stores past the old EOF must not become file contents on growth.
+  if (owner && (owner->pages.use_count() > 1 || (length && (length - 1) / PAGE_SIZE + 1 == owner->pages->count()))) {
+    auto &pages = *owner->pages;
     if (length < inode.size) {
-      clear_shared_tail(**owner, length, (*owner)->count() * PAGE_SIZE);
-    } else {
-      clear_shared_tail(**owner, inode.size, length);
+      clear_shared_tail(pages, length, pages.count() * PAGE_SIZE);
+      pages.shrink(length, owner->revoke);
+    } else if (length <= pages.count() * PAGE_SIZE) {
+      clear_shared_tail(pages, inode.size, length);
+    } else if (!pages.grow(length, [&](const mm::SharedPages &staged) {
+                 clear_shared_tail(staged, inode.size, length);
+                 return length;
+               })) {
+      return -static_cast<long>(VfsError::NoMemory);
     }
     inode.size = length;
     return 0;
-  }
-  // shortcut: changing the page count needs coordinated invalidation across address spaces.
-  if (owner && owner->use_count() > 1) {
-    return -static_cast<long>(VfsError::Busy);
   }
   if (length == 0) {
     commit_data(inode, nullptr, 0);
@@ -1260,45 +1406,56 @@ static usize overwrite(InputBuffer buffer, usize offset, u8 *data, usize count) 
   return done;
 }
 
-static long ramfs_write(File *file, InputBuffer buffer) noexcept {
-  containers::LockGuard<containers::IrqSpinLock> guard(namespace_lock);
-  auto *inode = file->inode;
+static long write_at_locked(Inode *inode, InputBuffer buffer, usize position) noexcept {
   if (!inode->ramfs_mutable) {
     return -static_cast<long>(VfsError::PermDenied);
-  }
-  if (file->pos < 0) {
-    return -static_cast<long>(VfsError::InvalidArg);
   }
   if (!buffer.size()) {
     return 0;
   }
-  const u64 position = file->flags & O_APPEND ? inode->size : static_cast<u64>(file->pos);
   // 2^63 - 1 is the largest representable signed file offset; keep successful
   // positions positive and separate from negative syscall error values.
   if (position > 0x7fffffffffffffffULL || buffer.size() > 0x7fffffffffffffffULL - position) {
     return -static_cast<long>(VfsError::FileTooLarge);
   }
+  const auto *owner = shared_storage(*inode);
+  mm::FileImage image;
+  if (owner && buffer.overlaps(*owner->pages, position, buffer.size())) {
+    if (!allocate_image(image, buffer.size())) {
+      return -static_cast<long>(VfsError::NoMemory);
+    }
+    const usize prefix = buffer.copy_to(0, image.data, image.size);
+    if (!prefix) {
+      return -static_cast<long>(VfsError::BadAddress);
+    }
+    buffer = InputBuffer::kernel(image.data, prefix);
+  }
   const usize end = position + buffer.size();
-  if (const auto *owner = shared_storage(*inode)) {
-    if (end <= (*owner)->count() * PAGE_SIZE) {
-      const usize copied = transfer_pages(**owner, position, buffer.size(), [&](usize done, u8 *data, usize chunk) {
-        return overwrite(buffer, done, data, chunk);
-      });
+  if (owner) {
+    const bool growing = end > owner->pages->count() * PAGE_SIZE;
+    if (!growing || owner->pages.use_count() > 1) {
+      usize copied = 0;
+      const auto write = [&](const mm::SharedPages &pages) {
+        copied = transfer_pages(pages, position, buffer.size(), [&](usize done, u8 *data, usize chunk) {
+          return overwrite(buffer, done, data, chunk);
+        });
+        if (copied) {
+          clear_shared_tail(pages, inode->size, position);
+        }
+        return copied ? position + copied : inode->size;
+      };
+      if (!growing) {
+        write(*owner->pages);
+      } else if (!owner->pages->grow(end, write)) {
+        return -static_cast<long>(VfsError::NoMemory);
+      }
       if (!copied) {
         return -static_cast<long>(VfsError::BadAddress);
       }
-      // Do not clear a mapped hole until the first source byte has succeeded.
-      if (position > inode->size) {
-        clear_shared_tail(**owner, inode->size, position);
-      }
-      file->pos = static_cast<i64>(position + copied);
       if (position + copied > inode->size) {
         inode->size = position + copied;
       }
       return static_cast<long>(copied);
-    }
-    if (owner->use_count() > 1) {
-      return -static_cast<long>(VfsError::Busy);
     }
   }
   usize capacity = 0;
@@ -1320,11 +1477,28 @@ static long ramfs_write(File *file, InputBuffer buffer) noexcept {
   // A failed first-byte copy rolls back the new allocation. Once a prefix
   // succeeds, publish only that prefix's offset/size as the partial-write result.
   commit_data(*inode, data, capacity);
-  file->pos = static_cast<i64>(position + copied);
   if (position + copied > inode->size) {
     inode->size = position + copied;
   }
   return static_cast<long>(copied);
+}
+
+static long ramfs_pwrite(File *file, InputBuffer buffer, usize position) noexcept {
+  containers::LockGuard<containers::IrqSpinLock> guard(namespace_lock);
+  return write_at_locked(file->inode, buffer, position);
+}
+
+static long ramfs_write(File *file, InputBuffer buffer) noexcept {
+  containers::LockGuard<containers::IrqSpinLock> guard(namespace_lock);
+  if (file->pos < 0) {
+    return -static_cast<long>(VfsError::InvalidArg);
+  }
+  const usize position = file->flags & O_APPEND ? file->inode->size : static_cast<usize>(file->pos);
+  const auto copied = write_at_locked(file->inode, buffer, position);
+  if (copied > 0) {
+    file->pos = static_cast<i64>(position) + copied;
+  }
+  return copied;
 }
 
 static long ramfs_open(File *file, Inode *inode, u32 flags) noexcept {
@@ -1375,6 +1549,8 @@ static const FileOps g_ramfs_file_fops = {
     .write = ramfs_write,
     .lseek = ramfs_lseek,
     .ioctl = nullptr,
+    .pread = ramfs_pread,
+    .pwrite = ramfs_pwrite,
 };
 
 long map_private(void *fd_table_ptr, long fd, usize offset, usize map_len, PrivateView &view) noexcept {
@@ -1406,15 +1582,9 @@ long map_private(void *fd_table_ptr, long fd, usize offset, usize map_len, Priva
     return 0;
   }
   auto image = shared_ptr<mm::FileImage>::try_make(moss::abi::bridge::moss_heap_allocate);
-  if (!image) {
+  if (!image || !allocate_image(*image, size)) {
     return -static_cast<long>(VfsError::NoMemory);
   }
-  auto storage = mm::RuntimeHeapAllocator::allocate(size);
-  if (!storage) {
-    return -static_cast<long>(VfsError::NoMemory);
-  }
-  image->data = static_cast<u8 *>(*storage);
-  image->size = size;
   if (read_locked(*inode, offset, OutputBuffer::kernel(image->data, size)) != size) {
     return -static_cast<long>(VfsError::IoError);
   }
@@ -1422,7 +1592,7 @@ long map_private(void *fd_table_ptr, long fd, usize offset, usize map_len, Priva
   return 0;
 }
 
-long map_shared(void *fd_table_ptr, long fd, bool write, SharedView &view) noexcept {
+long map_shared(void *fd_table_ptr, long fd, bool write, mm::SharedPages::Revoke &revoke, SharedView &view) noexcept {
   auto *table = static_cast<FdTable *>(fd_table_ptr);
   auto file = table ? table->acquire_file(fd) : FileRef{};
   if (!file) {
@@ -1447,11 +1617,11 @@ long map_shared(void *fd_table_ptr, long fd, bool write, SharedView &view) noexc
     if (!storage) {
       return -static_cast<long>(VfsError::NoMemory);
     }
-    owner = new (storage) SharedStorage(moss::move(pages));
+    owner = new (storage) SharedStorage{.pages = moss::move(pages), .revoke = revoke};
     release_storage(*inode);
     inode->private_data = owner;
   }
-  view = {.memory = *owner, .writable = access == O_RDWR};
+  view = {.memory = owner->pages, .writable = access == O_RDWR};
   return 0;
 }
 

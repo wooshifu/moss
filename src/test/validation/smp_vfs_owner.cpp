@@ -182,10 +182,11 @@ void FileReferences::pool_pressure() {
     require(vfs::syscall::do_pipe(&reader, pair) == 0 && pair[0] == next && pair[1] == next + 1);
     next += 2;
   }
-  for (; next < vfs::MAX_FDS; ++next) {
+  constexpr long last = vfs::MAX_FDS - 1;
+  for (; next < last; ++next) {
     require(vfs::syscall::do_open(&reader, "/fixture.bin", vfs::O_RDONLY, 0) == next);
   }
-  // Two independent opens must overlap for the second pipe endpoint to run out of Files.
+  // Leave one File for the last shared descriptor and one for each clone's private open.
   const long first = static_cast<long>(vfs::MAX_FILES) - vfs::file_pool_usage() - 3;
   require(first > 0 && first + 1 < vfs::MAX_FDS);
   for (long fd = 0; fd < first; ++fd) {
@@ -196,30 +197,49 @@ void FileReferences::pool_pressure() {
   const auto inode_refs = anchor->inode->ref_count, dentry_refs = anchor->dentry->ref_count;
   const auto populated = vfs::pool_usage();
   require(populated.files == vfs::MAX_FILES - 3);
-  auto peak = populated;
-  peak.files += 2;
-  auto recovered = peak;
+  auto recovered = populated;
+  recovered.files += 2;
   ++recovered.inodes;
   for (u32 cycle = 0; cycle < cycles; ++cycle) {
     const u32 start = 2 * cycle + 1;
     __atomic_store_n(&phase, start, __ATOMIC_RELEASE);
+    const long owner_fd = vfs::syscall::do_open(&reader, "/fixture.bin", vfs::O_RDONLY, 0);
     auto *copy = writers[0].clone();
     require(wait_for_pressure(arrived, start + 1));
+    constexpr long full = -static_cast<long>(vfs::VfsError::TooManyFiles);
+    require((owner_fd == last && shared_open_result == full) || (owner_fd == full && shared_open_result == last));
+    // Only CPU1 requests close-on-exec, so the installed descriptor must identify the winner.
+    require(reader.descriptor_flags(last) == (shared_open_result == last ? 1 : 0));
+    auto *winner = reader.get_file(last);
+    require(winner && winner->inode == anchor->inode && winner->dentry == anchor->dentry);
+    require_refs(winner, 1, cycle);
+    shared_open_result = -1;
     // Two original tables plus two clones each hold 'copies' writer refs;
     // after both clones close, only the two original tables remain.
     require_refs(file, 4 * copies, cycle);
     require(copy && writers[0].opened != writers[1].opened);
     for (auto &writer : writers) {
+      require(writer.opened != winner);
       require(writer.opened && writer.opened->inode == anchor->inode && writer.opened->dentry == anchor->dentry);
       require_refs(writer.opened, 1, cycle);
       writer.opened = nullptr;
     }
-    require(anchor->inode->ref_count == inode_refs + 2 && anchor->dentry->ref_count == dentry_refs + 2);
-    require(vfs::pool_usage() == peak);
     long pair[2] = {-37, -73};
-    require(vfs::syscall::do_pipe(&pressure, pair) == -static_cast<long>(vfs::VfsError::NoMemory));
-    require(pair[0] == -37 && pair[1] == -73 && vfs::pool_usage() == peak);
-    require(!pressure.get_file(first) && !pressure.get_file(first + 1));
+    const auto check_rollback = [&](u32 opens) {
+      auto expected = populated;
+      expected.files += opens;
+      require(anchor->inode->ref_count == inode_refs + opens && anchor->dentry->ref_count == dentry_refs + opens);
+      require(vfs::pool_usage() == expected);
+      require(vfs::syscall::do_pipe(&pressure, pair) == -static_cast<long>(vfs::VfsError::NoMemory));
+      require(pair[0] == -37 && pair[1] == -73 && vfs::pool_usage() == expected);
+      require(!pressure.get_file(first) && !pressure.get_file(first + 1));
+      // get_file() cannot see an unpublished reservation.
+      vfs::FdTable::Reservation read_slot(pressure), write_slot(pressure);
+      require(read_slot.fd() == first && write_slot.fd() == first + 1);
+    };
+    check_rollback(3); // No File for the read end.
+    require(reader.close_fd(last) == 0 && !reader.get_file(last));
+    check_rollback(2); // Only the read end fits.
     __atomic_store_n(&phase, start + 1, __ATOMIC_RELEASE);
     copy->close_all();
     delete copy;

@@ -131,6 +131,19 @@ inline void putc_unlocked(char c) noexcept {
   write_register(0, static_cast<u8>(c));
 }
 
+[[nodiscard]] inline bool tx_idle() noexcept {
+  const auto &uart = platform::hardware.uart;
+  if (!uart.valid) {
+    return false;
+  }
+  if (uart.kind == platform::UartKind::Pl011) {
+    // PL011 FR.BUSY stays set through the final stop bit, even with an empty FIFO.
+    return (read_register(0x18) & (1U << 3)) == 0;
+  }
+  // 16550 LSR.TEMT covers both the holding and shift registers.
+  return (read_register(5) & (1U << 6)) != 0;
+}
+
 inline void putc(char c) noexcept {
   TransmitGuard guard;
   putc_unlocked(c);
@@ -175,17 +188,20 @@ inline void ack_rx_interrupt() noexcept {
   }
 }
 
-inline int getc() noexcept {
+[[nodiscard]] inline bool rx_ready() noexcept {
   const auto &uart = platform::hardware.uart;
   if (!uart.valid) {
-    return -1;
+    return false;
   }
+  // PL011 FR.RXFE marks an empty FIFO. The 16550 LSR.DR bit marks available input.
   if (uart.kind == platform::UartKind::Pl011) {
-    // FR=0x18 RXFE bit 4 marks empty; 16550 LSR register 5 uses DR bit 0.
-    if (read_register(0x18) & (1U << 4)) {
-      return -1;
-    }
-  } else if (!(read_register(5) & 1U)) {
+    return (read_register(0x18) & (1U << 4)) == 0;
+  }
+  return (read_register(5) & 1U) != 0;
+}
+
+inline int getc() noexcept {
+  if (!rx_ready()) {
     return -1;
   }
   // DR/register 0 also carries PL011 error status above the 8-bit character.

@@ -210,13 +210,12 @@ static int retire_scope(long scope) {
       return -1;
     }
     unsigned long delay = SCOPE_SHUTDOWN_POLL_NS;
-    (void)syscall1(SYS_NANOSLEEP, (long)&delay);
+    (void)nanosleep_ns(&delay);
   }
 }
 
 static int restart_delay(void) {
-  // The native syscall accepts nanoseconds; this mlibc port has no
-  // nanosleep sysdep yet.
+  // 重启限速需要在信号中断后继续等待剩余时间。
   unsigned long delay = RESTART_DELAY_NS;
   unsigned long remaining = 0;
   long result;
@@ -298,7 +297,7 @@ static int start_pending_probe(long session, long console, struct PendingProbe *
       return -1;
     }
     unsigned long delay = SCOPE_SHUTDOWN_POLL_NS;
-    (void)syscall1(SYS_NANOSLEEP, (long)&delay);
+    (void)nanosleep_ns(&delay);
   }
 }
 
@@ -319,7 +318,7 @@ static int pending_probe_released(long domain) {
       return 0;
     }
     unsigned long delay = SCOPE_SHUTDOWN_POLL_NS;
-    (void)syscall1(SYS_NANOSLEEP, (long)&delay);
+    (void)nanosleep_ns(&delay);
   }
 }
 

@@ -290,6 +290,7 @@ if(MOSS_BUILD_TESTS)
         vfs
         timers
         scheduler
+        scheduler.smp
         process
         users
         users.vm

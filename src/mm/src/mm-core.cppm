@@ -484,13 +484,17 @@ struct FileImage {
 
 class SharedPages final {
   friend shared_ptr<SharedPages>;
-  // Only create() may use try_make to construct an unpopulated owner.
   struct CreateKey {};
-  SharedPages(CreateKey /*key*/, usize capacity) noexcept : capacity_(capacity) {}
+  explicit SharedPages(CreateKey /*key*/) noexcept {}
 
+  mutable containers::IrqSpinLock lock_;
   PhysAddr *pages_{nullptr};
   usize count_{0};
-  const usize capacity_;
+  usize capacity_{0};
+
+  bool populate(usize bytes, const u8 *source, const SharedPages *prefix) noexcept;
+  void release_range(usize begin, usize end) noexcept;
+  void publish(SharedPages &staged, usize bytes) noexcept;
 
 public:
   SharedPages(const SharedPages &) = delete;
@@ -498,8 +502,21 @@ public:
   ~SharedPages() noexcept;
 
   [[nodiscard]] static shared_ptr<SharedPages> create(usize bytes, const u8 *source = nullptr) noexcept;
-  [[nodiscard]] const PhysAddr *pages() const noexcept { return pages_; }
-  [[nodiscard]] usize count() const noexcept { return count_; }
+  [[nodiscard]] KernelResult<PhysAddr> page(usize index) const noexcept;
+  [[nodiscard]] usize count() const noexcept;
+
+  using Revoke = void(const SharedPages &) noexcept;
+  void shrink(usize bytes, Revoke &revoke) noexcept;
+
+  // The file owner serializes writers. Copies may fault through this owner, so only publication takes its lock.
+  [[nodiscard]] bool grow(usize bytes, auto fill) noexcept {
+    SharedPages staged(CreateKey{});
+    if (!staged.populate(bytes, nullptr, this)) {
+      return false;
+    }
+    publish(staged, fill(staged));
+    return true;
+  }
 };
 
 } // namespace moss::kernel::mm

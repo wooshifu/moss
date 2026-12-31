@@ -588,9 +588,7 @@ struct Registry {
   // These are harness capacity choices; exhaustion is a registration error.
   // Registration includes architecture-specific cases and suites outside the default run.
   static constexpr unsigned case_capacity = 512;
-  // The ARM64 catalog registers 44 suites; x64 adds its arch-specific suites.
-  // Budget 48 slots: at least three spare registrations and only 384 bytes of
-  // pointers per Registry on supported 64-bit targets. Keep exhaustion fail-closed.
+  // x64 uses all 48 slots with scheduler.smp. Check the largest catalog before adding a suite.
   static constexpr unsigned suite_capacity = 48;
   test_base cases[case_capacity]{};
   const char *suites[suite_capacity]{};

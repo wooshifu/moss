@@ -1,4 +1,5 @@
 #include "validation/internal.h"
+#include <moss/poll.h>
 
 static unsigned long sleep_at_least(unsigned long duration) {
   unsigned long before = 0, after = 0, request = duration;
@@ -14,36 +15,52 @@ unsigned long timer_relative_sleep(void) { return sleep_at_least(2000000); }
 
 unsigned long timer_absolute_sleep(void) {
   unsigned long now = 0, after = 0;
-  unsigned long errors = syscall2(SYS_CLOCK_GETTIME, 1, (long)&now) != 0;
-  // Clock ID 1 is monotonic and sleep flag 1 is TIMER_ABSTIME in the native ABI.
+  unsigned long errors = clock_gettime_ns(&now) != 0;
+  // Native clock 0 aliases monotonic boot time, not wall time. Both write one u64 in nanoseconds.
+  unsigned long sample[2] = {~0UL, ~0UL};
+  errors |= (unsigned long)(syscall2(SYS_CLOCK_GETTIME, 0, (long)sample) != 0 || sample[1] != ~0UL) << 6;
   unsigned long deadline = now + 2000000;
   errors |= (unsigned long)(syscall6(SYS_CLOCK_NANOSLEEP, 1, 1, (long)&deadline, 0, 0, 0) != 0) << 1;
-  errors |= (unsigned long)(syscall2(SYS_CLOCK_GETTIME, 1, (long)&after) != 0) << 2;
+  errors |= (unsigned long)(clock_gettime_ns(&after) != 0) << 2;
   errors |= (unsigned long)(after < deadline) << 3;
-  // Both a past absolute deadline and zero relative duration return successfully.
-  unsigned long zero = 0;
-  errors |= (unsigned long)(syscall6(SYS_CLOCK_NANOSLEEP, 1, 1, (long)&now, 0, 0, 0) != 0) << 4;
-  errors |= (unsigned long)(syscall2(SYS_NANOSLEEP, (long)&zero, 0) != 0) << 5;
+  errors |= (unsigned long)(sample[0] < now || sample[0] > after) << 7;
+  // Only an interrupted relative sleep writes remaining.
+  unsigned long zero = 0, remaining = ~0UL;
+  errors |= (unsigned long)(syscall2(SYS_NANOSLEEP, (long)&zero, (long)&remaining) != 0 || remaining != ~0UL) << 5;
+  for (long clock_id = 0; clock_id <= 1; ++clock_id) {
+    long result = syscall6(SYS_CLOCK_NANOSLEEP, clock_id, 1, (long)&now, (long)&remaining, 0, 0);
+    errors |= (unsigned long)(result != 0 || remaining != ~0UL) << 4;
+    result = syscall6(SYS_CLOCK_NANOSLEEP, clock_id, 0, (long)&zero, (long)&remaining, 0, 0);
+    errors |= (unsigned long)(result != 0 || remaining != ~0UL) << 8;
+  }
   return errors;
 }
 
 unsigned long timer_invalid_arguments(void) {
   unsigned long duration = 0;
-  unsigned long resolution = 0;
   unsigned long errors = syscall2(SYS_NANOSLEEP, 0, 0) != -14;
   errors |= (unsigned long)(syscall6(SYS_CLOCK_NANOSLEEP, 1, 0, 0, 0, 0, 0) != -14) << 1;
-  errors |= (unsigned long)(syscall6(SYS_CLOCK_NANOSLEEP, 2, 0, (long)&duration, 0, 0, 0) != -22) << 2;
-  errors |= (unsigned long)(syscall6(SYS_CLOCK_NANOSLEEP, 1, 2, (long)&duration, 0, 0, 0) != -22) << 3;
-  errors |= (unsigned long)(syscall6(SYS_CLOCK_NANOSLEEP, 1, -1, (long)&duration, 0, 0, 0) != -22) << 4;
+  // Both clock IDs and sleep flags accept only 0 and 1. Rejection must leave outputs untouched.
+  const long unsupported[] = {-1, 2};
+  for (unsigned i = 0; i < 2; ++i) {
+    const long value = unsupported[i];
+    unsigned long now = ~0UL, tick = ~0UL, remaining = ~0UL;
+    errors |= (unsigned long)(syscall2(SYS_CLOCK_GETTIME, value, (long)&now) != -22 || now != ~0UL) << (7 + i);
+    errors |= (unsigned long)(syscall2(SYS_CLOCK_GETRES, value, (long)&tick) != -22 || tick != ~0UL) << (9 + i);
+    long result = syscall6(SYS_CLOCK_NANOSLEEP, value, 0, (long)&duration, (long)&remaining, 0, 0);
+    errors |= (unsigned long)(result != -22 || remaining != ~0UL) << 2;
+    result = syscall6(SYS_CLOCK_NANOSLEEP, 1, value, (long)&duration, (long)&remaining, 0, 0);
+    errors |= (unsigned long)(result != -22 || remaining != ~0UL) << (3 + i);
+  }
   duration = ~0UL;
   errors |= (unsigned long)(syscall2(SYS_NANOSLEEP, (long)&duration, 0) != -22) << 5;
   errors |= (unsigned long)(syscall6(SYS_CLOCK_NANOSLEEP, 1, 0, (long)&duration, 0, 0, 0) != -22) << 6;
-  // clock_getres must neither claim sub-tick precision nor accept inaccessible
-  // output memory or a clock domain that the native ABI does not implement.
-  errors |= clock_getres_ns(&resolution) != 0 || resolution == 0;
-  errors |= syscall2(SYS_CLOCK_GETRES, 1, 0) != -14;
-  errors |= syscall2(SYS_CLOCK_GETRES, 2, (long)&resolution) != -22;
-  errors |= syscall2(SYS_CLOCK_GETRES, -1, (long)&resolution) != -22;
+  // Both native clock IDs report the same positive tick in one u64.
+  unsigned long resolution = 0, alias[2] = {~0UL, ~0UL};
+  errors |= (unsigned long)(clock_getres_ns(&resolution) != 0 || resolution == 0) << 11;
+  const long alias_result = syscall2(SYS_CLOCK_GETRES, 0, (long)alias);
+  errors |= (unsigned long)(alias_result != 0 || alias[0] != resolution || alias[1] != ~0UL) << 12;
+  errors |= (unsigned long)(syscall2(SYS_CLOCK_GETRES, 1, 0) != -14) << 13;
   return errors;
 }
 
@@ -179,6 +196,27 @@ unsigned long timer_early_wakeup(void) {
   return errors;
 }
 
+static unsigned long timer_ppoll(struct moss_pollfd *idle, long timeout_ns, long expected) {
+  const unsigned long initial = 1UL << SIGUSR1, temporary = 1UL << SIGUSR2;
+  unsigned long saved, restored;
+  if (sigprocmask(SIG_SETMASK, &initial, &saved) != 0) {
+    return 1;
+  }
+  idle->revents = -1;
+  unsigned long before = 0, after = 0;
+  unsigned long errors = expected == 0 && clock_gettime_ns(&before) != 0;
+  const long result = syscall6(SYS_PPOLL, (long)idle, 1, timeout_ns, (long)&temporary, 0, 0);
+  if (expected == 0) {
+    errors |= clock_gettime_ns(&after) != 0;
+    const unsigned long elapsed = after - before;
+    // Allow scheduling overshoot but reject a retry that waits for the original one-second timeout.
+    errors |= (unsigned long)(after < before || elapsed < (unsigned long)timeout_ns || elapsed >= 1000000000UL) << 3;
+  }
+  errors |= (unsigned long)(sigprocmask(SIG_SETMASK, &saved, &restored) != 0 || restored != initial) << 1;
+  errors |= (unsigned long)(result != expected || idle->revents != (expected == 0 ? 0 : -1)) << 2;
+  return errors;
+}
+
 unsigned long timer_arm_failure_recovery(void) {
   if (!control(28, 0, 0)) {
     return 1;
@@ -187,6 +225,11 @@ unsigned long timer_arm_failure_recovery(void) {
   // an already-expired request; controls 28/29 hold/release real timer capacity.
   unsigned long duration = 1000000000, deadline = 0;
   unsigned long errors = syscall2(SYS_NANOSLEEP, (long)&duration, 0) != -12;
+  // Exercise removal of a registered poll waiter when its timer cannot be armed.
+  struct moss_pollfd idle = {.fd = 0, .events = 0, .revents = -1};
+  errors |= (unsigned long)(syscall3(SYS_POLL, (long)&idle, 1, 1000) != -12 || idle.revents != -1) << 7;
+  errors |= (unsigned long)(syscall3(SYS_POLL, (long)&idle, 1, 0) != 0 || idle.revents != 0) << 8;
+  errors |= timer_ppoll(&idle, (long)duration, -12) << 10;
   // A zero-duration retry needs no timer slot even while the queue is full.
   unsigned long zero = 0;
   errors |= (unsigned long)(nanosleep_ns(&zero) != 0) << 6;
@@ -194,6 +237,8 @@ unsigned long timer_arm_failure_recovery(void) {
   deadline += duration;
   errors |= syscall6(SYS_CLOCK_NANOSLEEP, 1, 1, (long)&deadline, 0, 0, 0) != -12;
   errors |= !control(29, 0, 0);
+  errors |= (unsigned long)(syscall3(SYS_POLL, (long)&idle, 1, 2) != 0) << 9;
+  errors |= timer_ppoll(&idle, 2000000L, 0) << 14;
   errors |= timer_relative_sleep();
   errors |= timer_absolute_sleep();
   return errors;
@@ -223,11 +268,10 @@ unsigned long timer_cancel_in_flight(void) {
   if (syscall3(20, 0, sizeof(mask), (long)&mask) != 0) {
     return 8;
   }
-  unsigned long errors = !control(22, 0, 0);
+  unsigned long errors = (unsigned long)!control(22, 0, 0) << 4;
   for (unsigned i = 0; i < 2; ++i) {
-    int status = 0;
-    errors |= syscall3(SYS_WAITPID, children[i], (long)&status, 0) != children[i] || ((status >> 8) & 255) != 37;
+    errors |= (unsigned long)!wait_exit(children[i], 37) << (5 + i);
   }
-  errors |= !control(23, 0, 0);
+  errors |= (unsigned long)!control(23, 0, 0) << 7;
   return errors;
 }

@@ -33,25 +33,63 @@ namespace ut = boost::ut;
 namespace bench = moss::bench;
 
 namespace moss::test::validation {
-// Only active_fork_unmap installs the parent root on the waiting CPU.
 struct FaultTransactions {
   using Tables = mm::PageTableManager;
   using Pfa = mm::PageFrameAllocator;
+  using Scheduler = process::CfsScheduler;
   static constexpr VirtAddr address = process::user_layout::CODE_BASE;
   static constexpr u8 resident_byte = 0x5a; // Nonzero so demand-zero cannot masquerade as resident data.
-  // The last case runs two transactions on the same roots: OOM, then a one-page retry.
-  static constexpr const char *cases[] = {"cow_fault",  "demand_fault",      "fault_unmap",  "fault_fork",
-                                          "fork_unmap", "active_fork_unmap", "cow_oom_retry"};
-  static constexpr u32 scenarios = sizeof(cases) / sizeof(cases[0]), milestones = 3;
+  static constexpr u8 private_byte = resident_byte ^ 0xff;
+  static constexpr u8 recycled_byte = 0x3c;
+  // Each OOM case advances both clocks twice on the same roots.
+  static constexpr const char *cases[] = {"cow_fault",     "demand_fault",         "fault_unmap",
+                                          "fault_fork",    "fork_unmap",           "active_fork_unmap",
+                                          "cow_oom_retry", "active_cow_oom_retry", "file_shrink"};
+  static constexpr u32 scenarios = sizeof(cases) / sizeof(cases[0]), milestones = 6;
   shared_ptr<process::AddressSpace> source, target, clone;
+  shared_ptr<mm::SharedPages> file;
   PhysAddr original = 0, owner_page = 0, peer_page = 0;
   u64 contents = 0;
-  // Independent monotonic clocks: phase = snapshot/commit/cleanup; arrived =
-  // ready/contending/finished. The host's normal deadline bounds a stuck peer.
+  // Only active COW uses steps 4 and 5: acknowledge the private byte, then revoke before remapping.
+  // Both clocks advance the full stride even when a round skips these steps.
   u32 phase = 0, arrived = 0, snapshots = 0, contentions = 0;
   u32 round_base = 0;
   bool demand = false, unmap = false, fork = false, fork_unmap = false, cow_oom = false;
-  bool active_fork = false, peer_ok = false;
+  bool active_fork = false, active_cow = false, peer_ok = false;
+
+  struct RootSwitch {
+    shared_ptr<process::AddressSpace> saved;
+    bool interrupts = false;
+
+    void install(const shared_ptr<process::AddressSpace> &space) {
+      interrupts = arch::interrupts_enabled();
+      arch::disable_interrupts();
+      saved = Scheduler::active_address_space();
+      smp_require(saved);
+      Scheduler::use_address_space(space);
+    }
+
+    bool restore() {
+      const auto physical = saved->pgd_phys;
+      const auto asid = saved->asid;
+      Scheduler::use_address_space(moss::move(saved));
+      const bool restored = tlb_active(physical, asid);
+      if (interrupts) {
+        arch::enable_interrupts();
+      }
+      return restored;
+    }
+  };
+
+  static bool active_byte(const process::AddressSpace &space, u8 expected) {
+    u8 byte = 0;
+    return tlb_active(space) && tlb_read(byte, address) && byte == expected;
+  }
+
+  static bool write_private_byte() {
+    using moss::abi::uaccess::moss_raw_copy_to_user;
+    return moss_raw_copy_to_user(reinterpret_cast<void *>(address), &private_byte, sizeof(private_byte)) == 0;
+  }
 
   void snapshot(PhysAddr root, VirtAddr fault_address) {
     if (!target || root != target->pgd_phys || fault_address != address) {
@@ -61,6 +99,10 @@ struct FaultTransactions {
     if (arch::get_current_cpu_id() == 0) {
       __atomic_store_n(&phase, round_base + 1, __ATOMIC_RELEASE);
       wait_for_phase(arrived, round_base + 2);
+      if (file) {
+        // Revocation is waiting for this VM transaction, between the EOF check and frame lookup.
+        ut::expect(file->count() == 0 && Pfa::page_ref_get(original) == 1);
+      }
     } else {
       // Without serialization the peer reaches the same old-frame snapshot.
       // Force it to publish only after the owner has committed its replacement.
@@ -79,7 +121,8 @@ struct FaultTransactions {
   }
 
   void committed(PhysAddr root, VirtAddr fault_address, PhysAddr page) {
-    if (target && root == target->pgd_phys && fault_address == address && arch::get_current_cpu_id() == 0 && unmap) {
+    if (target && root == target->pgd_phys && fault_address == address && arch::get_current_cpu_id() == 0 &&
+        (unmap || file)) {
       // The peer may unmap immediately after resolve_fault releases vm_lock_.
       owner_page = page;
     }
@@ -87,17 +130,27 @@ struct FaultTransactions {
 
   bool peer() {
     peer_ok = arch::get_current_cpu_id() == 1;
+    u32 base = 0;
     for (u32 round = 0; round < scenarios; ++round) {
-      u32 base = round * milestones;
       __atomic_store_n(&arrived, base + 1, __ATOMIC_RELEASE);
       wait_for_phase(phase, base + 1);
+      RootSwitch root;
+      if (active_fork || active_cow) {
+        root.install(target);
+        peer_ok = active_byte(*target, resident_byte) && peer_ok;
+      }
       if (cow_oom) {
         peer_ok = !target->resolve_fault(address, mm::UserFaultAccess::Write, true) && peer_ok;
+        if (active_cow) {
+          peer_ok = Pfa::page_ref_get(original) == 2 && active_byte(*target, resident_byte) && peer_ok;
+        }
         __atomic_store_n(&arrived, base + 3, __ATOMIC_RELEASE);
         base += milestones;
         wait_for_phase(phase, base + 1);
       }
-      if (fork) {
+      if (file) {
+        file->shrink(0, process::user_space::revoke_file_pages);
+      } else if (fork) {
         auto transaction = target->lock_vm();
         peer_ok = static_cast<bool>(Tables::clone_user_page_tables(target->pgd_phys, clone->pgd_phys)) && peer_ok;
         const auto *pte = Tables::get_user_pte(clone->pgd_phys, address);
@@ -105,50 +158,48 @@ struct FaultTransactions {
         peer_ok = peer_page != 0 && peer_ok;
       } else if (unmap || fork_unmap) {
         unmap_peer();
+        if (active_fork) {
+          u8 byte = 0;
+          peer_ok = tlb_active(*target) && !tlb_read(byte, address) && peer_ok;
+          peer_ok = root.restore() && peer_ok;
+        }
       } else {
         peer_ok = target->resolve_fault(address, mm::UserFaultAccess::Write, !demand) && peer_ok;
         const auto *pte = Tables::get_user_pte(target->pgd_phys, address);
         peer_page = pte ? pte->get_phys_addr() : 0;
       }
       __atomic_store_n(&arrived, base + 3, __ATOMIC_RELEASE);
-      wait_for_phase(phase, base + 3);
+      if (active_cow) {
+        wait_for_phase(phase, base + 3);
+        peer_ok = active_byte(*target, private_byte) && peer_ok;
+        __atomic_store_n(&arrived, base + 4, __ATOMIC_RELEASE);
+        wait_for_phase(phase, base + 4);
+        peer_ok = target->unmap_range(address, address + page_size).has_value() && peer_ok;
+        __atomic_store_n(&arrived, base + 5, __ATOMIC_RELEASE);
+        wait_for_phase(phase, base + 5);
+        peer_ok = active_byte(*target, recycled_byte) && !write_private_byte() && peer_ok;
+        peer_ok = root.restore() && peer_ok;
+        __atomic_store_n(&arrived, base + milestones, __ATOMIC_RELEASE);
+      }
+      wait_for_phase(phase, base + milestones);
+      base += milestones;
     }
     return peer_ok;
   }
 
   void unmap_peer() {
-    using Scheduler = process::CfsScheduler;
-    shared_ptr<process::AddressSpace> saved;
-    const bool interrupts = arch::interrupts_enabled();
-    u8 byte = 0;
-    if (active_fork) {
-      arch::disable_interrupts();
-      saved = Scheduler::active_address_space();
-      smp_require(saved);
-      Scheduler::use_address_space(target);
-      peer_ok = tlb_active(*target) && tlb_read(byte, address) && byte == resident_byte && peer_ok;
-    }
-    {
-      auto transaction = target->lock_vm();
-      const auto *pte = Tables::get_user_pte(target->pgd_phys, address);
-      peer_page = pte && pte->is_valid() ? pte->get_phys_addr() : 0;
-      Tables::unmap_user_page(target->pgd_phys, address);
-      peer_ok = target->remove_vma(address, address + page_size) && peer_page != 0 && peer_ok;
-    }
-    if (active_fork) {
-      peer_ok = tlb_active(*target) && !tlb_read(byte, address) && peer_ok;
-      Scheduler::use_address_space(moss::move(saved));
-      if (interrupts) {
-        arch::enable_interrupts();
-      }
-    }
+    auto transaction = target->lock_vm();
+    const auto *pte = Tables::get_user_pte(target->pgd_phys, address);
+    peer_page = pte && pte->is_valid() ? pte->get_phys_addr() : 0;
+    Tables::unmap_user_page(target->pgd_phys, address);
+    peer_ok = target->remove_vma(address, address + page_size) && peer_page != 0 && peer_ok;
   }
 
   void owner() {
     for (u32 round = 0; round < scenarios; ++round) {
-      wait_for_phase(arrived, round * milestones + 1);
-      round_base = round * milestones;
-      cow_oom = round == 6;
+      wait_for_phase(arrived, round_base + 1);
+      active_cow = round == 7;
+      cow_oom = round == 6 || active_cow;
       demand = round != 0 && !cow_oom;
       unmap = round == 2;
       fork = round == 3;
@@ -160,9 +211,49 @@ struct FaultTransactions {
         end_case();
         start_case(cases[round]);
       }
-      owner_round();
-      __atomic_store_n(&phase, round_base + 3, __ATOMIC_RELEASE);
+      if (round == 8) {
+        shrink_fault();
+      } else {
+        owner_round();
+      }
+      __atomic_store_n(&phase, round_base + milestones, __ATOMIC_RELEASE);
+      round_base += milestones;
     }
+  }
+
+  void shrink_fault() {
+    const auto heap = mm::RuntimeHeapAllocator::get_heap_stats().allocated_bytes;
+    const auto pages = Pfa::get_memory_stats().free_pages;
+    auto space = process::user_space::create_user_address_space();
+    file = mm::SharedPages::create(1, &resident_byte);
+    smp_require(space && file && file->page(0));
+    target = moss::move(*space);
+    constexpr u32 flags = process::vma_flags::READ | process::vma_flags::FILE_MAPPING;
+    smp_require(target->add_vma(address, address + page_size, flags, process::VmaType::MMAP, nullptr, 0, 0, file));
+    original = *file->page(0);
+    owner_page = 0;
+    bool past_eof = false;
+    const bool resolved = target->resolve_fault(address, mm::UserFaultAccess::Read, false, nullptr, &past_eof);
+    __atomic_store_n(&phase, round_base + 2, __ATOMIC_RELEASE);
+    wait_for_phase(arrived, round_base + 3);
+    ut::expect(peer_ok && affinity_valid() && snapshots == 1 && contentions == 1);
+    ut::expect(!resolved && past_eof && owner_page == 0);
+    const auto *pte = Tables::get_user_pte(target->pgd_phys, address);
+    ut::expect((!pte || !pte->is_valid()) && !file->page(0) && Pfa::page_ref_get(original) == 0);
+
+    // Disarm the hooks before faulting the same VMA back in. The allocator may reuse the frame.
+    auto view = moss::move(target);
+    smp_require(file->grow(1, [](const mm::SharedPages &) { return usize{1}; }));
+    const auto frame = file->page(0);
+    smp_require(frame && view->resolve_fault(address, mm::UserFaultAccess::Read, false, nullptr, &past_eof));
+    pte = Tables::get_user_pte(view->pgd_phys, address);
+    ut::expect(!past_eof && pte && pte->is_valid() && pte->is_shared() && pte->get_phys_addr() == *frame);
+    ut::expect(Pfa::page_ref_get(*frame) == 2 && *reinterpret_cast<const u8 *>(phys_to_virt(*frame)) == 0);
+    view.reset();
+    ut::expect(Pfa::page_ref_get(*frame) == 1);
+    file.reset();
+    ut::expect(Pfa::page_ref_get(*frame) == 0 && Pfa::get_memory_stats().free_pages == pages);
+    ut::expect(mm::RuntimeHeapAllocator::get_heap_stats().allocated_bytes == heap);
   }
 
   void owner_round() {
@@ -203,18 +294,37 @@ struct FaultTransactions {
     // empty target and a separate resident zero-page content oracle in source.
     smp_require(Pfa::page_ref_get(original) == (demand ? 1U : 2U));
     PagePressure pressure;
+    RootSwitch root;
     if (cow_oom) {
-      const auto *pte = Tables::get_user_pte(target->pgd_phys, address);
-      smp_require(pte && pte->is_cow() && !pte->is_writable());
-      const auto before = pte->raw;
+      const auto cow_leaf = [&](const process::AddressSpace &space) {
+        const auto *pte = Tables::get_user_pte(space.pgd_phys, address);
+        smp_require(pte && pte->is_valid() && pte->get_phys_addr() == original && pte->is_cow() && !pte->is_writable());
+        return pte->raw;
+      };
+      const auto source_before = cow_leaf(*source);
+      if (active_cow) {
+        // Retain the leaf table: pruning would free extra frames and mask a missed VA invalidation.
+        smp_require(target->add_vma(address + page_size, address + 2 * page_size, flags));
+        smp_require(target->resolve_fault(address + page_size, mm::UserFaultAccess::Read, false));
+      }
       smp_require(pressure.acquire(1));
+      if (active_cow) {
+        root.install(target);
+        smp_require(active_byte(*target, resident_byte));
+      }
+      const auto before = cow_leaf(*target);
       const bool failed = !target->resolve_fault(address, mm::UserFaultAccess::Write, true);
       __atomic_store_n(&phase, round_base + 2, __ATOMIC_RELEASE);
       wait_for_phase(arrived, round_base + 3);
       ut::expect(failed && peer_ok && snapshots == 2 && contentions == 1);
-      ut::expect(pte->raw == before && Pfa::page_ref_get(original) == 2 &&
-                 memory_hash(phys_to_virt(original), page_size) == contents && Pfa::get_memory_stats().free_pages == 0);
+      smp_require(cow_leaf(*target) == before && cow_leaf(*source) == source_before &&
+                  Pfa::page_ref_get(original) == 2);
+      ut::expect(memory_hash(phys_to_virt(original), page_size) == contents && Pfa::get_memory_stats().free_pages == 0);
+      if (active_cow) {
+        ut::expect(active_byte(*target, resident_byte));
+      }
       pressure.give_one();
+      smp_require(Pfa::get_memory_stats().free_pages == 1);
       snapshots = 0;
       contentions = 0;
       round_base += milestones;
@@ -260,10 +370,13 @@ struct FaultTransactions {
     ut::expect(owner_page != 0 && owner_page == peer_page && owner_page != original);
     if (cow_oom) {
       ut::expect(Pfa::get_memory_stats().free_pages == 0);
-      pressure.release();
+      if (!active_cow) {
+        pressure.release();
+      }
     }
     const auto old_refs = Pfa::page_ref_get(original);
-    const bool ownership = old_refs == 1 && peer_page != 0 && Pfa::page_ref_get(peer_page) == 1;
+    const bool ownership =
+        old_refs == 1 && peer_page != 0 && peer_page != original && Pfa::page_ref_get(peer_page) == 1;
     if (!ut::expect(ownership)) {
       // A red run may already have freed a frame still mapped by source. Do
       // not dereference it or run destructors that would release it twice.
@@ -282,6 +395,13 @@ struct FaultTransactions {
     // A resident retry must neither refill modified bytes nor relax protection.
     auto *private_bytes = reinterpret_cast<u8 *>(phys_to_virt(peer_page));
     private_bytes[0] ^= 0xff; // Flip every bit of one byte to distinguish a refill.
+    if (active_cow) {
+      // Both copies initially match. Publish the changed byte before either CPU reloads its root.
+      __atomic_store_n(&phase, round_base + 3, __ATOMIC_RELEASE);
+      ut::expect(active_byte(*target, private_byte));
+      wait_for_phase(arrived, round_base + 4);
+      ut::expect(peer_ok);
+    }
     const auto modified = memory_hash(phys_to_virt(peer_page), page_size);
     ut::expect(target->resolve_fault(address, mm::UserFaultAccess::Read, false));
     ut::expect(memory_hash(phys_to_virt(peer_page), page_size) == modified);
@@ -289,10 +409,51 @@ struct FaultTransactions {
     if (!demand) {
       ut::expect(!source->resolve_fault(address, mm::UserFaultAccess::Write, false));
     }
+    if (active_cow) {
+      reuse_private_page();
+      Scheduler::use_address_space(source);
+      ut::expect(active_byte(*source, resident_byte) && memory_hash(phys_to_virt(original), page_size) == contents);
+      ut::expect(root.restore());
+      pressure.release();
+    }
     target.reset();
+    if (active_cow) {
+      ut::expect(Pfa::page_ref_get(peer_page) == 0 && Pfa::page_ref_get(original) == 1);
+    }
     source.reset();
+    if (active_cow) {
+      ut::expect(Pfa::page_ref_get(original) == 0);
+    }
     ut::expect(Pfa::get_memory_stats().free_pages == pages);
     ut::expect(mm::RuntimeHeapAllocator::get_heap_stats().allocated_bytes == heap);
+  }
+
+  void reuse_private_page() {
+    // Prime a writable translation after the resident retry's own invalidation. CPU 1 revokes it.
+    smp_require(tlb_active(*target) && write_private_byte());
+    __atomic_store_n(&phase, round_base + 4, __ATOMIC_RELEASE);
+    wait_for_phase(arrived, round_base + 5);
+    const auto *leaf = Tables::get_user_pte(target->pgd_phys, address);
+    smp_require(peer_ok && leaf && leaf->raw == 0 && !target->find_vma(address));
+    smp_require(Pfa::page_ref_get(peer_page) == 0 && Pfa::get_memory_stats().free_pages == 1);
+    auto recycled = mm::allocate_pages(0);
+    smp_require(recycled && *recycled == peer_page && Pfa::page_ref_get(*recycled) == 1);
+    auto *bytes = reinterpret_cast<u8 *>(phys_to_virt(*recycled));
+    moss::memset(bytes, recycled_byte, page_size);
+    // Probe the hole before remapping can issue another invalidation, while we own the recycled frame.
+    u8 byte = 0;
+    ut::expect(tlb_active(*target) && !tlb_read(byte, address) && !write_private_byte());
+    ut::expect(*bytes == recycled_byte);
+    {
+      auto transaction = target->lock_vm();
+      smp_require(target->add_vma(address, address + page_size, process::vma_flags::READ));
+      smp_require(Tables::map_user_page(target->pgd_phys, address, *recycled, mm::page_perms::USER_RO));
+    }
+    ut::expect(active_byte(*target, recycled_byte) && !write_private_byte());
+    __atomic_store_n(&phase, round_base + 5, __ATOMIC_RELEASE);
+    wait_for_phase(arrived, round_base + milestones);
+    ut::expect(peer_ok && *bytes == recycled_byte && leaf->is_valid() && leaf->get_phys_addr() == *recycled &&
+               !leaf->is_cow() && !leaf->is_writable() && Pfa::page_ref_get(*recycled) == 1);
   }
 
   void fork_unmap_round() {

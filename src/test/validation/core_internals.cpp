@@ -16,6 +16,7 @@ import moss.result;
 import moss.initramfs;
 import moss.hal.timer;
 import moss.hal.uart;
+import moss.drivers.console;
 
 #include "framework/ut_kernel.hpp"
 #include "validation/core_cases.hpp"
@@ -1584,6 +1585,20 @@ void initramfs_edges() {
 }
 
 void uart_formatting() {
+  const bool irqs = arch::interrupts_enabled();
+  ut::expect(!moss::abi::bridge::console_rx_ready());
+  ut::expect(arch::interrupts_enabled() == irqs);
+
+  // Probe a queued NUL twice without injecting input into the live console.
+  drivers::console::RxRing ring;
+  ut::expect(ring.put(0) && !ring.empty());
+  ut::expect(!ring.empty());
+  ut::expect(ring.get() == 0 && ring.empty());
+  ut::expect(ring.put(0) && ring.put(0xFF));
+  ring.clear();
+  ut::expect(ring.empty() && ring.get() == -1);
+  ut::expect(ring.put('x') && ring.get() == 'x' && ring.empty());
+
   const bool valid = platform::hardware.uart.valid;
   platform::hardware.uart.valid = false;
   hal::uart::puts(nullptr);
@@ -1599,6 +1614,7 @@ void uart_formatting() {
   hal::uart::put_dec(~u64{0});
   hal::uart::log("value=", 0x1234);
   hal::uart::enable_rx();
+  ut::expect(!hal::uart::rx_ready());
   ut::expect(hal::uart::getc() == -1);
   platform::hardware.uart.valid = valid;
   ut::expect(true);

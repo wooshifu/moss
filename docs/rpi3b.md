@@ -115,15 +115,28 @@ not performance budgets. Reset and attach again before the next suite.
 
 Choose one suite per boot with `--workload` (for example, `--workload mm.concurrent`).
 
-- Kernel suites include `mm`, `mm.concurrent`, `mm.permissions`, `mm.transactions`,
-  `scheduler`, `storage` and `vfs`.
-- Userspace suites include `users`, `users.busybox`, `users.exec`, `users.frame`, `users.ipc`,
-  `users.libc`, `users.sysinfo`, `users.timers`, `users.uaccess` and `users.vm`.
+- Kernel suites include `containers`, `containers.smp`, `drivers`, `fdt`, `heap`, `interrupts.smp`,
+  `mm`, `mm.concurrent`, `mm.lifetime`, `mm.permissions`, `mm.tlb_broadcast`, `mm.transactions`,
+  `mm.uaccess`, `process`, `resources`, `scheduler`, `scheduler.smp`, `storage`, `timers`, `vfs` and `vfs.smp`.
+- Userspace suites include `users`, `users.busybox`, `users.console_irq`, `users.exec`, `users.frame`,
+  `users.ipc`, `users.libc`, `users.lifecycle`, `users.signals`, `users.sysinfo`, `users.timers`,
+  `users.uaccess` and `users.vm`.
 
 `storage` exercises SDHOST with simulated registers and performs no card I/O.
 `storage.virtio` requires QEMU's `virt` machine.
-Suites requiring serial input injection, lifecycle release or benchmark
-calibration remain unsupported.
+
+For `users.signals` and `users.console_irq`, let the runner drive the UART.
+It records successful writes in `serial_inputs`. The signal suite consumes
+`kk` at the partial-read case start, `r` for restart, one `z` at each flush
+and `ab` for the two readers. It then consumes `61 04 04 62 0a 04` (hex) for the
+[EOF case](adr/0068-handle-canonical-console-eof.md) and `15 62 61 64 15 6f 6b 0a 15` for
+[Ctrl-U](adr/0069-discard-canonical-input-with-ctrl-u.md). The IRQ suite requests `r` twice. The guest
+allows one second for each flush request. A delayed reply can fail the case
+before the host watchdog fires.
+
+`users.lifecycle` runs 1,000 cycles. The report retains the baseline and ten
+checkpoints with all eleven resource counters. Stability runs requiring a host
+release and benchmarks requiring calibration remain unsupported.
 
 Check the final case and suite completion in `validation-result.json`.
 Neither QEMU `--machine raspi3b` nor shell `--check` establishes a physical suite pass.

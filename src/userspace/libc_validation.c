@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <limits.h>
+#include <poll.h>
 #include <sched.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -12,10 +13,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/sysinfo.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 #define MOSS_SYSCALL_RAW_ONLY
@@ -23,8 +27,8 @@
 #include <moss/monitor.h>
 
 // Fixture exit protocol: 37 reports a completed runtime/permission worker;
-// 39 proves a selected exec continuation ran. Other nonzero returns identify
-// failed checks (some add a subsystem base) and must match validation.c.
+// 39 proves a selected exec continuation ran. The signal suite expects 42 from pause.
+// Other nonzero returns identify failed checks and must match validation.c.
 // Patterns 0xa5/0x5a and distinct TLS sentinels reveal unchanged, zeroed or
 // aliased storage. Page fixtures use the kernel's 4096-byte granule.
 extern char **environ;
@@ -616,21 +620,147 @@ static int filesystem_permissions_runtime(void) {
   return 37;
 }
 
+static int terminal_mode_matches(int fd, const struct termios *expected) {
+  struct termios actual;
+  return !tcgetattr(fd, &actual) && actual.c_iflag == expected->c_iflag && actual.c_oflag == expected->c_oflag &&
+         actual.c_cflag == expected->c_cflag && actual.c_lflag == expected->c_lflag &&
+         !memcmp(actual.c_cc, expected->c_cc, sizeof(actual.c_cc));
+}
+
+static int terminal_flush_fails(int fd, int selector, int expected) {
+  errno = 0;
+  return tcflush(fd, selector) == -1 && errno == expected;
+}
+
+static const int terminal_actions[] = {TCSANOW, TCSADRAIN, TCSAFLUSH};
+
+static int terminal_modes(int input, int console, int duplicate, const struct termios *original) {
+  struct termios mode = *original;
+  mode.c_lflag = ICANON;
+  if (tcsetattr(console, TCSANOW, &mode) || !terminal_mode_matches(duplicate, &mode) ||
+      !terminal_mode_matches(input, &mode)) {
+    return 13;
+  }
+  mode.c_lflag = 0;
+  if (tcsetattr(duplicate, TCSANOW, &mode) || !terminal_mode_matches(console, &mode) ||
+      !terminal_mode_matches(input, &mode)) {
+    return 13;
+  }
+  if (tcflush(input, TCIFLUSH) || !terminal_mode_matches(duplicate, &mode)) {
+    return 12;
+  }
+  if (!terminal_flush_fails(console, TCOFLUSH, ENOTSUP) || !terminal_flush_fails(console, TCIOFLUSH, ENOTSUP) ||
+      !terminal_flush_fails(input, -1, EINVAL) || !terminal_mode_matches(input, &mode)) {
+    return 14;
+  }
+  if (tcdrain(console) || !terminal_mode_matches(input, &mode)) {
+    return 12;
+  }
+  // Both deferred changes flip all three flags between nondefault modes.
+  struct termios drained = *original;
+  drained.c_iflag = 0;
+  if (tcsetattr(console, TCSADRAIN, &drained) || !terminal_mode_matches(duplicate, &drained) ||
+      !terminal_mode_matches(input, &drained)) {
+    return 13;
+  }
+  if (tcsetattr(duplicate, TCSAFLUSH, &mode) || !terminal_mode_matches(console, &mode) ||
+      !terminal_mode_matches(input, &mode)) {
+    return 13;
+  }
+  mode.c_iflag = 0;
+  if (tcsetattr(input, TCSANOW, &mode) || !terminal_mode_matches(duplicate, &mode)) {
+    return 13;
+  }
+
+  // Each rejected request also tries to re-enable all three flags, exposing partial updates.
+  errno = 0;
+  if (tcsetattr(console, -1, original) != -1 || errno != EINVAL || !terminal_mode_matches(input, &mode)) {
+    return 14;
+  }
+  struct termios invalid[] = {*original, *original, *original, *original, *original, *original, *original, *original};
+  invalid[0].c_iflag |= IXON;
+  invalid[1].c_oflag = OPOST;
+  invalid[2].c_cflag = CS7;
+  invalid[3].c_lflag |= ISIG;
+  invalid[4].c_cc[VMIN] = 0;
+  invalid[5].c_cc[VTIME] = 1;
+  invalid[6].c_cc[VEOF] = 0;
+  invalid[7].c_cc[VKILL] = 0;
+  for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+    for (size_t j = 0; j < sizeof(terminal_actions) / sizeof(terminal_actions[0]); ++j) {
+      errno = 0;
+      if (tcsetattr(console, terminal_actions[j], &invalid[i]) != -1 || errno != EINVAL ||
+          !terminal_mode_matches(input, &mode)) {
+        return 14;
+      }
+    }
+  }
+  return 0;
+}
+
+static int terminal_fd_fails(int fd, int expected, const struct termios *valid) {
+  struct termios mode;
+  errno = 0;
+  if (isatty(fd) || errno != expected) {
+    return 0;
+  }
+  errno = 0;
+  if (tcgetattr(fd, &mode) != -1 || errno != expected) {
+    return 0;
+  }
+  for (size_t i = 0; i < sizeof(terminal_actions) / sizeof(terminal_actions[0]); ++i) {
+    errno = 0;
+    if (tcsetattr(fd, terminal_actions[i], valid) != -1 || errno != expected) {
+      return 0;
+    }
+  }
+  errno = 0;
+  return tcdrain(fd) == -1 && errno == expected && terminal_flush_fails(fd, TCIFLUSH, expected);
+}
+
 static int terminal_runtime(void) {
   int input = open("/dev/console", O_RDONLY | O_NONBLOCK);
+  if (input < 0) {
+    return 12;
+  }
   char byte;
-  if (input < 0 || read(input, &byte, 1) != -1 || errno != EAGAIN || close(input)) {
+  if (read(input, &byte, 1) != -1 || errno != EAGAIN) {
+    close(input);
     return 12;
   }
   int console = open("/dev/console", O_WRONLY);
   if (console < 0) {
+    close(input);
     return 1;
   }
   // Choose a high valid fd (200 < native MAX_FDS 256) to exercise descriptor
   // identity separately from stdio and the just-opened console slot.
   int duplicate = fcntl(console, F_DUPFD, 200);
-  if (duplicate < 200 || close(console) || isatty(duplicate) != 1) {
-    return 2;
+  int error = 0;
+  struct termios original;
+  if (duplicate < 200) {
+    error = 2;
+  } else if (tcgetattr(input, &original) || original.c_iflag != ICRNL || original.c_oflag || original.c_cflag != CS8 ||
+             original.c_lflag != (ECHO | ICANON) || original.c_cc[VMIN] != 1 || original.c_cc[VTIME] != 0 ||
+             original.c_cc[VEOF] != 4 || original.c_cc[VKILL] != 0x15) {
+    error = 13;
+  } else {
+    error = terminal_modes(input, console, duplicate, &original);
+    if ((tcsetattr(console, TCSANOW, &original) || !terminal_mode_matches(input, &original)) && !error) {
+      error = 15;
+    }
+  }
+  if (close(input) && !error) {
+    error = 12;
+  }
+  if (close(console) && !error) {
+    error = 2;
+  }
+  if (error || isatty(duplicate) != 1) {
+    if (duplicate >= 0) {
+      close(duplicate);
+    }
+    return error ? error : 2;
   }
   // Native commands are 32-bit, descriptors remain full-width, and this
   // query takes no payload. Rejected requests must leave the stream usable.
@@ -638,14 +768,19 @@ static int terminal_runtime(void) {
       syscall3(SYS_IOCTL, duplicate, (1L << 32) | MOSS_IOCTL_ISATTY, 0) != -EINVAL ||
       syscall3(SYS_IOCTL, duplicate, -1, 0) != -EINVAL || syscall3(SYS_IOCTL, duplicate, 0, 0) != -ENOTTY ||
       syscall3(SYS_IOCTL, duplicate, MOSS_IOCTL_ISATTY, 1) != -EINVAL || isatty(duplicate) != 1) {
+    close(duplicate);
     return 11;
   }
   FILE *stream = fdopen(duplicate, "w");
-  if (!stream || fputs("mlibc terminal ok\n", stream) == EOF || fflush(stream) || fclose(stream)) {
+  if (!stream) {
+    close(duplicate);
     return 3;
   }
-  errno = 0;
-  if (isatty(duplicate) || errno != EBADF) {
+  int failed = fputs("mlibc terminal ok\n", stream) == EOF || fflush(stream) || tcdrain(duplicate);
+  if (fclose(stream) || failed) {
+    return 3;
+  }
+  if (!terminal_fd_fails(duplicate, EBADF, &original)) {
     return 4;
   }
   const char *paths[] = {"/fixture.bin", "/dev/null", "/dev/zero"};
@@ -654,12 +789,17 @@ static int terminal_runtime(void) {
     if (fd < 0) {
       return 5;
     }
-    errno = 0;
-    if (isatty(fd) || errno != ENOTTY) {
+    if (!terminal_fd_fails(fd, ENOTTY, &original)) {
+      close(fd);
       return 6;
     }
     stream = fdopen(fd, "r");
-    if (!stream || fflush(stream) || fclose(stream)) {
+    if (!stream) {
+      close(fd);
+      return 7;
+    }
+    failed = fflush(stream);
+    if (fclose(stream) || failed) {
       return 7;
     }
   }
@@ -668,13 +808,15 @@ static int terminal_runtime(void) {
     return 8;
   }
   for (int i = 0; i < 2; ++i) {
-    errno = 0;
-    if (isatty(fds[i]) || errno != ENOTTY || close(fds[i])) {
-      return 9;
+    failed = !terminal_fd_fails(fds[i], ENOTTY, &original);
+    if (close(fds[i]) || failed) {
+      error = 9;
     }
   }
-  errno = 0;
-  return isatty(-1) == 0 && errno == EBADF ? 0 : 10;
+  if (!terminal_fd_fails(-1, EBADF, &original) && !error) {
+    error = 10;
+  }
+  return error;
 }
 
 static int access_runtime(void) {
@@ -1049,7 +1191,8 @@ static int pipe_runtime(void) {
   input = pipe_result.fds[0];
   output = pipe_result.fds[1];
   if (fcntl(input, F_GETFL) != (O_RDONLY | O_NONBLOCK) || fcntl(output, F_GETFL) != (O_WRONLY | O_NONBLOCK) ||
-      read(input, &byte, 1) != -1 || errno != EAGAIN) {
+      pread(input, &byte, 1, 0) != -1 || errno != ESPIPE || read(input, &byte, 1) != -1 || errno != EAGAIN ||
+      pwrite(output, "x", 1, 0) != -1 || errno != ESPIPE) {
     return 0;
   }
   pid_t child = fork();
@@ -1062,6 +1205,257 @@ static int pipe_runtime(void) {
   int status = -1;
   return child > 0 && waitpid(child, &status, 0) == child && status == 0 && fcntl(input, F_GETFD) == FD_CLOEXEC &&
          fcntl(input, F_GETFL) == O_RDONLY && !close(output) && !read(input, &byte, 1) && !close(input);
+}
+
+static int poll_mask_matches(const sigset_t *expected) {
+  sigset_t current;
+  return !sigprocmask(SIG_SETMASK, NULL, &current) && !memcmp(&current, expected, sizeof(current));
+}
+
+static int masked_poll_runtime(int file) {
+  struct sigaction action = {.sa_handler = handle_usr1}, previous;
+  sigset_t original, blocked, temporary;
+  // Only the temporary mask supplies SIGUSR2 to handle_usr1.
+  if (sigemptyset(&blocked) || sigaddset(&blocked, SIGUSR1) || sigemptyset(&temporary) ||
+      sigaddset(&temporary, SIGUSR2) || sigemptyset(&action.sa_mask) || sigaction(SIGUSR1, &action, &previous)) {
+    return 31;
+  }
+  int error = 0;
+  if (sigprocmask(SIG_SETMASK, &blocked, &original)) {
+    error = 31;
+  } else {
+    const struct timespec timeout = {.tv_nsec = 2000000};
+    struct pollfd entry = {file, POLLIN | POLLOUT, -1};
+    fd_set reads, writes, exceptions;
+    FD_ZERO(&reads);
+    FD_SET(file, &reads);
+    writes = exceptions = reads;
+    // One ready poll record corresponds to two ready bits across the descriptor sets.
+    if (ppoll(&entry, 1, &timeout, &temporary) != 1 || entry.revents != (POLLIN | POLLOUT) ||
+        !poll_mask_matches(&blocked)) {
+      error = 32;
+    } else if (ppoll(NULL, 0, &timeout, &temporary) || !poll_mask_matches(&blocked)) {
+      error = 33;
+    } else if (pselect(file + 1, &reads, &writes, &exceptions, &timeout, &temporary) != 2 || !FD_ISSET(file, &reads) ||
+               !FD_ISSET(file, &writes) || FD_ISSET(file, &exceptions) || !poll_mask_matches(&blocked)) {
+      error = 34;
+    } else {
+      FD_SET(file, &exceptions);
+      if (pselect(file + 1, NULL, NULL, &exceptions, &timeout, &temporary) || FD_ISSET(file, &exceptions) ||
+          !poll_mask_matches(&blocked)) {
+        error = 35;
+      }
+    }
+
+    // Queue the signal before each wait. The deadline only bounds a missed interruption.
+    const struct timespec limit = {.tv_sec = 1};
+    for (int test = 0; !error && test < 2; ++test) {
+      delivered = 0;
+      if (raise(SIGUSR1) || delivered) {
+        error = 36;
+        break;
+      }
+      errno = 0;
+      int result = test ? pselect(0, NULL, NULL, NULL, &limit, &temporary) : ppoll(NULL, 0, &limit, &temporary);
+      if (result != -1 || errno != EINTR || !delivered || !poll_mask_matches(&blocked)) {
+        error = 37 + test;
+      }
+    }
+    if (!error) {
+      action.sa_flags = SA_RESTART;
+      delivered = 0;
+      sigset_t pending = {0}, repeated = {0};
+      if (sigaction(SIGUSR1, &action, NULL) || raise(SIGUSR1) || delivered) {
+        error = 36;
+      } else if (sigpending(&pending) || memcmp(&pending, &blocked, sizeof(pending)) || sigpending(&repeated) ||
+                 memcmp(&repeated, &blocked, sizeof(repeated)) || delivered || !poll_mask_matches(&blocked)) {
+        error = 28;
+      } else {
+        // sigsuspend has no timeout, so both queries must confirm SIGUSR1 is pending first.
+        errno = 0;
+        if (sigsuspend(&temporary) != -1 || errno != EINTR || !delivered || !poll_mask_matches(&blocked) ||
+            sigpending(&pending) || sigisemptyset(&pending) != 1) {
+          error = 29;
+        }
+      }
+    }
+    if (sigprocmask(SIG_SETMASK, &original, NULL) && !error) {
+      error = 39;
+    }
+  }
+  if (sigaction(SIGUSR1, &previous, NULL) && !error) {
+    error = 39;
+  }
+  return error;
+}
+
+static int poll_runtime(void) {
+  enum { max_entries = 256, timeout_ms = 2 };
+  struct timespec before, after;
+  const struct timespec invalid = {.tv_nsec = 1000000000};
+  const struct timespec zero = {0};
+  errno = 0;
+  if (ppoll(NULL, 0, &zero, NULL) || ppoll(NULL, 0, &invalid, NULL) != -1 || errno != EINVAL) {
+    return 30;
+  }
+  errno = 0;
+  if (pselect(0, NULL, NULL, NULL, &invalid, NULL) != -1 || errno != EINVAL) {
+    return 30;
+  }
+  errno = 0;
+  if (select(-1, NULL, NULL, NULL, &(struct timeval){0}) != -1 || errno != EINVAL) {
+    return 30;
+  }
+  struct pollfd ignored = {-2, POLLIN, -1};
+  if (poll(NULL, 0, 0) || poll(&ignored, 1, timeout_ms) || ignored.revents || clock_gettime(CLOCK_MONOTONIC, &before) ||
+      poll(NULL, 0, timeout_ms) || clock_gettime(CLOCK_MONOTONIC, &after)) {
+    return 1;
+  }
+  // Scheduling can delay the return arbitrarily after the deadline.
+  if ((after.tv_sec - before.tv_sec) * 1000000000L + after.tv_nsec - before.tv_nsec < timeout_ms * 1000000L) {
+    return 2;
+  }
+
+  const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+  struct pollfd *entries = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (entries == MAP_FAILED) {
+    return 3;
+  }
+  // One page fits the ADR-0060 limit plus a guard entry. Only the last in-range fd is nonnegative.
+  memset(entries, -1, page);
+  entries[0] = (struct pollfd){-2, POLLIN, -1};
+  entries[max_entries - 1] = (struct pollfd){INT_MAX, 0, -1};
+  errno = 0;
+  int error = 0;
+  if (poll(NULL, 1, 0) != -1 || errno != EFAULT || poll(entries, max_entries + 1, 0) != -1 || errno != EINVAL) {
+    error = 4;
+  } else if (poll(entries, max_entries, 0) != 1 || entries[0].fd != -2 || entries[0].events != POLLIN ||
+             entries[0].revents || entries[max_entries - 1].revents != POLLNVAL || entries[max_entries].revents != -1) {
+    error = 5;
+  } else {
+    entries[max_entries - 1].revents = 0;
+    errno = 0;
+    if (mprotect(entries, page, PROT_READ)) {
+      error = 6;
+    } else if (poll(&entries[max_entries - 1], 1, 0) != -1 || errno != EFAULT) {
+      error = 7;
+    }
+  }
+  if (munmap(entries, page) || error) {
+    return error ? error : 8;
+  }
+
+  int file = open("/libc-poll", O_CREAT | O_EXCL | O_RDWR, 0600);
+  if (file < 0) {
+    return 9;
+  }
+  const short both = POLLIN | POLLOUT;
+  const short normal = POLLRDNORM | POLLWRNORM;
+  struct pollfd files[] = {
+      {file, POLLIN, -1}, {file, POLLOUT, -1}, {file, both, -1}, {file, normal, -1}, {file, POLLPRI, -1}};
+  char byte;
+  if (write(file, "f", 1) != 1 || lseek(file, 0, SEEK_SET) || poll(files, 5, 0) != 4 || files[0].revents != POLLIN ||
+      files[1].revents != POLLOUT || files[2].revents != both || files[3].revents != normal || files[4].revents ||
+      files[4].fd != file || files[4].events != POLLPRI || read(file, &byte, 1) != 1 || byte != 'f') {
+    error = 10;
+  } else {
+    error = masked_poll_runtime(file);
+  }
+  int cleanup = close(file);
+  cleanup |= unlink("/libc-poll");
+  if (cleanup || error) {
+    return error ? error : 11;
+  }
+
+  int pair[2];
+  if (pipe2(pair, O_NONBLOCK)) {
+    return 12;
+  }
+  struct pollfd ends[] = {{pair[0], both, -1}, {pair[0], 0, -1}, {pair[1], both, -1}};
+  const int nfds = (pair[0] > pair[1] ? pair[0] : pair[1]) + 1;
+  fd_set reads, writes;
+  FD_ZERO(&reads);
+  FD_ZERO(&writes);
+  FD_SET(pair[0], &reads);
+  FD_SET(pair[1], &writes);
+  if (poll(ends, 1, 0) || ends[0].revents || poll(ends, 3, 0) != 1 || ends[0].revents || ends[1].revents ||
+      ends[2].revents != POLLOUT) {
+    error = 13;
+  } else if (write(pair[1], "p", 1) != 1 || poll(ends, 2, 0) != 1 || ends[0].revents != POLLIN || ends[1].revents) {
+    error = 14;
+  } else if (select(nfds, &reads, &writes, NULL, &(struct timeval){0}) != 2 || !FD_ISSET(pair[0], &reads) ||
+             !FD_ISSET(pair[1], &writes)) {
+    error = 22;
+  }
+  cleanup = close(pair[1]);
+  if (!error && (poll(ends, 3, 0) != 3 || ends[0].revents != (POLLIN | POLLHUP) || ends[1].revents != POLLHUP ||
+                 ends[2].revents != POLLNVAL)) {
+    error = 15;
+  }
+  if (!error && (read(pair[0], &byte, 1) != 1 || byte != 'p' || poll(ends, 1, 0) != 1 || ends[0].revents != POLLHUP ||
+                 read(pair[0], &byte, 1) != 0)) {
+    error = 16;
+  }
+  struct pollfd closed[] = {{pair[0], POLLIN, -1}, {pair[1], POLLOUT, -1}};
+  // EOF belongs to the read set. An exception-only wait still owes its timeout.
+  fd_set exceptional;
+  FD_ZERO(&exceptional);
+  FD_SET(pair[0], &exceptional);
+  const struct timespec brief = {.tv_nsec = 2000000};
+  if (!error && (clock_gettime(CLOCK_MONOTONIC, &before) || pselect(nfds, NULL, NULL, &exceptional, &brief, NULL) ||
+                 FD_ISSET(pair[0], &exceptional) || clock_gettime(CLOCK_MONOTONIC, &after) ||
+                 (after.tv_sec - before.tv_sec) * 1000000000L + after.tv_nsec - before.tv_nsec < brief.tv_nsec)) {
+    error = 40;
+  }
+  if (!error && (ppoll(closed, 2, &zero, NULL) != 2 || closed[0].revents != POLLHUP || closed[1].revents != POLLNVAL)) {
+    error = 23;
+  }
+  if (!error && (pselect(nfds, &reads, NULL, NULL, &zero, NULL) != 1 || !FD_ISSET(pair[0], &reads))) {
+    error = 24;
+  }
+  // The invalid writer takes precedence over readable EOF and leaves both sets intact.
+  if (!error && (select(nfds, &reads, &writes, NULL, &(struct timeval){0}) != -1 || errno != EBADF ||
+                 !FD_ISSET(pair[0], &reads) || !FD_ISSET(pair[1], &writes))) {
+    error = 25;
+  }
+  FD_SET(FD_SETSIZE - 1, &reads);
+  errno = 0;
+  if (!error && (pselect(FD_SETSIZE, &reads, NULL, NULL, &zero, NULL) != -1 || errno != EBADF ||
+                 !FD_ISSET(pair[0], &reads) || !FD_ISSET(FD_SETSIZE - 1, &reads))) {
+    error = 26;
+  }
+  cleanup |= close(pair[0]);
+  if (cleanup || error) {
+    return error ? error : 17;
+  }
+
+  if (pipe2(pair, O_NONBLOCK)) {
+    return 18;
+  }
+  // A single atomic write fills the Moss pipe without a retry loop.
+  static const char full[PIPE_BUF] = {0};
+  struct pollfd writers[] = {{pair[1], POLLOUT, -1}, {pair[1], 0, -1}};
+  if (write(pair[1], full, sizeof(full)) != sizeof(full) || poll(writers, 2, 0) || writers[0].revents ||
+      writers[1].revents) {
+    error = 19;
+  }
+  cleanup = close(pair[0]);
+  if (!error && (poll(writers, 2, 0) != 2 || writers[0].revents != POLLERR || writers[1].revents != POLLERR)) {
+    error = 20;
+  }
+  // A failed write is immediately actionable. POLLERR does not imply exceptional data.
+  FD_ZERO(&writes);
+  FD_SET(pair[1], &writes);
+  exceptional = writes;
+  if (!error && (pselect(pair[1] + 1, NULL, &writes, &exceptional, &zero, NULL) != 1 || !FD_ISSET(pair[1], &writes) ||
+                 FD_ISSET(pair[1], &exceptional))) {
+    error = 41;
+  }
+  cleanup |= close(pair[1]);
+  if (error) {
+    return error;
+  }
+  return cleanup ? 21 : 0;
 }
 
 static int closed_on_exec(int fd) {
@@ -1102,6 +1496,14 @@ static int descriptor_runtime(void) {
       fcntl(boundary_fd, F_SETFL, O_APPEND) || fcntl(boundary_fd, F_GETFL) != (O_RDWR | O_APPEND)) {
     return 14;
   }
+  // pwrite through the duplicate replaces the second byte. The next write must still append.
+  int alias = dup(boundary_fd);
+  char byte;
+  if (alias < 0 || pread(alias, &byte, 1, 1) != 1 || byte != 'd' || lseek(boundary_fd, 0, SEEK_CUR) != 0 ||
+      pwrite(alias, "D", 1, 1) != 1 || read(boundary_fd, &byte, 1) != 1 || byte != 'f' ||
+      lseek(alias, 0, SEEK_CUR) != 1 || close(alias)) {
+    return 27;
+  }
   if (write(boundary_fd, "!", 1) != 1 || fcntl(boundary_fd, F_SETFL, both) ||
       fcntl(boundary_fd, F_GETFL) != (O_RDWR | both) || fcntl(boundary_fd, F_SETFL, 0) ||
       fcntl(boundary_fd, F_GETFL) != O_RDWR) {
@@ -1109,7 +1511,7 @@ static int descriptor_runtime(void) {
   }
   char original[3];
   if (lseek(boundary_fd, 0, SEEK_SET) != 0 || read(boundary_fd, original, sizeof(original)) != sizeof(original) ||
-      memcmp(original, "fd!", sizeof(original)) || close(boundary_fd) || unlink("/descriptor-width")) {
+      memcmp(original, "fD!", sizeof(original)) || close(boundary_fd) || unlink("/descriptor-width")) {
     return 12;
   }
   const long ignored_modes[] = {-1, 1L << 32};
@@ -1355,6 +1757,13 @@ static int truncate_runtime(void) {
   // Both independent offsets lie beyond the shortened file.
   if (fd < 0 || reader < 0 || chdir(dir) || write(fd, "abcdef", 6) != 6 || lseek(reader, 4, SEEK_SET) != 4) {
     error = 2;
+  } else if (pread(reader, bytes, 2, 5) != 1 || bytes[0] != 'f' || pread(reader, bytes, 1, 6) != 0 ||
+             pread(reader, bytes, 1, 1L << 32) != 0 || pwrite(reader, "x", 1, 0) != -1 || errno != EBADF ||
+             lseek(reader, 0, SEEK_CUR) != 4) {
+    error = 9;
+  } else if (pread(fd, bytes, 1, -1) != -1 || errno != EINVAL || pwrite(fd, "x", 1, LONG_MAX) != -1 || errno != EFBIG ||
+             pwrite(fd, "x", 1, -1) != -1 || errno != EINVAL || lseek(fd, 0, SEEK_CUR) != 6) {
+    error = 10;
   } else if (truncate("data", 2) || fstat(fd, &st) || st.st_size != 2 || lseek(fd, 0, SEEK_CUR) != 6 ||
              lseek(reader, 0, SEEK_CUR) != 4) {
     error = 3;
@@ -1447,6 +1856,9 @@ static int directory_entries_runtime(void) {
   struct stat directory;
   if (fd < 0 || regular < 0 || fstat(fd, &directory)) {
     return 2;
+  }
+  if (pread(fd, &entry, 1, 0) != -1 || errno != EISDIR) {
+    return 10;
   }
   if (syscall3(SYS_GETDENTS, -1, (long)&entry, sizeof(entry)) != -EBADF ||
       syscall3(SYS_GETDENTS, fd + (1L << 32), (long)&entry, sizeof(entry)) != -EBADF ||
@@ -1577,11 +1989,86 @@ static int file_mapping_runtime(size_t page) {
   }
   char bytes[2];
   if (lseek(scratch, 0, SEEK_SET) != 0 || read(scratch, bytes, 2) != 2 || memcmp(bytes, "yz", 2) ||
-      ftruncate(scratch, 0) || lseek(scratch, 0, SEEK_END) != 0 || snapshot[0] != 'a' || snapshot[1] != 'b' ||
-      munmap((void *)snapshot, page)) {
+      ftruncate(scratch, 0) || lseek(scratch, 0, SEEK_END) != 0 || snapshot[0] != 'a' || snapshot[1] != 'b') {
     return 33;
   }
-  if (mmap(NULL, page, PROT_READ, MAP_PRIVATE, writer, 0) != MAP_FAILED || errno != EACCES ||
+  volatile unsigned char *live = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, scratch, 0);
+  if (live == MAP_FAILED || write(scratch, "yz", 2) != 2 || live[0] != 'y' || live[1] != 'z') {
+    return 20;
+  }
+  // A child's sparse write must clear the dirty gap and leave the shared position at two.
+  live[0] = 'M';
+  live[2] = 'x';
+  pid_t child = fork();
+  if (!child) {
+    _exit(pread(scratch, bytes, 1, 0) != 1 || bytes[0] != 'M' || lseek(scratch, 0, SEEK_CUR) != 2 ||
+          pwrite(scratch, "W", 1, 4) != 1);
+  }
+  int status;
+  if (child < 0 || waitpid(child, &status, 0) != child || status || lseek(scratch, 0, SEEK_CUR) != 2 || live[2] ||
+      live[3] || live[4] != 'W' || pread(scratch, bytes, 2, 4) != 1 || bytes[0] != 'W') {
+    return 45;
+  }
+  // The source and destination overlap through the file's own shared mapping.
+  char *alias = mmap(NULL, 3 * page, PROT_READ | PROT_WRITE, MAP_SHARED, scratch, 0);
+  if (alias == MAP_FAILED || ftruncate(scratch, (off_t)(2 * page))) {
+    return 46;
+  }
+  memcpy(alias + page - 2, "ABC", 3);
+  const int write_overlap =
+      pwrite(scratch, alias + page - 2, 2, (off_t)page - 1) != 2 || memcmp(alias + page - 2, "AAB", 3);
+  memcpy(alias + page - 2, "ABC", 3);
+  const int read_overlap =
+      pread(scratch, alias + page - 1, 2, (off_t)page - 2) != 2 || memcmp(alias + page - 2, "AAB", 3);
+  if (munmap(alias, page) || lseek(scratch, 0, SEEK_CUR) != 2) {
+    return 47;
+  }
+  if (write_overlap || read_overlap) {
+    return 48 + write_overlap + 2 * read_overlap;
+  }
+  // 保留的视图从文件第二页开始。顺序 I/O 的重叠跨过多个复制块。
+  char *view = alias + page;
+  for (int writing = 0; writing <= 1; ++writing) {
+    for (size_t i = 0; i < 514; ++i) {
+      view[i] = (char)(i % 97);
+    }
+    const off_t start = (off_t)page + writing;
+    if (lseek(scratch, start, SEEK_SET) != start ||
+        (writing ? write(scratch, view, 513) : read(scratch, view + 1, 513)) != 513 ||
+        lseek(scratch, 0, SEEK_CUR) != start + 513 || view[0]) {
+      return 52;
+    }
+    for (size_t i = 0; i < 513; ++i) {
+      if (view[i + 1] != (char)(i % 97)) {
+        return 53;
+      }
+    }
+  }
+  // 第三页仍在映射范围内，但整页位于 EOF 之后。只提交可访问的前缀。
+  const off_t end = (off_t)(2 * page);
+  memcpy(view + page - 4, "abcd", 4);
+  struct stat scratch_stat;
+  if (pwrite(scratch, view + page, 1, end) != -1 || errno != EFAULT || fstat(scratch, &scratch_stat) ||
+      scratch_stat.st_size != end || pread(scratch, view + page - 2, 4, end - 4) != 2 ||
+      memcmp(view + page - 4, "abab", 4) || pwrite(scratch, view + page - 2, 4, end - 1) != 2 ||
+      memcmp(view + page - 2, "aab", 3) || lseek(scratch, 0, SEEK_END) != end + 1 || lseek(scratch, 2, SEEK_SET) != 2 ||
+      munmap(view, 2 * page)) {
+    return 54;
+  }
+  int truncated = open("/libc-mmap", O_RDWR | O_TRUNC);
+  if (truncated < 0 || close(truncated) || lseek(scratch, 0, SEEK_CUR) != 2 || lseek(scratch, 0, SEEK_END) != 0 ||
+      !expect_sigbus(live, SIG_DFL, 0) || ftruncate(scratch, 2) || lseek(scratch, 0, SEEK_END) != 2 || live[0] ||
+      live[1]) {
+    return 27;
+  }
+  live[1] = 'r';
+  if (lseek(scratch, 0, SEEK_SET) != 0 || read(scratch, bytes, 2) != 2 || bytes[0] || bytes[1] != 'r' ||
+      truncate("/libc-mmap", 0) || lseek(scratch, 0, SEEK_END) != 0 || !expect_sigbus(live, SIG_DFL, 0) ||
+      snapshot[0] != 'a' || snapshot[1] != 'b' || munmap((void *)live, page) || munmap((void *)snapshot, page)) {
+    return 28;
+  }
+  if (pread(writer, bytes, 1, 0) != -1 || errno != EBADF ||
+      mmap(NULL, page, PROT_READ, MAP_PRIVATE, writer, 0) != MAP_FAILED || errno != EACCES ||
       mmap(NULL, page, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0) != MAP_FAILED || errno != EACCES || close(writer) ||
       close(device) || close(scratch) || unlink("/libc-mmap")) {
     return 3;
@@ -1676,17 +2163,19 @@ static int shm_runtime(size_t page) {
   int reader = shm_open(name, O_RDONLY, 0);
   struct stat st;
   int error = 0;
-  volatile char *shared = MAP_FAILED, *readonly = MAP_FAILED;
+  const size_t length = 3 * page;
+  volatile unsigned char *shared = MAP_FAILED, *readonly = MAP_FAILED, *third = MAP_FAILED;
   if (reader < 0 || !shm_open_fails(name, create, EEXIST) || fcntl(fd, F_GETFD) != FD_CLOEXEC ||
       fcntl(reader, F_GETFD) != FD_CLOEXEC || fstat(fd, &st) || st.st_size || ftruncate(fd, (off_t)page) ||
       fstat(reader, &st) || st.st_size != (off_t)page || write(fd, "A", 1) != 1) {
     error = 3;
   } else {
-    shared = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    readonly = mmap(NULL, page, PROT_READ, MAP_SHARED, reader, 0);
-    if (shared == MAP_FAILED || readonly == MAP_FAILED || shared[0] != 'A' || readonly[0] != 'A' ||
-        readonly[page - 1] || mprotect((void *)readonly, page, PROT_READ | PROT_WRITE) != -1 || errno != EACCES ||
-        getcwd((char *)readonly, page) || errno != EFAULT) {
+    shared = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    readonly = mmap(NULL, length, PROT_READ, MAP_SHARED, reader, 0);
+    third = mmap(NULL, page, PROT_READ, MAP_SHARED, reader, (off_t)(2 * page));
+    if (shared == MAP_FAILED || readonly == MAP_FAILED || third == MAP_FAILED || shared[0] != 'A' ||
+        readonly[0] != 'A' || readonly[page - 1] || mprotect((void *)readonly, page, PROT_READ | PROT_WRITE) != -1 ||
+        errno != EACCES || getcwd((char *)readonly, page) || errno != EFAULT) {
       error = 4;
     } else {
       char byte;
@@ -1694,12 +2183,47 @@ static int shm_runtime(size_t page) {
       if (readonly[0] != 'B' || read(reader, &byte, 1) != 1 || byte != 'B' || write(fd, "C", 1) != 1 ||
           shared[1] != 'C' || readonly[1] != 'C') {
         error = 5;
-      } else if (ftruncate(fd, 0) != -1 || errno != EBUSY || ftruncate(fd, (off_t)page + 1) != -1 || errno != EBUSY ||
-                 lseek(fd, 0, SEEK_END) != (off_t)page || write(fd, "x", 1) != -1 || errno != EBUSY ||
-                 !shm_open_fails(name, O_RDWR | O_TRUNC, EBUSY) || fstat(fd, &st) || st.st_size != (off_t)page ||
-                 ftruncate(fd, (off_t)page) || readonly[0] != 'B' || readonly[1] != 'C') {
+      } else if (ftruncate(fd, (off_t)page) || lseek(fd, 0, SEEK_END) != (off_t)page || readonly[0] != 'B' ||
+                 readonly[1] != 'C') {
         error = 6;
       }
+    }
+  }
+
+  // Each operation removes a resident page. Keep both original mappings and offsets live.
+  for (int by_open = 0; !error && by_open <= 1; ++by_open) {
+    shared[page - 1] = 'X';
+    if (by_open) {
+      int truncated = shm_open(name, O_RDWR | O_TRUNC, 0);
+      if (truncated < 0 || close(truncated)) {
+        error = 6;
+        break;
+      }
+    } else if (ftruncate(fd, 0)) {
+      error = 6;
+      break;
+    }
+    char byte;
+    if (fstat(reader, &st) || st.st_size || lseek(fd, 0, SEEK_CUR) != (off_t)page || lseek(reader, 0, SEEK_CUR) != 1 ||
+        read(reader, &byte, 1) != 0 || !expect_sigbus(shared, SIG_DFL, 0) || ftruncate(fd, (off_t)page) ||
+        fstat(fd, &st) || st.st_size != (off_t)page || read(reader, &byte, 1) != 1 || byte) {
+      error = 6;
+      break;
+    }
+    for (size_t i = 0; i < page; ++i) {
+      if (shared[i] || readonly[i]) {
+        error = 6;
+        break;
+      }
+    }
+    if (error) {
+      break;
+    }
+    shared[0] = 'B';
+    shared[1] = 'C';
+    if (readonly[0] != 'B' || readonly[1] != 'C' || lseek(reader, 0, SEEK_SET) != 0 || read(reader, &byte, 1) != 1 ||
+        byte != 'B') {
+      error = 5;
     }
   }
 
@@ -1725,8 +2249,80 @@ static int shm_runtime(size_t page) {
     }
   }
 
+  // Both crossings start with two dirty bytes past EOF in the old page.
+  for (int by_write = 0; !error && by_write <= 1; ++by_write) {
+    const size_t boundary = by_write ? 2 * page : page;
+    const size_t prefix = boundary - 3;
+    const off_t end = (off_t)boundary - 2;
+    const off_t size = (off_t)boundary + 2;
+    const off_t cursor = by_write ? size : (off_t)page;
+    if (ftruncate(fd, end) || lseek(reader, -1, SEEK_END) != (off_t)prefix) {
+      error = 11;
+      break;
+    }
+    shared[prefix] = 'P';
+    shared[boundary - 2] = 'x';
+    shared[boundary - 1] = 'y';
+    if (readonly[boundary - 2] != 'x' || readonly[boundary - 1] != 'y') {
+      error = 5;
+      break;
+    }
+    if (by_write) {
+      if (lseek(fd, size - 1, SEEK_SET) != size - 1 || write(fd, "W", 1) != 1) {
+        error = 5;
+        break;
+      }
+    } else if (ftruncate(fd, size)) {
+      error = 12;
+      break;
+    }
+
+    const char expected[] = {'P', 0, 0, 0, by_write ? 'W' : 0};
+    char bytes[sizeof(expected)];
+    if (fstat(reader, &st) || st.st_size != size || lseek(fd, 0, SEEK_CUR) != cursor ||
+        read(reader, bytes, sizeof(bytes)) != sizeof(bytes) || memcmp(bytes, expected, sizeof(bytes)) ||
+        shared[0] != 'B' || readonly[1] != 'C') {
+      error = 12;
+      break;
+    }
+    for (size_t i = 0; i < sizeof(expected); ++i) {
+      if (shared[prefix + i] != expected[i] || readonly[prefix + i] != expected[i]) {
+        error = 5;
+        break;
+      }
+    }
+    if (error) {
+      break;
+    }
+    shared[boundary] = 'M';
+    if (readonly[boundary] != 'M' || (by_write && (third[0] != 'M' || third[1] != 'W'))) {
+      error = 5;
+      break;
+    }
+    if (lseek(reader, -2, SEEK_CUR) != (off_t)boundary || read(reader, bytes, 2) != 2 || bytes[0] != 'M' ||
+        bytes[1] != expected[4] || ftruncate(fd, (off_t)boundary) || fstat(fd, &st) || st.st_size != (off_t)boundary ||
+        lseek(fd, 0, SEEK_CUR) != cursor || lseek(reader, 0, SEEK_CUR) != size || readonly[prefix] != 'P' ||
+        !expect_sigbus(by_write ? third : readonly + boundary, SIG_DFL, 0)) {
+      error = 6;
+      break;
+    }
+    if (lseek(reader, -2, SEEK_CUR) != (off_t)boundary || read(reader, bytes, 1) != 0 || ftruncate(fd, size) ||
+        fstat(reader, &st) || st.st_size != size || lseek(fd, 0, SEEK_CUR) != cursor || read(reader, bytes, 2) != 2 ||
+        bytes[0] || bytes[1] || shared[prefix] != 'P' || shared[boundary] || shared[boundary + 1] ||
+        readonly[boundary] || readonly[boundary + 1] || (by_write && (third[0] || third[1]))) {
+      error = 12;
+      break;
+    }
+    shared[boundary] = 'R';
+    if (readonly[boundary] != 'R' || (by_write && third[0] != 'R') || lseek(reader, -2, SEEK_CUR) != (off_t)boundary ||
+        read(reader, bytes, 1) != 1 || bytes[0] != 'R') {
+      error = 5;
+    }
+  }
+
   int cleanup = close(fd);
   cleanup |= reader >= 0 && close(reader);
+  cleanup |= third != MAP_FAILED && munmap((void *)third, page);
   cleanup |= shm_unlink(name);
   // Only the two mappings retain the old bytes when the name is reused.
   if (!error && (cleanup || !shm_open_fails(name, O_RDONLY, ENOENT))) {
@@ -1745,8 +2341,10 @@ static int shm_runtime(size_t page) {
       } else {
         shared[page - 1] = 'D';
         fresh[0] = 'E';
-        if (readonly[0] != 'B' || readonly[page - 1] != 'D' || fresh[0] != 'E' || fresh[page - 1] ||
-            ftruncate(fd, 0) != -1 || errno != EBUSY) {
+        if (readonly[0] != 'B' || readonly[page - 1] != 'D' || fresh[0] != 'E' || fresh[page - 1] || ftruncate(fd, 0) ||
+            fstat(fd, &st) || st.st_size || readonly[0] != 'B' || readonly[page - 1] != 'D' ||
+            ftruncate(fd, (off_t)page) || fstat(fd, &st) || st.st_size != (off_t)page || fresh[0] || fresh[page - 1] ||
+            write(fd, "F", 1) != 1 || fresh[0] != 'F' || readonly[0] != 'B' || readonly[page - 1] != 'D') {
           error = 9;
         }
       }
@@ -1758,8 +2356,8 @@ static int shm_runtime(size_t page) {
       cleanup |= shm_unlink(name);
     }
   }
-  cleanup |= readonly != MAP_FAILED && munmap((void *)readonly, page);
-  cleanup |= shared != MAP_FAILED && munmap((void *)shared, page);
+  cleanup |= readonly != MAP_FAILED && munmap((void *)readonly, length);
+  cleanup |= shared != MAP_FAILED && munmap((void *)shared, length);
   if (error) {
     return error;
   }
@@ -1822,6 +2420,17 @@ int main(int argc, char **argv) {
   }
   if (argc != 2) {
     return 90;
+  }
+  if (!strcmp(argv[1], "pause")) {
+    struct sigaction action = {.sa_handler = handle_usr1, .sa_flags = SA_RESTART};
+    sigset_t mask;
+    if (sigemptyset(&action.sa_mask) || sigaction(SIGUSR1, &action, NULL) || sigemptyset(&mask) ||
+        sigaddset(&mask, SIGUSR2) || sigprocmask(SIG_SETMASK, &mask, NULL)) {
+      return 98;
+    }
+    // users.signals sends SIGUSR1 only after observing this thread asleep.
+    errno = 0;
+    return pause() == -1 && errno == EINTR && delivered && poll_mask_matches(&mask) ? 42 : 98;
   }
   if (!strcmp(argv[1], "permissions")) {
     return filesystem_permissions_runtime();
@@ -1896,6 +2505,10 @@ int main(int argc, char **argv) {
   int copyout_error = pipe_copyout_runtime();
   if (copyout_error) {
     return 50 + copyout_error;
+  }
+  int poll_error = poll_runtime();
+  if (poll_error) {
+    return 10 + poll_error;
   }
   int descriptor_error = descriptor_runtime();
   if (descriptor_error) {

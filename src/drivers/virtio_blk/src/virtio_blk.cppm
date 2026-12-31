@@ -6,6 +6,7 @@ import moss.result;
 import moss.arch;
 import moss.platform;
 import moss.hal.timer;
+import moss.logging;
 import moss.mm;
 
 export namespace moss::kernel::drivers::virtio_blk {
@@ -147,15 +148,36 @@ static_assert([] {
 }());
 static_assert(PollDeadline{.start = 100, .second = 10, .stalled = 999'999}.expired(100));
 
-static bool poll(auto ready) noexcept {
-  PollDeadline clock{.start = hal::timer::read_counter(), .second = hal::timer::frequency()};
+static constexpr bool poll_until(PollDeadline &clock, auto ready, auto now) noexcept {
   while (!ready()) {
-    if (clock.expired(hal::timer::read_counter())) {
-      return false;
+    if (clock.expired(now())) {
+      // Completion can arrive after the first probe but before the deadline sample.
+      return ready();
     }
     arch::cpu_yield();
   }
   return true;
+}
+
+static_assert([] {
+  unsigned probes = 0;
+  PollDeadline clock{.start = 100, .second = 10};
+  return poll_until(clock, [&] { return ++probes == 2; }, [] { return 110; });
+}());
+static_assert([] {
+  unsigned probes = 0;
+  PollDeadline clock{.start = 100, .second = 10};
+  return !poll_until(clock, [&] { return ++probes == 3; }, [] { return 110; }) && probes == 2;
+}());
+
+static bool poll(const char *phase, auto ready) noexcept {
+  PollDeadline clock{.start = hal::timer::read_counter(), .second = hal::timer::frequency()};
+  if (poll_until(clock, ready, [] { return hal::timer::read_counter(); })) {
+    return true;
+  }
+  logging::klog::error("virtio-blk {} timeout ticks={} frequency={} stalled={}", phase, clock.previous - clock.start,
+                       clock.second, clock.stalled);
+  return false;
 }
 
 static PhysAddr dma_address(const volatile void *field) noexcept {
@@ -190,7 +212,7 @@ Device::~Device() noexcept {
 
 bool Device::reset_transport() noexcept {
   write_reg(Status, 0);
-  const bool acknowledged = poll([this] { return read_reg(Status) == 0; });
+  const bool acknowledged = poll("reset", [this] { return read_reg(Status) == 0; });
   quarantined_.store(!acknowledged);
   return acknowledged;
 }
@@ -224,7 +246,7 @@ VoidResult Device::reset() noexcept {
 
 VoidResult Device::refresh_capacity() noexcept {
   u64 sectors = 0;
-  if (!poll([&] {
+  if (!poll("capacity", [&] {
         const u32 generation = read_reg(ConfigGeneration);
         const u64 low = read_reg(CapacityLow);
         sectors = low | (static_cast<u64>(read_reg(CapacityHigh)) << 32);
@@ -383,7 +405,9 @@ VoidResult Device::transfer(Operation op, u64 lba, void *destination, const void
   queue.available.index = published;
   arch::io_barrier();
   write_reg(QueueNotify, 0);
-  if (!poll([&] { return queue.used.index != index_; })) {
+  if (!poll("completion", [&] { return queue.used.index != index_; })) {
+    logging::klog::error("virtio-blk op={} expected={} used={}", static_cast<u32>(op), published,
+                         static_cast<u16>(queue.used.index));
     return stop(ErrorCode::Timeout);
   }
   arch::io_barrier();

@@ -1,12 +1,30 @@
-"""Exercise Windows control endpoints with real loopback connections."""
+"""Exercise native control endpoints and Windows loopback connections."""
 
+import os
 import socket
+import sys
+import tempfile
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from scripts import qemu_sockets as qs
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix socket paths only")
+@pytest.mark.parametrize("name", ["control.sock", "memory-map-cross-limit.sock"])
+def test_long_temp_root_keeps_socket_paths_usable(tmp_path, monkeypatch, name):
+    root = tmp_path / ("q" * 100)
+    root.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(root))
+    with qs.socket_directory(name) as directory:
+        path = Path(directory) / name
+        assert len(os.fsencode(path)) < 104
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(path))
+    assert not path.parent.exists() and not list(root.iterdir())
 
 
 def test_windows_endpoint_connects_and_supplies_gdb_address(tmp_path, monkeypatch):

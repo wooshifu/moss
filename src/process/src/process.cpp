@@ -46,6 +46,18 @@ static void for_each_resident_page(PhysAddr root, VirtAddr start, VirtAddr end, 
   }
 }
 
+void AddressSpace::VmTransaction::revoke_past_eof(const VmaRegion &region) const noexcept {
+  if (!(region.flags & vma_flags::FILE_MAPPING) || !region.memory_object) {
+    return;
+  }
+  const usize count = region.memory_object->count();
+  const usize keep = count > region.first_page ? count - region.first_page : 0;
+  if (keep < (region.end_addr - region.start_addr) / PAGE_SIZE) {
+    for_each_resident_page(owner_.pgd_phys, region.start_addr + keep * PAGE_SIZE, region.end_addr,
+                           mm::PageTableManager::unmap_user_page);
+  }
+}
+
 VoidResult AddressSpace::unmap_range(VirtAddr start, VirtAddr end) noexcept {
   if (!valid_vma_range(start, end, VmaType::MMAP)) {
     return VoidResult{ErrorCode::InvalidArgument};
@@ -224,10 +236,17 @@ bool AddressSpace::resolve_fault_locked(VirtAddr address, mm::UserFaultAccess ac
                                      .backing = vma->backing_data,
                                      .backing_offset = vma->backing_offset,
                                      .backing_size = vma->backing_size,
-                                     .shared_pages = vma->shared_pages,
-                                     .shared_page_count = vma->shared_page_count};
-  return cow_only ? mm::resolve_user_cow_fault(context, address)
-                  : mm::resolve_user_demand_fault(context, address, access);
+                                     .shared_pages = vma->memory_object.get(),
+                                     .first_page = vma->first_page};
+  if (cow_only) {
+    return mm::resolve_user_cow_fault(context, address);
+  }
+  const bool resolved = mm::resolve_user_demand_fault(context, address, access);
+  // Shrink can lower the backing limit between the EOF check and frame lookup.
+  if (!resolved && past_eof && (vma->flags & static_cast<u32>(access)) && vma->past_file_end(address)) {
+    *past_eof = true;
+  }
+  return resolved;
 }
 
 Thread *Thread::try_create(ThreadId id, ProcessId pid) noexcept {
@@ -750,8 +769,11 @@ VoidResult ProcessManager::terminate_process(ProcessId pid, i32 exit_code) noexc
   }
 
   auto process = *entry;
+  // A retained domain may already be reading a zombie's published exit status.
+  if (process->state() != ProcessState::Zombie) {
+    process->set_exit_code(exit_code);
+  }
   process->set_state(ProcessState::Terminated);
-  process->set_exit_code(exit_code);
 
   record_exit();
   return VoidResult{};
@@ -774,13 +796,32 @@ namespace user_space {
 // ponytail: 255 simultaneous address-space leases. Use per-CPU generations
 // before supporting more concurrent spaces; never recycle a live owner's tag.
 static containers::IrqSpinLock asid_lock;
-static bool asid_used[256]{true}; // tag 0 belongs to the kernel
+struct AsidLease {
+  AddressSpace *space;
+  bool reserved; // Remains set through construction and teardown.
+};
+static AsidLease leases[256]{};
+
+void revoke_file_pages(const mm::SharedPages &pages) noexcept {
+  // The lease lock excludes teardown, including roots detached from their process.
+  containers::LockGuard<containers::IrqSpinLock> guard(asid_lock);
+  for (const auto &lease : leases) {
+    if (auto *space = lease.space) {
+      auto transaction = space->lock_vm();
+      space->vmas.for_each([&](const VmaRegion &region) {
+        if (region.memory_object.get() == &pages) {
+          transaction.revoke_past_eof(region);
+        }
+      });
+    }
+  }
+}
 
 static u16 allocate_asid() noexcept {
   containers::LockGuard<containers::IrqSpinLock> guard(asid_lock);
   for (u16 tag = 1; tag < 256; ++tag) {
-    if (!asid_used[tag]) {
-      asid_used[tag] = true;
+    if (!leases[tag].reserved) {
+      leases[tag].reserved = true;
       return tag;
     }
   }
@@ -798,7 +839,7 @@ void release_asid(u16 tag) noexcept {
   asm volatile("dsb ishst; tlbi aside1is, %0; dsb ish; isb" : : "r"(static_cast<u64>(tag) << 48) : "memory");
 #endif
   // RV64 flushes on every SATP switch; x86 does not enable PCID.
-  asid_used[tag] = false;
+  leases[tag].reserved = false;
 }
 
 // Page-table ownership and architecture layout belong to the MM module.
@@ -833,6 +874,10 @@ KernelResult<shared_ptr<AddressSpace>> create_user_address_space() noexcept {
   }
   address_space->pgd_phys = *tables;
   address_space->asid = asid;
+  {
+    containers::LockGuard<containers::IrqSpinLock> guard(asid_lock);
+    leases[asid].space = address_space.get();
+  }
   return KernelResult<shared_ptr<AddressSpace>>{moss::move(address_space)};
 }
 
@@ -896,14 +941,122 @@ KernelResult<VirtAddr> allocate_user_heap(Process *process, usize size) noexcept
 
 } // namespace user_space
 
+AddressSpace::~AddressSpace() noexcept {
+  if (asid && asid < 256) {
+    containers::LockGuard<containers::IrqSpinLock> guard(user_space::asid_lock);
+    user_space::leases[asid].space = nullptr;
+  }
+  if (pgd_phys) {
+    moss_validation_address_space_retiring(pgd_phys);
+    mm::PageTableManager::free_user_page_tables(pgd_phys);
+  }
+  user_space::release_asid(asid);
+}
+
 // ============================================================================
 // Shared process exit — called by sys_exit and terminate_current_user_process
 // ============================================================================
 
+static bool auto_reap_child(const Sigaction &action) noexcept {
+  return (action.flags & sa_flags::SA_NOCLDWAIT) != 0 || action.handler == SIG_IGN;
+}
+
+static void notify_child_exit(Process &parent, ProcessId pid, const Sigaction &action) noexcept {
+  // Deliver SIGCHLD to SA_NOCLDWAIT handlers even though there is no status to collect.
+  if (action.handler != SIG_IGN) {
+    (void)send_signal(parent.get_main_thread(), sig::SIGCHLD);
+  }
+  logging::klog::info("do_exit: PID={} waking parent PID={}", pid, parent.pid());
+  // A Zombie has one consumer. Auto-reap removes status for every waiter.
+  if (auto_reap_child(action)) {
+    parent.child_exit_wait_queue().for_each_waiter(moss_wake_io_waiter);
+  } else {
+    parent.child_exit_wait_queue().wake_up(moss_wake_io_waiter);
+  }
+  moss_validation_child_exit_notified(pid, parent.pid());
+}
+
+void ProcessManager::reparent_children(Process &exiting) noexcept {
+  if (!exiting.has_children()) {
+    return;
+  }
+  auto init = find_process(1);
+  if (!init) {
+    return;
+  }
+  for (;;) {
+    shared_ptr<Process> child;
+    Sigaction action{};
+    bool zombie = false;
+    {
+      // Serialize one transfer with the child's exit. Wait scans also take the list before the PID table.
+      containers::LockGuard<containers::IrqSpinLock> guard(job_control_lock_);
+      const bool moved = exiting.children_.transfer_front_to(init->children_, [&](ProcessId pid) {
+        child = find_process(pid);
+        if (!child) {
+          return false;
+        }
+        child->set_parent_pid(init->pid());
+        zombie = child->state() == ProcessState::Zombie;
+        if (!zombie) {
+          return true;
+        }
+        action = init->signal_action(sig::SIGCHLD);
+        return !auto_reap_child(action);
+      });
+      if (!moved) {
+        return;
+      }
+      if (zombie && auto_reap_child(action)) {
+        (void)terminate_process(child->pid(), child->exit_code());
+      }
+    }
+    if (zombie) {
+      notify_child_exit(*init, child->pid(), action);
+    } else if (child) {
+      // An unconsumed stop or continue becomes visible to a different set of waiters.
+      auto *thread = child->get_main_thread();
+      if (thread && (thread->wait_status_event.load() & Thread::WAIT_STATUS_MASK) != 0) {
+        notify_parent_job_status(thread);
+      }
+    }
+  }
+}
+
+void ProcessManager::publish_exit(Process &exiting, i32 exit_code, u32 terminating_signal) noexcept {
+  reparent_children(exiting);
+  shared_ptr<Process> parent;
+  Sigaction action{};
+  {
+    containers::LockGuard<containers::IrqSpinLock> guard(job_control_lock_);
+    parent = find_process(exiting.parent_pid());
+    if (parent) {
+      action = parent->signal_action(sig::SIGCHLD);
+    }
+    exiting.set_exit_status(exit_code, terminating_signal);
+    if (!parent || auto_reap_child(action)) {
+      // The scheduler retains the process until after switching off this thread's stack.
+      (void)terminate_process(exiting.pid(), exit_code);
+      if (parent) {
+        parent->remove_child(exiting.pid());
+      }
+    } else {
+      exiting.set_state(ProcessState::Zombie);
+    }
+  }
+  // Domain observers hold independent authority even after POSIX reaping removes the PID.
+  exiting.domain_exit_wait_queue().for_each_waiter(moss_wake_io_waiter);
+  if (parent) {
+    notify_child_exit(*parent, exiting.pid(), action);
+  } else if (exiting.parent_pid() != INVALID_PROCESS_ID) {
+    logging::klog::error("do_exit: PID={} parent PID={} NOT FOUND", exiting.pid(), exiting.parent_pid());
+  }
+  logging::klog::info("do_exit: PID={} -> {}, exit_code={}", exiting.pid(),
+                      !parent || auto_reap_child(action) ? "Terminated" : "Zombie", exit_code);
+}
+
 [[noreturn]] void do_exit(Thread *cur, shared_ptr<Process> proc, i32 exit_code, u32 terminating_signal) noexcept {
   namespace log = moss::kernel::logging;
-
-  ProcessId pid = cur->owner_pid;
 
   if (proc->is_initial_supervisor()) {
     // Its authority and service graph cannot be rebuilt from a zombie or a
@@ -934,80 +1087,8 @@ KernelResult<VirtAddr> allocate_user_heap(Process *process, usize size) noexcept
   // pointer or leave a local owning snapshot on this non-returning exit stack.
   proc->clear_address_space();
 
-  // 4. Reparent children to init (PID 1)
-  auto init_proc = g_process_manager->find_process(1);
-  proc->for_each_child([&](ProcessId child_pid) {
-    auto child = g_process_manager->find_process(child_pid);
-    if (child) {
-      child->set_parent_pid(1);
-      if (init_proc) {
-        init_proc->add_child(child_pid);
-        // If child is already zombie, wake init's waiters
-        if (child->state() == ProcessState::Zombie) {
-          send_signal(init_proc->get_main_thread(), sig::SIGCHLD);
-          init_proc->child_exit_wait_queue().wake_up([](void *thread_ptr) {
-            auto *t = static_cast<Thread *>(thread_ptr);
-            if (g_scheduler) {
-              g_scheduler->task_wakeup(t, t->wake_cpu);
-            }
-          });
-        }
-      }
-    }
-  });
+  g_process_manager->publish_exit(*proc, exit_code, terminating_signal);
 
-  // 5. Native domains have no POSIX parent and retire their PID immediately;
-  // the Process remains alive through any held domain capability.
-  auto parent = g_process_manager->find_process(proc->parent_pid());
-  const Sigaction chld_action = parent ? parent->signal_action(sig::SIGCHLD) : Sigaction{};
-  // POSIX children still publish a waitable Zombie unless explicitly ignored.
-  const bool auto_reap = !parent || (chld_action.flags & sa_flags::SA_NOCLDWAIT) != 0 || chld_action.handler == SIG_IGN;
-  proc->set_exit_status(exit_code, terminating_signal);
-  if (auto_reap) {
-    // The scheduler retains proc until after switching off this thread's stack.
-    (void)g_process_manager->terminate_process(pid, exit_code);
-    if (parent) {
-      parent->remove_child(pid);
-    }
-  } else {
-    proc->set_state(ProcessState::Zombie);
-  }
-
-  // Every domain observer has its own authority and can consume the exit
-  // independently, including after POSIX reaping removes the PID mapping.
-  proc->domain_exit_wait_queue().for_each_waiter(moss_wake_io_waiter);
-
-  // 6. Notify the parent only after status or removal becomes visible.
-  if (parent) {
-    // POSIX leaves SA_NOCLDWAIT's SIGCHLD delivery to the implementation;
-    // deliver it for handlers but suppress it when explicitly ignored.
-    if (chld_action.handler != SIG_IGN) {
-      (void)send_signal(parent->get_main_thread(), sig::SIGCHLD);
-    }
-    log::klog::info("do_exit: PID={} waking parent PID={}", pid, proc->parent_pid());
-    auto wake_waiter = [](void *thread_ptr) {
-      auto *t = static_cast<Thread *>(thread_ptr);
-      log::klog::info("do_exit: wake waiter TID={} state->{}", static_cast<u32>(t->tid), "Ready");
-      if (g_scheduler) {
-        g_scheduler->task_wakeup(t, t->wake_cpu);
-      }
-    };
-    // A Zombie has one consumer; auto-reap removes status for every waiter.
-    if (auto_reap) {
-      parent->child_exit_wait_queue().for_each_waiter(wake_waiter);
-    } else {
-      parent->child_exit_wait_queue().wake_up(wake_waiter);
-    }
-    moss_validation_child_exit_notified(pid, proc->parent_pid());
-  } else if (proc->parent_pid() != INVALID_PROCESS_ID) {
-    log::klog::error("do_exit: PID={} parent PID={} NOT FOUND", pid, proc->parent_pid());
-  }
-
-  log::klog::info("do_exit: PID={} -> {}, exit_code={}", pid, auto_reap ? "Terminated" : "Zombie", exit_code);
-
-  // 7. Hand control to scheduler (never returns)
-  parent.reset();
-  init_proc.reset();
   if (g_scheduler) {
     g_scheduler->schedule_after_exit(moss::move(proc));
   }

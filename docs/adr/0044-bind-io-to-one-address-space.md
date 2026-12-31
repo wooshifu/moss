@@ -6,8 +6,8 @@ date: 2026-12-30
 # Bind synchronous I/O to one address space
 
 Under [ADR-0036](0036-develop-a-general-purpose-hybrid-kernel.md), a single kernel VFS operation can
-copy a user buffer in several pieces. A pipe reads one byte at a time and a write can wrap around
-the ring. Looking up the process image for each piece can split one transfer across two images.
+copy a user buffer in several pieces. Both reads and writes can wrap around the pipe ring.
+Looking up the process image for each piece can split one transfer across two images.
 
 The syscall retains one `AddressSpace` from range validation through the return of the synchronous
 VFS operation, including any wait. It passes a borrowed context and a copy function to `InputBuffer`

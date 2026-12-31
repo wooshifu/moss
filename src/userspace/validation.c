@@ -501,7 +501,7 @@ static unsigned long cross_cpu_exit_reap(void) {
 // Control pairs arm and release failures in fd cloning, process allocation and the four metadata stages.
 static unsigned long fork_fd_allocation_rollback(void) { return fork_allocation_rollback(40, 41, 16); }
 
-static unsigned long fork_process_allocation_rollback(void) { return fork_allocation_rollback(44, 45, 4); }
+static unsigned long fork_process_allocation_rollback(void) { return fork_allocation_rollback(44, 45, 6); }
 
 static unsigned long fork_metadata_allocation_rollback(void) { return fork_allocation_rollback(46, 47, 4); }
 
@@ -631,7 +631,7 @@ void _start(long argc, const char **argv) {
                                             ipc_reply_handoff_drop,  ipc_priority_latency,  ipc_reply_handoff_latency,
                                             ipc_domain_control,      ipc_domain_selection,  ipc_domain_wait_any,
                                             ipc_domain_spawn,        ipc_code_revocation,   ipc_code_service_survival,
-                                            ipc_sched_profile,       ipc_queued_reply_exit};
+                                            ipc_sched_profile,       ipc_queued_reply_exit, ipc_received_reply_exit};
     for (long test = 0; test < (long)(sizeof(tests) / sizeof(tests[0])); ++test) {
       control(1, test, 0);
       unsigned long errors = tests[test]();
@@ -894,10 +894,19 @@ void _start(long argc, const char **argv) {
                            "console_partial_interrupt",
                            "console_restarted",
                            "console_multi_reader",
-                           "group_signal_wait"};
+                           "console_eof",
+                           "console_kill",
+                           "group_signal_wait",
+                           "adoption"};
     const unsigned count = mode == 24 ? 1 : sizeof(cases) / sizeof(cases[0]);
     for (unsigned test = 0; test < count; ++test) {
       control(1, test, 0);
+      if (streq(cases[test], "adoption")) {
+        if (!control(2, signal_case(cases[test]) == 0, 0)) {
+          break;
+        }
+        continue;
+      }
       long child = fork();
       if (child == 0) {
         const char *args[] = {"validation", "signals", mode == 24 ? "irq_before_registration" : cases[test], 0};
@@ -953,18 +962,25 @@ void _start(long argc, const char **argv) {
     long child = affinity == 0 ? syscall0(SYS_FORK) : -1;
     if (child == 0) {
 #if defined(__x86_64__)
-      if (!parent_fp_state()) {
+      // Sample before the first syscall, but complete every peer phase before reporting failure.
+      const int inherited_fp = parent_fp_state();
+#endif
+      const long peer = control(7, affinity, 0);
+      int ends[4] = {-1, -1, -1, -1}; // Guard against the legacy two-long copyout.
+      int pipe_ok = 0;
+      if (peer == 2) {
+        const long rollback = control(7, 1, syscall1(SYS_PIPE, (long)vm_rodata));
+        // The rollback and console checks leave only stdio open in this peer.
+        const long created = control(7, 2, pipe2(ends, O_CLOEXEC | O_NONBLOCK));
+        pipe_ok = rollback == 1 && created == 1;
+      }
+#if defined(__x86_64__)
+      if (!inherited_fp) {
         _exit(97);
       }
 #endif
-      long peer = control(7, affinity, 0);
       if (peer == 2) {
-        peer = control(7, 1, syscall1(SYS_PIPE, (long)vm_rodata));
-        // The rollback and console checks leave only stdio open in this peer.
-        int ends[4] = {-1, -1, -1, -1}; // Guard against the legacy two-long copyout.
-        const long created = control(7, 2, pipe2(ends, O_CLOEXEC | O_NONBLOCK));
-        if (peer != 1 || created != 1 || ends[0] != 3 || ends[1] != 4 || ends[2] != -1 || ends[3] != -1 ||
-            dup(ends[0]) != 5) {
+        if (!pipe_ok || ends[0] != 3 || ends[1] != 4 || ends[2] != -1 || ends[3] != -1 || dup(ends[0]) != 5) {
           _exit(98);
         }
         char *args[] = {"validation", "pipe-after-exec", 0};

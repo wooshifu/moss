@@ -134,6 +134,8 @@ long sys_open(long pathname_addr, long flags, long mode, long arg3, long arg4, l
 long sys_close(long fd, long arg1, long arg2, long arg3, long arg4, long arg5) noexcept;
 long sys_read(long fd, long buf_addr, long count, long arg3, long arg4, long arg5) noexcept;
 long sys_write(long fd, long buf_addr, long count, long arg3, long arg4, long arg5) noexcept;
+long sys_pread(long fd, long buf_addr, long count, long offset, long arg4, long arg5) noexcept;
+long sys_pwrite(long fd, long buf_addr, long count, long offset, long arg4, long arg5) noexcept;
 long sys_lseek(long fd, long offset, long whence, long arg3, long arg4, long arg5) noexcept;
 long sys_fstat(long fd, long stat_buf_addr, long arg2, long arg3, long arg4, long arg5) noexcept;
 long sys_stat(long path_addr, long stat_addr, long arg2, long arg3, long arg4, long arg5) noexcept;
@@ -148,6 +150,8 @@ long sys_dup(long oldfd, long arg1, long arg2, long arg3, long arg4, long arg5) 
 long sys_dup2(long oldfd, long newfd, long arg2, long arg3, long arg4, long arg5) noexcept;
 long sys_pipe(long pipefd_addr, long arg1, long arg2, long arg3, long arg4, long arg5) noexcept;
 long sys_pipe2(long pipefd_addr, long flags, long arg2, long arg3, long arg4, long arg5) noexcept;
+long sys_poll(long fds_addr, long count, long timeout_ms, long arg3, long arg4, long arg5) noexcept;
+long sys_ppoll(long fds_addr, long count, long timeout_ns, long mask_addr, long flags, long arg5) noexcept;
 long sys_fcntl(long fd, long command, long argument, long arg3, long arg4, long arg5) noexcept;
 
 // Memory management
@@ -171,7 +175,7 @@ long sys_sched_getaffinity(long pid_arg, long mask_size, long mask_addr, long ar
 long sys_sched_setaffinity(long pid_arg, long mask_size, long mask_addr, long arg3, long arg4, long arg5) noexcept;
 
 // Time syscalls
-long sys_clock_gettime(long arg0, long time_ns_addr, long arg2, long arg3, long arg4, long arg5) noexcept;
+long sys_clock_gettime(long clock_id, long time_ns_addr, long arg2, long arg3, long arg4, long arg5) noexcept;
 long sys_clock_getres(long clock_id, long resolution_ns_addr, long arg2, long arg3, long arg4, long arg5) noexcept;
 long sys_nanosleep(long ns_addr, long remaining_addr, long arg2, long arg3, long arg4, long arg5) noexcept;
 long sys_clock_nanosleep(long clockid, long flags, long ns_addr, long remaining, long arg4, long arg5) noexcept;

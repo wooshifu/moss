@@ -25,8 +25,7 @@ struct SuperBlock;
 
 /// Operations dispatched through an open File object.
 /// Each filesystem / device driver provides a const FileOps instance.
-/// Null function pointers mean "not supported" — the VFS syscall layer
-/// returns VfsError::NotSupported for null slots.
+/// A missing poll callback means normal reads and writes do not block.
 struct FileOps {
   long (*open)(File *file, Inode *inode, u32 flags) noexcept;
   long (*release)(File *file) noexcept;
@@ -34,6 +33,9 @@ struct FileOps {
   long (*write)(File *file, InputBuffer buffer) noexcept;
   long (*lseek)(File *file, i64 offset, SeekWhence whence) noexcept;
   long (*ioctl)(File *file, u32 cmd, u64 arg) noexcept;
+  u16 (*poll)(File *file, u16 events, bool &periodic) noexcept = nullptr;
+  long (*pread)(File *file, OutputBuffer buffer, usize position) noexcept = nullptr;
+  long (*pwrite)(File *file, InputBuffer buffer, usize position) noexcept = nullptr;
 };
 
 // ============================================================================

@@ -20,16 +20,22 @@ struct Waiter {
 Waiter *waiters = nullptr;
 void receive() noexcept {
   moss_validation_console_irq_before_lock();
-  containers::LockGuard<containers::IrqSpinLock> guard(event_lock);
-  // Clear before draining: clearing after a refill can erase its notification.
-  uart::ack_rx_interrupt();
-  for (int ch = uart::getc(); ch >= 0; ch = uart::getc()) {
-    (void)ring.put(static_cast<u8>(ch));
-  }
-  if (!ring.empty()) {
-    for (auto *waiter = waiters; waiter; waiter = waiter->next) {
-      moss::abi::bridge::moss_wake_io_waiter(waiter->thread);
+  bool received = false;
+  {
+    containers::LockGuard<containers::IrqSpinLock> guard(event_lock);
+    // Clear before draining: clearing after a refill can erase its notification.
+    uart::ack_rx_interrupt();
+    for (int ch = uart::getc(); ch >= 0; ch = uart::getc()) {
+      received |= ring.put(static_cast<u8>(ch));
     }
+    if (!ring.empty()) {
+      for (auto *waiter = waiters; waiter; waiter = waiter->next) {
+        moss::abi::bridge::moss_wake_io_waiter(waiter->thread);
+      }
+    }
+  }
+  if (received) {
+    moss::abi::bridge::moss_poll_notify();
   }
 }
 #if defined(MOSS_ARCH_ARM64)
@@ -83,6 +89,36 @@ VoidResult initialize() noexcept {
 #endif
   initialized = true;
   return VoidResult{};
+}
+
+bool rx_ready() noexcept {
+#if defined(MOSS_ARCH_ARM64) || defined(MOSS_ARCH_X64)
+  containers::LockGuard<containers::IrqSpinLock> guard(event_lock);
+  return !ring.empty();
+#else
+  containers::LockGuard<containers::IrqSpinLock> guard(poll_lock);
+  return uart::rx_ready();
+#endif
+}
+
+bool flush_input() noexcept {
+#if defined(MOSS_ARCH_ARM64) || defined(MOSS_ARCH_X64)
+  containers::LockGuard<containers::IrqSpinLock> guard(event_lock);
+  ring.clear();
+  if (platform::hardware.uart.valid) {
+    uart::ack_rx_interrupt();
+  }
+#else
+  containers::LockGuard<containers::IrqSpinLock> guard(poll_lock);
+#endif
+  // Bound time with IRQs masked even if the sender keeps refilling the FIFO.
+  constexpr u32 drain_limit = 256;
+  for (u32 i = 0; i < drain_limit; ++i) {
+    if (uart::getc() < 0) {
+      return true;
+    }
+  }
+  return !uart::rx_ready();
 }
 
 int try_getc() noexcept {
@@ -169,5 +205,7 @@ int getc_blocking() noexcept {
 } // namespace moss::kernel::drivers::console
 
 extern "C" void console_rx_init() noexcept { (void)moss::kernel::drivers::console::initialize(); }
+extern "C" bool console_rx_ready() noexcept { return moss::kernel::drivers::console::rx_ready(); }
+extern "C" bool console_flush_input() noexcept { return moss::kernel::drivers::console::flush_input(); }
 extern "C" int console_try_getc() noexcept { return moss::kernel::drivers::console::try_getc(); }
 extern "C" int console_getc_blocking() noexcept { return moss::kernel::drivers::console::getc_blocking(); }

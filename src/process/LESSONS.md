@@ -1,5 +1,26 @@
 # Process regression lessons
 
+## Check both orders of orphan adoption
+
+2026-12-30, MOSS-020. On ARM64 RelWithDebInfo, `red125` left a waitable zombie after
+PID 1 adopted a child with `SA_NOCLDWAIT` set on PID 1. The old parent had used the default
+disposition. Earlier `no_cldwait` tests only exercised direct children. Re-executing each
+case in a child also prevented the first adoption fixture from observing PID 1's wait results.
+
+Run `uv run scripts/kernel_validation.py run --manifest build/arm64-relwithdebinfo/moss-artifacts.json
+--workload users.signals --workload containers`. The [adoption case](../userspace/validation/signals.c)
+runs in PID 1, orders both exits and wakes a child during exit on another CPU. The
+[container test](../test/validation/core_containers.cpp) checks transfer while allocation fails.
+See [ADR-0065](../../docs/adr/0065-transfer-ordinary-children-on-exit.md).
+
+On the same date, catalog 126 added a stopped child with an unconsumed event.
+Earlier fixtures let the original parent wake PID 1 on exit. Keep the direct child
+alive while a deeper descendant exits. PID 1 must wake solely for the adopted
+stop. Run the command above with `--workload scheduler` as well. Its
+`process_surfaces` case retains a zombie across removal and checks that the
+published exit code survives a different fallback code. Both tests failed in
+`red126` and passed in `green126`.
+
 ## Check process groups after their leaders leave and across exec
 
 2026-12-30, MOSS-020. The handler at `16593140` was absent from dispatch. Publishing it exposed
@@ -49,3 +70,12 @@ from the repository root.
 uv run scripts/kernel_validation.py run --manifest build/arm64-debug/moss-artifacts.json \
   --workload mm.transactions --workload mm.permissions --workload users.vm
 ```
+
+## Recheck pending signals after a temporary mask is withdrawn
+
+2026-12-30, ARM64 Debug `withdraw121`, `syscall_contracts/kernel_entry_edges`. When the
+interrupting signal disappeared, the return checkpoint restored the previous mask and left
+a newly eligible pending signal for a later syscall. A delivered handler hid this path by
+taking the mask into its own frame. Exercise the no-handler return path with a second pending
+signal using `uv run scripts/kernel_validation.py run --manifest build/arm64-debug/moss-artifacts.json
+--workload syscall_contracts --workload users.signals`.

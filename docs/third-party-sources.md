@@ -39,7 +39,7 @@ These verified hashes describe the original archives, not extracted directories 
 | Location | Imported scope and direct Moss changes |
 | --- | --- |
 | [busybox](../third_party/busybox) | Complete release. `include/platform.h` and `libbb/appletlib.c` retain the Moss compatibility guards. Added native `CMakeLists.txt`, `moss-host-tools/CMakeLists.txt`, explicit `moss-sources.cmake` and resolved `moss.config`. |
-| [mlibc](../third_party/mlibc) | Complete commit tree. Added native CMake sources/configuration and `sysdeps/moss` (moved from `src/userspace/mlibc/sysdeps`, with demo ABI headers). `options/ansi/generic/file-io.cpp` avoids seeking when there is no buffered offset to undo; RV64 `setjmp.S` guards floating-point saves/restores for the soft-float ABI. No upstream Meson rewrite is required. |
+| [mlibc](../third_party/mlibc) | Complete commit tree. Added native CMake sources/configuration and `sysdeps/moss` (moved from `src/userspace/mlibc/sysdeps`, with demo ABI headers). `options/ansi/generic/file-io.cpp` avoids seeking when there is no buffered offset to undo; RV64 `setjmp.S` guards floating-point saves/restores for the soft-float ABI. [The x87 `powl` implementation](../third_party/mlibc/options/ansi/musl-generic-math/powl.c) reads the volatile underflow factor once before squaring it. No upstream Meson rewrite is required. |
 | [frigg](../third_party/frigg), [libsmarter](../third_party/libsmarter), [freestnd-c-hdrs](../third_party/freestnd-c-hdrs), [freestnd-cxx-hdrs](../third_party/freestnd-cxx-hdrs) | Complete, unmodified commit archives, including licenses, documentation and unused architecture headers. Used as header dependencies. |
 | [compiler-rt](../third_party/compiler-rt) | `lib/builtins/`, `cmake/`, `include/`, `LICENSE.TXT`, `CREDITS.TXT`, `README.txt`, `Maintainers.md` from the compiler-rt archive; added a small native CMake entry point. Upstream builtins CMake targets run inside the same build graph. Sanitizers, tests and other runtimes are not imported. |
 | [cmake](../third_party/cmake) | Complete LLVM CMake archive, including license; used by compiler-rt. This is not an LLVM compiler source checkout. |
@@ -56,6 +56,34 @@ the caller's flags for `pipe2` to `SYS_PIPE2`. The [kernel VFS](../src/vfs/src/v
 `O_NONBLOCK` and `O_CLOEXEC` separately or together, applies them to both ends and rejects other pipe flags
 with `EINVAL`. `F_SETFL` updates `O_APPEND` and `O_NONBLOCK` on the shared open file description.
 `F_SETFD` controls `FD_CLOEXEC` per descriptor.
+
+The [poll adapter](adr/0060-wait-for-ordinary-descriptor-readiness.md) checks the target record
+layout and event masks against the [Moss ABI](../src/abi/include/moss/poll.h). Ordinary `read`,
+`write` and `poll` share the kernel descriptor table, including in managed ash. The
+[masked wait](adr/0061-share-poll-waits-with-atomic-signal-masks.md) uses slot 190 with
+nanosecond timeouts. Both `select` and `pselect` translate descriptor sets into at most
+256 records and count bits across the returned sets. The native mask represents signals
+1 through 31. The [signal adapters](adr/0062-reuse-signal-waits-and-inspect-pending-signals.md)
+implement `pause` and `sigsuspend` with an indefinite wait on zero descriptors. The latter
+supplies a temporary mask. `sigpending` converts the blocked pending bits from slot 191
+to the public `sigset_t`. Interactive BusyBox `top` waits for console
+input through slot 108 and still consumes each raw key with `MOSS_IOCTL_TRY_GETC`.
+
+[Console mode control](adr/0064-control-console-echo-and-input-mode.md) uses one
+[native ioctl](../src/abi/include/moss/terminal.h) per `tcgetattr`, `tcsetattr` or `tcdrain` call.
+`TCSANOW` applies the mode immediately. [Deferred changes](adr/0067-drain-console-output-before-changing-mode.md)
+drain output before applying the mode. `TCSADRAIN` keeps unread input and `TCSAFLUSH` discards it
+after the drain. `tcdrain` passes zero to `MOSS_IOCTL_DRAIN_OUTPUT` and leaves input and mode unchanged.
+[`tcflush(TCIFLUSH)`](adr/0066-discard-unread-console-input.md) discards unread input on the
+same terminal. Output flush selectors return `ENOTSUP` and unknown selectors return `EINVAL`.
+The adapter supports echo, canonical editing, CR-to-LF conversion, eight-bit input,
+`VMIN=1`, `VTIME=0`, [fixed `VEOF=4`](adr/0068-handle-canonical-console-eof.md) and
+[fixed `VKILL=21`](adr/0069-discard-canonical-input-with-ctrl-u.md). Unsupported settings
+and unknown actions return `EINVAL` before any ioctl.
+Managed ash uses `tcgetattr` and `tcsetattr(TCSANOW)` for `read -s` and `read -n`.
+The [BusyBox profile](../third_party/busybox/moss.config)
+enables `CONFIG_MONOTONIC_SYSCALL` for timeouts because Moss provides `CLOCK_MONOTONIC`
+and its realtime clock is unavailable.
 
 The `setuid`, `setgid`, `seteuid` and `setegid` adapters use the production syscall slots in
 [ADR-0038](adr/0038-keep-posix-credentials-in-process.md). The kernel retains the saved IDs across effective-only changes.
@@ -81,6 +109,12 @@ VFS includes supplementary groups alongside real IDs for `access` and effective 
 At each directory and at the target, VFS selects owner bits first, then group bits for any matching group,
 then other bits. New files take the creator's primary group.
 
+[Positioned I/O](adr/0071-position-regular-file-io.md) uses `SYS_PREAD` (192) and
+`SYS_PWRITE` (193) with a signed 64-bit offset. Both preserve the shared open position.
+`pwrite` honors its explicit offset on `O_APPEND` descriptions. A following `write`
+still appends. Nonseekable streams return `ESPIPE`. Archive files support reads
+and mutable ramfs files support both directions.
+
 The [ramfs resize contract](adr/0053-resize-mutable-ramfs-files.md) uses slots 54 and 55
 for `truncate` and `ftruncate`. The first checks the path with effective credentials.
 The second uses a writable open description, including after unlink. Both keep file offsets,
@@ -100,9 +134,15 @@ raises `SIGBUS` if the mapping permits the access. Shared archive mappings and d
 description. A read-only descriptor also limits later `mprotect` requests. The mlibc
 `shm_open` and `shm_unlink` wrappers use the volatile `/dev/shm` mount. Moss preserves
 `O_CLOEXEC` and `O_NONBLOCK`. Its open adapter consumes `O_NOFOLLOW` because the VFS
-has no symbolic links. [Live shared mappings](adr/0059-resize-the-final-shared-ramfs-page-in-place.md) allow size changes
-within the final page. Changes to the page count return `EBUSY`. Unlink and
-name reuse leave the original mapping intact.
+has no symbolic links. Unlink and name reuse leave the original mapping intact.
+
+With live `MAP_SHARED` mappings, ramfs files and `/dev/shm` objects can
+[grow across page boundaries](adr/0063-grow-live-shared-ramfs-mappings.md) and
+[shrink to zero](adr/0070-revoke-truncated-shared-ramfs-pages.md). `truncate`, `ftruncate` and
+`O_TRUNC` preserve the backing object, open file positions, mapping ranges, offsets and protections.
+Shrinking clears the [unused tail of the final page](adr/0059-resize-the-final-shared-ramfs-page-in-place.md)
+and revokes whole pages past EOF in every shared view. Access to those pages raises `SIGBUS`
+if permissions allow it. When `ftruncate` grows the file again, newly exposed bytes read as zero.
 
 Anonymous mappings require fd `-1` and offset zero.
 The kernel accepts `MAP_PRIVATE | MAP_ANONYMOUS` or
@@ -137,7 +177,10 @@ passed on QEMU. Physical Raspberry Pi 3B+ acceptance remains open.
 
 On managed fork the parent retries a transient `EAGAIN` from child attachment with the same
 reservation and domain. Retries are bounded. A failed attachment retains the existing cleanup
-path. The [host test](../scripts/tests/test_userspace_build.py) injects the transient error.
+path. The delay uses `nanosleep_ns` to pass an explicit null remaining-time pointer,
+while the public sleep adapter keeps its writable remainder. The
+[host test](../scripts/tests/test_userspace_build.py) injects the transient error and
+checks both native sleep arguments.
 
 ARM64, x64 and RV64 use static mlibc. The [BusyBox configuration](../third_party/busybox/moss.config) and
 [CMake source list](../third_party/busybox/moss-sources.cmake) select 28 BusyBox applets including both shell names
@@ -153,7 +196,12 @@ The mlibc `sysconf` CPU and page counts and the `sysinfo` memory figures used by
 for process data. `top` also reads system counters and console input through these adapters. `sleep` uses
 the mlibc adapter for `SYS_NANOSLEEP`.
 
-The production initramfs contains `/init.elf`, `/code-authority-service.elf`, `/file-service.elf`, `/namespace-service.elf`, `/process-service.elf`, `/pipe-service.elf`, `/console-service.elf`, `/moss-file.elf`, `/moss-process.elf`, `/moss-domain.elf` and `/busybox.elf`. The embedded init trampoline starts `/init.elf`, which launches the capability-backed services and supervises interactive ash with `PATH=/`. `/moss-file.elf` opens `/scratch` through the namespace service and reads or writes through the returned file endpoint, independently of the kernel VFS. The Code Authority Service receives only delegated approval rights and requests from the supervisor; executable policy for ordinary programs remains pending. The validation initramfs instead provides `/validation.elf`, including the signal regression cases, which the same trampoline selects first. Standalone shell applet lookup re-executes `/busybox.elf`, so selected commands and `sh` work without applet symlinks or `/proc/self/exe`. Job control and a terminal line editor remain disabled. RV64 uses `rv64imac/lp64`; builtins supply compiler-generated arithmetic helpers, including the soft-float helpers needed by mlibc. There is no dynamic linker or Linux binary-compatibility promise.
+The production initramfs contains `/init.elf`, `/code-authority-service.elf`, `/file-service.elf`,
+`/namespace-service.elf`, `/process-service.elf`, `/pipe-service.elf`, `/console-service.elf`,
+`/moss-file.elf`, `/moss-process.elf`, `/moss-domain.elf`, `/busybox.elf`, `/loader-service.elf`,
+`/loader_probe.elf` and `/loader_libc_probe.elf`.
+
+The embedded init trampoline starts `/init.elf`, which launches the capability-backed services and supervises interactive ash with `PATH=/`. `/moss-file.elf` opens `/scratch` through the namespace service and reads or writes through the returned file endpoint, independently of the kernel VFS. The Code Authority Service receives only delegated approval rights and requests from the supervisor; executable policy for ordinary programs remains pending. The validation initramfs instead provides `/validation.elf`, including the signal regression cases, which the same trampoline selects first. Standalone shell applet lookup re-executes `/busybox.elf`, so selected commands and `sh` work without applet symlinks or `/proc/self/exe`. Job control and a terminal line editor remain disabled. RV64 uses `rv64imac/lp64`; builtins supply compiler-generated arithmetic helpers, including the soft-float helpers needed by mlibc. There is no dynamic linker or Linux binary-compatibility promise.
 
 The namespace service resolves flat root names and delegates per-file SEND authority. Lookup of a missing name
 fails unless the client requests creation. The supervisor passes the file service read-only access to the boot
@@ -180,7 +228,12 @@ dependencies and runtime coverage together. Arbitrary BusyBox `.config` files ar
 
 mlibc headers and configuration are generated/copied into the build sysroot. Its math, regex and static-runtime objects feed `libc.a`. Two host-native BusyBox generators produce the applet and usage tables using the upstream generation code. BusyBox and the libc probe link real CMake libraries, then produce the existing stripped validation ELF paths. All generated files stay in the build tree; compiler dependency files drive rebuilds after direct edits to vendored source.
 
-Host requirements remain external: Clang/Clang++ and LLVM binutils/LLD, CMake 3.31 or newer, Ninja, Python/uv and the repository's Python dependencies. BusyBox's host generators require a working host C compiler/libc, POSIX shell utilities and bzip2. QEMU is required only to run guest tests. The normal preset commands in the README are unchanged. With these tools installed, the target-source build works offline; `uv sync` itself still needs preinstalled packages or its package cache.
+The host build requires Clang/LLVM 23 or newer with LLD and LLVM binary tools, CMake 3.31 or newer,
+Ninja, uv and the project's Python environment. BusyBox's two host generators need a native C compiler
+and runtime. On Windows, install the Visual Studio C++ Build Tools and Windows SDK.
+The [header generator](../scripts/gen_busybox_headers.py) uses Python's `bz2` module.
+No POSIX shell or external `bzip2` executable is required. Configure and build work without QEMU.
+Install QEMU to run the guest tests. Offline builds require the host tools and installed or cached uv dependencies.
 
 Repository-wide format, Ruff and clang-tidy runs exclude `third_party/` to preserve upstream source style. Git attributes also disable automatic line-ending conversion there, preserving archive bytes. Format new Moss CMake integration files explicitly when editing them. Original license files and embedded notices are authoritative; this inventory does not replace their redistribution requirements.
 

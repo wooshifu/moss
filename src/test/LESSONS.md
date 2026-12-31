@@ -1,5 +1,15 @@
 # 内核验证回归经验
 
+## Observe adoption outcomes separately from process removal
+
+2026-12-30. The ARM64 RelWithDebInfo `falsepass126` run still passed after forcing
+the CPU 1 reader to exit with code 98. Automatic reaping made the failure invisible
+to PID 1. The same forced failure was detected in `caught126` after requiring
+independent success records from both descendants. Run
+`uv run scripts/kernel_validation.py run --manifest build/arm64-relwithdebinfo/moss-artifacts.json
+--workload users.signals`. See the [process lesson](../process/LESSONS.md#check-both-orders-of-orphan-adoption)
+for the separate wakeup and retained-status checks.
+
 ## Keep synthetic runqueues local to scheduler validation
 
 2026-12-30, `x64-debug` CTest 18, catalog 112. The guest disappeared during
@@ -91,4 +101,16 @@ if readiness fails. See [the two failed boots and rerun](../../moss-todo.md#3137
 
 ```sh
 uv run scripts/kernel_validation.py run --manifest build/arm64-debug/moss-artifacts.json --workload mm.concurrent
+```
+
+## Assert the origin and effect of a return frame
+
+2026-12-30, `x64-debug`, catalog 124, `syscall_contracts/kernel_entry_edges`. The privileged
+probe changed status after setting a user CS. A successful return alone passed even when the
+handler performed the user checkpoint. Set the architectural origin field and check
+`from_user()`. A pending syscall restart must survive both a kernel return and a user frame
+without a current thread. It must clear on the next user return with the thread restored.
+
+```sh
+uv run scripts/kernel_validation.py run --manifest build/x64-debug/moss-artifacts.json --workload syscall_contracts
 ```

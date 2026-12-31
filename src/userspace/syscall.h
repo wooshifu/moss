@@ -408,6 +408,14 @@ static inline long read(int fd, void *buf, long count) { return syscall3(SYS_REA
 
 static inline long write(int fd, const void *buf, long count) { return syscall3(SYS_WRITE, fd, (long)buf, count); }
 
+static inline long pread(int fd, void *buf, long count, long offset) {
+  return syscall6(SYS_PREAD, fd, (long)buf, count, offset, 0, 0);
+}
+
+static inline long pwrite(int fd, const void *buf, long count, long offset) {
+  return syscall6(SYS_PWRITE, fd, (long)buf, count, offset, 0, 0);
+}
+
 static inline long dup(int oldfd) { return syscall1(SYS_DUP, oldfd); }
 
 static inline long dup2(int oldfd, int newfd) { return syscall2(SYS_DUP2, oldfd, newfd); }
@@ -443,9 +451,10 @@ static inline long clock_getres_ns(unsigned long *ns) {
   return syscall2(SYS_CLOCK_GETRES, MOSS_CLOCK_MONOTONIC, (long)ns);
 }
 
-static inline long nanosleep_ns(unsigned long *ns) { return syscall2(SYS_NANOSLEEP, (long)ns, 0); }
-
 #endif // MOSS_SYSCALL_RAW_ONLY
+
+// 不请求剩余时间时仍须清零第二个参数，不能沿用调用前的寄存器值。
+static inline long nanosleep_ns(const unsigned long *ns) { return syscall2(SYS_NANOSLEEP, (long)ns, 0); }
 
 // ============================================================================
 // TopInfo — legacy fixed-capacity native scheduler diagnostics

@@ -6,6 +6,8 @@
 module;
 
 #include <moss/monitor.h>
+#include <moss/poll.h>
+#include <moss/terminal.h>
 
 // ============================================================================
 // Linker script symbols (all architectures)
@@ -124,6 +126,9 @@ unsigned long long get_current_pgd_phys() noexcept;
 // Console and event wait bridges keep VFS and drivers independent of process.
 extern void (*g_x64_uart_rx_handler)() noexcept;
 void console_rx_init() noexcept;
+bool console_rx_ready() noexcept;
+bool console_flush_input() noexcept;
+void moss_poll_notify() noexcept;
 int console_getc_blocking() noexcept;
 int console_try_getc() noexcept;
 // Event owners register waiters while locked, then unlock before commit.
@@ -238,6 +243,14 @@ export namespace moss::abi {
 // Import the C wire layouts once. Re-including them in several module units
 // produces distinct declarations under Clang's module ownership diagnostics.
 using DomainInfo = ::moss_domain_info;
+using PollFd = ::moss_pollfd;
+using PollEvent = ::moss_poll_event;
+using TerminalIoctl = ::moss_terminal_ioctl;
+using TerminalFlag = ::moss_terminal_flag;
+using ::MOSS_PPOLL_SELECT;
+using ::MOSS_TTY_VEOF;
+using ::MOSS_TTY_VKILL;
+static_assert(sizeof(PollFd) == 8 && __builtin_offsetof(PollFd, revents) == 6);
 using SystemInfo = ::moss_system_info;
 using ProcessInfo = ::moss_process_info;
 
@@ -319,14 +332,17 @@ inline auto user_program_size() noexcept -> moss::kernel::usize {
 // ============================================================================
 export namespace moss::abi::bridge {
 
+using ::console_flush_input;
 using ::console_getc_blocking;
 using ::console_rx_init;
+using ::console_rx_ready;
 using ::console_try_getc;
 using ::g_x64_uart_rx_handler;
 using ::get_current_pgd_phys;
 using ::moss_commit_io_wait;
 using ::moss_heap_allocate;
 using ::moss_io_wait_interrupted;
+using ::moss_poll_notify;
 using ::moss_prepare_io_wait;
 using ::moss_signal_broken_pipe;
 using ::moss_slab_alloc_pages;

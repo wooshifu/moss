@@ -25,19 +25,11 @@ public:
                               const shared_ptr<mm::SharedPages> &memory, const vfs::ramfs::PrivateView &file = {},
                               usize first_page = 0) noexcept {
   using namespace process;
-  usize count = 0;
-  if (memory) {
-    const auto available = first_page < memory->count() ? memory->count() - first_page : 0;
-    count = moss::min<usize>(available, size / PAGE_SIZE);
-    if (count != size / PAGE_SIZE && !(flags & vma_flags::FILE_MAPPING)) {
-      return -errc::EINVAL;
-    }
-  }
   auto transaction = space.lock_vm();
   const auto admit = [&](VirtAddr address) {
     return mm::PageTableManager::is_user_range(address, size) &&
-           space.add_vma(address, address + size, flags, VmaType::MMAP, file.data, 0, file.size, memory,
-                         count ? memory->pages() + first_page : nullptr, count, file.owner);
+           space.add_vma(address, address + size, flags, VmaType::MMAP, file.data, 0, file.size, memory, first_page,
+                         file.owner);
   };
   // A hint cannot replace an existing mapping. The cursor advances only on success.
   VirtAddr address = hint ? hint : space.mmap_next;
@@ -200,7 +192,8 @@ long sys_mmap(long addr, long length, long prot, long flags, long fd, long offse
     if (mode == MAP_SHARED) {
       vfs::ramfs::SharedView view{};
       const auto first_page = static_cast<usize>(offset) / PAGE_SIZE;
-      if (const auto error = vfs::ramfs::map_shared(proc->fd_table(), fd, (prot & PROT_WRITE) != 0, view)) {
+      if (const auto error = vfs::ramfs::map_shared(proc->fd_table(), fd, (prot & PROT_WRITE) != 0,
+                                                    user_space::revoke_file_pages, view)) {
         return error;
       }
       const u32 ceiling = view.writable ? 0U : vma_flags::READ_ONLY_ALIAS;

@@ -260,7 +260,7 @@ long instruction_control(long op, long marker) {
                                      .backing_offset = 0,
                                      .backing_size = sizeof(instruction_backing),
                                      .shared_pages = nullptr,
-                                     .shared_page_count = 0};
+                                     .first_page = 0};
   const bool populated = mm::resolve_user_demand_fault(context, instruction_address, mm::UserFaultAccess::Execute);
   pte = Tables::get_user_pte(instruction_root, instruction_address);
   const bool reused = ut::expect(populated && pte && pte->is_valid() && pte->get_phys_addr() == original);

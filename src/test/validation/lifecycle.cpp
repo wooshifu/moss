@@ -72,11 +72,7 @@ extern "C" void moss_validation_dispatch_selected() noexcept {
 long lifecycle_control(long op, long arg1, long arg2) {
   if (op == 10 && is_lifecycle() && active_case) {
     const bool applications = ut::same_id(selection, "users.applications");
-    // Five is the midpoint of CTest's ten-cycle application profile, keeping
-    // the 30-second no-progress deadline sensitive to a real stall instead of
-    // aggregate host throttling. Core runs stay at 100 cycles to avoid making
-    // their 1,000/10,000-cycle profiles protocol-bound. Userspace and the host
-    // parser must use the same cadence.
+    // BusyBox workflows need more frequent progress checks. Match userspace and the host parser.
     const u64 interval = applications ? 5 : 100;
     if (!ut::expect(arg1 >= 0 && arg2 == (applications ? arg1 : 0))) {
       return 0; // Each declared core cycle must also complete its BusyBox child.

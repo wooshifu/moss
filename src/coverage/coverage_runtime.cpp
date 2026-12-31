@@ -107,7 +107,7 @@ bool append_record(const Registration &registration) {
       return false;
     }
   } else {
-    auto *counters = reinterpret_cast<const u64 *>(registration.counters);
+    const auto *counters = reinterpret_cast<const u64 *>(registration.counters);
     for (usize index = 0; index < registration.counter_count; ++index) {
       raw[MOSS_COVERAGE_RAW_HEADER_QWORDS + index] = counters[index];
     }

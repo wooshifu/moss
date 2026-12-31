@@ -303,7 +303,7 @@ bool setup_sigframe(Thread *thread, u32 signo, const Sigaction &sa) noexcept {
   asm volatile("fxsave64 %0" : "=m"(sf.fp)::"memory");
 #endif
   sf.signo = signo;
-  sf.saved_mask = thread->signal_mask;
+  sf.saved_mask = thread->interrupted_wait_mask ? *thread->interrupted_wait_mask : thread->signal_mask.load();
   sf.saved_on_alt_stack = thread->on_alt_stack;
   sf.previous = thread->active_signal_frame;
   if (copy_to_user(sigframe_sp, &sf, sizeof(sf)) != 0) {
@@ -327,6 +327,7 @@ bool setup_sigframe(Thread *thread, u32 signo, const Sigaction &sa) noexcept {
   frame.sp = handler_sp;
   frame.argument(0) = signo;
   thread->active_signal_frame = sigframe_sp;
+  thread->interrupted_wait_mask.reset();
   thread->signal_mask = (thread->signal_mask | sa.mask | sig::sigmask(signo)) & ~sig::UNCATCHABLE_MASK;
   thread->on_alt_stack = use_altstack || thread->on_alt_stack;
   return true;
@@ -410,13 +411,19 @@ u32 do_signal_checkpoint(Thread *thread) noexcept {
 
   // Process all pending signals (lowest numbered first)
   while (signal_pending(thread)) {
-    u32 signo = dequeue_signal(thread);
-    if (signo == 0) {
-      break;
+    u32 signo = 0;
+    Sigaction sa{};
+    {
+      // Take the pending bit and its disposition together, before any frame copy or stop.
+      containers::LockGuard<containers::IrqSpinLock> guard(proc->signal_state_lock_);
+      signo = dequeue_signal(thread);
+      if (signo == 0) {
+        break;
+      }
+      if (signo < sig::NSIG) {
+        sa = proc->signal_state_.actions[signo];
+      }
     }
-
-    // Determine handler
-    const Sigaction sa = signo < sig::NSIG ? proc->signal_action(signo) : Sigaction{};
 
     // Uncatchable signals use their default action regardless of sigaction.
     if (signo == sig::SIGKILL || signo == sig::SIGSTOP || sa.handler == SIG_DFL) {

@@ -2,7 +2,7 @@
 
 The validation executable links the same production object modules and follows the same boot, memory, VFS, scheduler, userspace entry and exec paths as `moss.elf`. Its initramfs contains deterministic fixtures and real userspace validation programs. The framework is `ut_kernel`, from `unit_kenel`, not Unity.
 
-`users.ipc` and `moss-production-boot` exercise capability-backed control IPC and Memory Objects used by production. The production file-descriptor probe opens a file with close-on-exec, duplicates and replaces descriptors, queries open status, checks minimum-descriptor allocation and descriptor flags, distinguishes missing paths and bad descriptors, and imports a transferable File Object Capability while rejecting a send-only one. It compares descriptor metadata with a namespace path query, checks a missing and an invalid path, and lists the native flat root with a shared directory cursor across duplication. It then forks and executes a new managed image: a constructor sees the original closed, the new image retains the replacement, and the parent retains its original descriptor. Finally, it fills its descriptor table and verifies that a rejected `O_TRUNC` open leaves the file contents intact.
+`users.ipc` and `scripts/check_production_boot.py` exercise capability-backed control IPC and Memory Objects used by production. The production file-descriptor probe opens a file with close-on-exec, duplicates and replaces descriptors, queries open status, checks minimum-descriptor allocation and descriptor flags, distinguishes missing paths and bad descriptors, and imports a transferable File Object Capability while rejecting a send-only one. It compares descriptor metadata with a namespace path query, checks a missing and an invalid path, and lists the native flat root with a shared directory cursor across duplication. It then forks and executes a new managed image: a constructor sees the original closed, the new image retains the replacement, and the parent retains its original descriptor. Finally, it fills its descriptor table and verifies that a rejected `O_TRUNC` open leaves the file contents intact.
 
 `users.ipc/memory_object` checks [mapping lifetime](#vm-and-memory-object-regressions)
 and denies raw boot-archive access outside the initial supervisor. At production
@@ -46,9 +46,21 @@ uv run cmake --build --preset arm64-debug
 uv run ctest --preset arm64-debug-test
 ```
 
-Routine CTest runs only short per-suite `moss-functional-*` guests, four split `moss-framework-*` selftests, and `moss-supervisor-reset`; each registered test has a 5 s CTest deadline. Long production-boot, application, GDB console, PVH initrd, benchmark and stability tests are deleted from the default target. Their runner CLIs remain available for explicit manual runs, but `test-kernel` no longer invokes them. Use `kernel_validation.py run` for validation; the normal runner does not dispatch tests. Configure with `-DMOSS_BUILD_TESTS=OFF` to exclude validation images and validation userspace programs.
+Routine CTest runs short `moss-functional-*` guests, `moss-framework-*` selftests
+and `moss-supervisor-reset` with a 5 s deadline per test. The four suites selected
+by `--selftest` are `self`, `self.fail`, `self.panic` and `self.timeout`. ARM64 CTest
+adds `self.fault`. Use `--workload self.fault` to run it separately on ARM64.
+
+Production boot, application recovery, GDB console, PVH initrd, benchmark and
+stability probes require explicit CLI runs. `test-kernel` runs the CTest tests
+labelled `kernel`. Use `kernel_validation.py run` for validation. The normal runner
+does not dispatch tests. Configure with `-DMOSS_BUILD_TESTS=OFF` to exclude
+validation images and validation userspace programs.
 
 The default is QEMU TCG with four real online vCPUs and 2048 MiB RAM. CPU count is never silently clamped. The resource suite verifies work executed on every requested CPU and writes to owned memory beyond the old 256 MiB window. The present early mappings require RAM/device addresses below 4 GiB; the largest usable RAM size therefore depends on the firmware's physical layout. The default resource profile remains the baseline regression; additional machine/layout profiles verify image portability.
+
+The `users`, `users.ipc` and `users.console_irq` fixtures require CPU 1. The runner
+rejects single-CPU selection before loading a manifest. `users.libc` still supports one CPU.
 
 The `scheduler` workload requires at least two CPUs. Its enabled
 `migration_current_owner` regression protects the previously observed window
@@ -56,6 +68,35 @@ where migration could take a still-executing thread before its context was
 saved. It passes in the current nine-preset functional matrix; this bounded
 regression does not prove every scheduler interleaving. See the retained
 [diagnostic checkpoint](kernel-validation.md#scheduler-migration-diagnostic-checkpoint-2026-09-16).
+
+`scheduler.smp/competing_take` requires two or more CPUs. Two pinned workers
+observe the same task on a private CFS run queue before either attempts to
+remove it. Exactly one must succeed. The case checks queue counts, detached
+links, the current workers and heap recovery. It never executes the private task.
+CPU 0 then restricts the running CPU 1 worker to CPU 0 while the worker holds a lock.
+Only an explicit safe point after unlock may migrate it. The worker returns to CPU 1
+before reporting success.
+
+`mm.permissions/vma_boundaries` checks that an initial execute fault on an
+absent private read/write page leaves its mapping, page tables, resident count
+and allocator counts unchanged. The rejected fault reports neither stack
+growth nor a file boundary.
+
+`mm.concurrent/active_cow_oom_retry` keeps both CPUs on the target root across
+a failed COW fault and a one-page retry. A neighboring mapping keeps the leaf
+table alive. CPU 1 unmaps the private page, CPU 0 reuses the only free frame
+and checks the old address before either CPU can remap it. Both CPUs must then
+read the new marker through a read-only mapping and reject writes.
+
+`syscall_contracts/fork_page_failure_matrix` repeats page-table and stack
+allocation failures with the parent root active. A `fork_domain` handle copy
+must also roll back when the last frame is needed for COW or a demand fault.
+`users/fork_process_allocation_rollback` checks allocation of the child process,
+address space and shared ownership record, then forks successfully after each failure.
+
+`users.ipc/peer_death` holds a delivered Reply while another caller is queued.
+Closing the last receiver must wake the queued caller with `EPIPE` and preserve
+the delivered Reply until it is consumed once.
 
 `scheduler/ipc_priority_inheritance` uses the production run queues with
 synthetic threads to check transitive RT and CFS nice donations, multiple
@@ -65,6 +106,12 @@ before waking it, then transfers the donation to the actual claimant.
 `users.ipc` and production boot exercise that call lifecycle with ordinary
 threads. They do not yet establish end-to-end inversion bounds under an
 admitted real-time scheduling profile.
+
+`users.ipc/queued_reply_exit` covers backend exit while the delegated Reply is
+queued. In `received_reply_exit`, the backend has received both Replies before
+it exits. The parent keeps both receive endpoints open. Both callers must get
+`EPIPE`, the transferred handle must yield `EBADF`, both queues must be empty
+and a second call through the same endpoints must complete.
 
 Each functional suite boots once, executes its cases sequentially, and stops after failure. Subsequent suites get fresh guests. Panic and timeout self-checks each use their own guest. Five warmups and thirty recorded benchmark batches share one guest per scenario, not one boot per sample.
 
@@ -104,17 +151,72 @@ fails or hangs, the remaining budget permits an ELF-only `-readnever` attempt.
 Scripts, debugger logs and completed JSON snapshots are retained. Missing GDB,
 unusable symbols or capture errors produce partial diagnostics without changing
 the original verdict. Successful runs do not attach GDB. Ctrl-C/SIGTERM skips
-capture and reaps the guest; exited guests have no live snapshot. Each guest uses
-private Unix sockets, so concurrent presets do not share debugger ports.
+capture and reaps the guest. Exited guests have no live snapshot. Each guest uses
+private Unix sockets on POSIX or loopback TCP on Windows. If the temporary
+directory would make a Unix socket path exceed the portable limit, the
+runner uses a private directory under `/tmp` for the endpoints only. Report
+and fixture locations do not change.
 
-`--cpus`, `--memory-mib`, `--warmup`, `--samples`, `--iterations`, and `--order` are explicit overrides. `--machine`, `--cpu`, `--qemu` and `--dtb` select the runtime environment. `--expected-ram-mib` explicitly checks firmware-visible RAM when firmware reserves part of the installed RAM; it defaults to `--memory-mib` and is recorded separately. Ordinary host deadlines remain 30 s for startup, 60 s per guest, and 5 s per case except `pfa`, `users.signals`, `users.lifecycle` and the event benchmarks (30 s). The distinct `users.applications` workload has the progress-based budget below. An explicit `--case-timeout` overrides the case default, including a shorter value; `--guest-timeout` overrides the total guest budget, subject to the existing stability minimum. Reports retain `case_timeout_seconds`, its `case_timeout_kind` (`total` or `no_progress`), `guest_timeout_seconds` and each case's host-observed `elapsed_seconds`; these are not kernel microbenchmarks. Routine CTest entries use a 5 s deadline and a 2 s expected-fatal selftest case deadline. Ctrl-C or SIGTERM finalizes partial reports and terminates/reaps QEMU; workloads not started are recorded as such.
+`--cpus`, `--memory-mib`, `--warmup`, `--samples`, `--iterations`, and `--order` are explicit overrides.
+`--machine`, `--cpu`, `--qemu` and `--dtb` select the runtime environment.
+`--expected-ram-mib` checks firmware-visible RAM and is recorded separately.
+It defaults to the machine's firmware RAM setting for Raspberry Pi models and
+to `--memory-mib` otherwise.
+
+Ordinary host deadlines are 30 s for startup, 60 s per guest and 5 s per case.
+The case default is 30 s for `pfa`, `users.signals`, `users.console_irq`, `users.busybox`,
+`users.sysinfo`, `users.lifecycle` and all eight [additional benchmarks](#single-function-measurements).
+`users.applications` uses the progress-based budget below. `--case-timeout` overrides the case default,
+including a shorter value. `--guest-timeout` overrides the total guest budget, subject to the stability minimum.
+Reports retain `case_timeout_seconds`, its `case_timeout_kind` (`total` or `no_progress`),
+`guest_timeout_seconds` and each case's host-observed `elapsed_seconds`. These are host timings.
+CTest passes `--case-timeout 2` to every framework selftest. Ctrl-C or SIGTERM finalizes partial
+reports and terminates/reaps QEMU. Workloads not started are recorded as such.
 
 ## Storage and Platform Selection
 
 The manifest selects the architecture and `--machine` selects the QEMU board.
 For a functional run without `--workload`, the [runner](../scripts/kernel_validation.py)
 selects suites for that combination. Repeat `--workload` to run only the named
-suites. Each command uses the matching Debug manifest.
+suites. In this guide, `suite/case` identifies a result. Pass just the suite ID.
+
+Catalog 139 defines 44 functional suites across the three architectures.
+The runner stages JSON and JUnit together, then replaces JSON last. If a checkpoint
+write fails, it exits nonzero rather than retrying the write as a successful completion.
+This does not guarantee crash consistency across both files.
+
+Protocol v1 requires every selected case to run for a passing functional suite.
+An explicit `end.reason` other than `complete` cannot report success. Older
+records without `reason` still use the completion counts. A `fatal` record
+ends protocol events, not the plain-text diagnostic stream. The `self.fail`
+probe must fail its first case and leave its second case unrun. A nonzero
+guest `skipped` count is an error. The host marks unstarted cases `not_run`
+and reports them as skipped in JUnit.
+The default runs share 37 suites (390 cases).
+
+- [Routine CTest](../CMakeLists.txt) includes `drivers`, `storage`, `resources`, `mm`,
+  `mm.permissions`, `mm.transactions`, `mm.lifetime`, `mm.concurrent`, `mm.uaccess`,
+  `mm.tlb_broadcast`, `heap`, `containers`, `containers.smp`, `vfs.smp`, `interrupts.smp`,
+  `vfs`, `timers`, `scheduler`, `scheduler.smp`, `process`, `users`, `users.vm`, `users.frame`, `users.timers`,
+  `users.libc`, `users.sysinfo` and `users.exec`.
+- The default CLI run and coverage CTest also include `fdt`, `internals`, `page_table`,
+  `syscall_contracts`, `pfa`, `users.uaccess`, `users.signals`, `users.lifecycle`, `users.ipc`
+  and `users.busybox`.
+
+The totals include the platform additions and count selected functional suites and cases only.
+
+| Default machine | Additional suites | Default CLI suites / cases | Routine CTest suites / cases |
+| --- | --- | ---: | ---: |
+| ARM64 `virt` | `irqchip`, `users.console_irq`, `storage.virtio` | 40 / 398 | 29 / 220 |
+| x64 `q35` | `users.console_irq`, `mm.tlb_join.request_first`, `mm.tlb_join.cpu_first` | 40 / 393 | 30 / 221 |
+| RV64 `virt` | `mm.tlb_join.request_first`, `mm.tlb_join.cpu_first`, `storage.virtio` | 40 / 393 | 30 / 221 |
+
+Routine CTest omits `irqchip`. ARM64 coverage runs it with `--cpus 1` and repeats
+`internals` on GICv3 and `fdt` on `raspi3b`. Two suites require explicit selection
+with `--workload`. All three architectures support `users.applications`. Only x64
+supports `users.simd_fault`.
+
+Each command uses the matching Debug manifest.
 
 ```sh
 uv run scripts/kernel_validation.py run --manifest build/arm64-debug/moss-artifacts.json \
@@ -163,7 +265,22 @@ a successful affinity syscall alone is not placement evidence. The
 `users.uaccess` partial-copy cases close the writer before checking pipe EOF;
 they still verify fault handling and the exact bytes transferred.
 
-`users.signals` covers `SIGPIPE`/`EPIPE`, caught-signal interruption of empty
+QEMU and the [Pi runner](rpi3b.md#physical-kernel-suite-validation) share the live
+serial exchange for `users.signals` and `users.console_irq`. Each runner records
+successful writes in `serial_inputs`. A passing case requires all its inputs.
+Replaying the saved output never writes to the console.
+
+[Canonical EOF](adr/0068-handle-canonical-console-eof.md) is tested by
+`users.signals/console_eof`. The first Ctrl-D returns the buffered byte.
+The second returns zero. A later line remains readable and the raw read
+returns a literal Ctrl-D. `users.signals/console_kill` discards empty and nonempty
+input with [Ctrl-U](adr/0069-discard-canonical-input-with-ctrl-u.md) and checks
+raw delivery. Production boot checks the echoed line, BusyBox `cat` output and
+the next prompt.
+
+`users.signals` requires at least three CPUs. The console reader probe pins its
+two readers to CPU 1 and CPU 2 while the parent observes them from CPU 0.
+The suite covers `SIGPIPE`/`EPIPE`, caught-signal interruption of empty
 reads and full writes, ignored/blocked signals that must not interrupt I/O,
 positive partial-write counts, and wakeup respecting CPU affinity. The signal
 sender and interrupted parent check their CPU 1/CPU 0 assignments through
@@ -175,12 +292,41 @@ does not treat preparation nanosleep as pipe readiness and is absent from the
 production image. These are focused regressions, not complete pipe, job-control,
 immediate-migration or deterministic SMP acceptance.
 
+`users.signals/adoption` runs directly in PID 1 to verify
+[ordinary reparenting](adr/0065-transfer-ordinary-children-on-exit.md).
+It checks a live orphan and an existing zombie, group selection, one-time status
+consumption and automatic reaping under either explicit `SIG_IGN` or
+`SA_NOCLDWAIT`. Another child waits for pipe EOF on CPU 1. The parent's exit
+closes the last writer during teardown. Both descendants must report successful
+checks independently of the discarded statuses. A separate four-generation
+test keeps PID 1's child alive while a stopped descendant is adopted.
+`containers/map_and_wait_edges` checks
+that the child-list transfer can reuse existing entries under heap exhaustion.
+
+In `users/pipe_atomic_write`, two blocked writers each send four 4,096-byte
+records. Records can arrive from either writer first. The reader checks each
+byte, each writer's sequence and EOF after all eight records. A second phase
+checks 65,600 bytes in order with 1,025-byte drains. `vfs/pipe_edges` checks that
+a read across wrap uses two contiguous copies. A short copy in the second span
+must leave the rest of the ring readable in order. Closing the last reader
+after partial progress must yield 5,121 bytes and `SIGPIPE`; the next write
+must return `EPIPE` with a new signal. In `vfs/pool_exhaustion`, a missing
+second output page causes `EFAULT` after the first descriptor number is copied.
+Neither descriptor may be installed. Returning one page allows the same pair to succeed.
+Test both native `long` descriptors and the two `int` descriptors from [flagged `pipe2`](adr/0037-publish-pipe-flags-with-descriptors.md).
+`users.uaccess/partial_pipe_read` repeats the `pipe2` boundary through the user syscall.
+Check that neither number is open on failure, that the retry reuses both slots with
+`O_NONBLOCK` and `FD_CLOEXEC`, and that the original pipe still delivers its data and EOF.
+
 The `users.signals/pid_lifecycle` case creates 300 sequential children, crossing
 both the 255-user-ASID capacity and the former 256-entry signal-state boundary.
 Each child writes a distinct nonzero pattern at the same user virtual address,
 alternates affinity between CPU 0 and CPU 1, verifies its reported CPU after a
 sleep/wakeup, and checks the pattern across eight bounded redispatches. The
-parent's value at that address must remain zero. The eight yields add repeated
+parent's value at that address must remain zero. The parent keeps SIGUSR1
+blocked and pending for all 300 forks. Children inherit the mask with no
+pending signal. The parent must receive one delivery after unblocking.
+The eight yields add repeated
 TLB use without turning this boundary regression into an unbounded stress test.
 
 ```sh
@@ -207,7 +353,7 @@ uv run scripts/kernel_validation.py run --manifest build/arm64-debug/moss-artifa
 
 ## Production Boot
 
-`moss-production-boot` freezes the production kernel and copies the initramfs,
+`scripts/check_production_boot.py` freezes the production kernel and copies the initramfs,
 adds `/moss-init-selftest` only to its QEMU copy, then boots four vCPUs with
 2 GiB. It rejects an unknown namespace path, opens `/scratch` and
 writes and reads through the userspace file service, executes
@@ -215,7 +361,12 @@ writes and reads through the userspace file service, executes
 after child reaping, exits the shell and verifies the same file survives its
 restart, kills and restarts the namespace service while requiring the file
 contents to survive, then kills the file service and requires new service
-instances with empty volatile contents. A prompt or echoed input alone cannot pass.
+instances with empty volatile contents. After the last service restart,
+the probe launches 32 external BusyBox shells in succession. It requires
+each child's numbered greeting, the parent's matching success line and
+the next prompt. A prompt or echoed input alone cannot pass. The next pipeline
+must deliver `one` and `two` through `cat`, close the writer and report its exit
+status 7 through `pipefail` before the interactive prompt returns.
 It also writes and reads a 300-byte value through the shared Memory Object
 data path, beyond the 256-byte control-message limit.
 Panics, validation output, unexpected exit
@@ -241,14 +392,13 @@ uv run scripts/check_production_boot.py --manifest build/arm64-debug/moss-artifa
 ```
 
 The optional GDB probe supports ARM64 Debug on the fixed QEMU virt platform.
-Pass either `gdb-multiarch` or a native `gdb` with the required remote-target
-support; CTest resolves those names in that order and fails configuration if
-neither exists instead of silently omitting the controlled probe.
-It freezes matching production symbols, stops at the first VFS console read
+Pass `gdb-multiarch` or a target-capable `gdb` with `--gdb` when running the
+script directly. CMake configuration does not require GDB.
+The probe freezes matching production symbols, stops at the first VFS console read
 after the prompt, injects the first command and verifies its arrival through
 UARTFR before resuming. It does not consume FIFO bytes or patch kernel state.
 The same shell workflow must finish; missing barrier evidence, debugger failure
-or the unchanged 30-second timeout fails the run. The generated GDB script and
+or the 90-second GDB timeout fails the run. The generated GDB script and
 debugger log accompany the ordinary serial log and report. This checks console
 readiness, not general concurrent-reader or scheduler handoff correctness.
 
@@ -261,15 +411,18 @@ before waiter registration or cover multiple readers.
 
 ## x64 PVH Initrd Contract
 
-`moss-pvh-initrd` freezes and hashes the production x64 kernel/initramfs, then
+`scripts/check_x64_pvh_initrd.py` freezes and hashes the production x64 kernel/initramfs, then
 boots the same kernel with two initramfs sizes and two RAM layouts. It checks
 that the logged interval matches the real file and moves when QEMU changes the
 PVH module placement. Missing and zero-length module descriptors, malformed
-newc data, and a valid archive without `/validation.elf` or `/busybox.elf` must
-produce their exact errors before the boot-completed marker. The zero-length
-case uses QEMU's GDB remote protocol only to alter the bootloader-owned module
-descriptor at the real ELF entry; it does not patch kernel code or require an
-external GDB executable. This follows the [Xen PVH boot
+newc data and a valid archive missing the required init executable must produce
+their exact errors before the boot-completed marker. `empty-memory-map` checks
+zero entries, `null-memory-map` keeps the count but clears the pointer, and
+`ram-cross-limit` extends the last possible RAM page one byte beyond 4 GiB.
+`memory-map-cross-limit`
+retains the entry count and places the last eight bytes of the table above the
+4 GiB boundary. The harness uses QEMU's GDB remote protocol to change bootloader
+data at the ELF entry. Kernel code remains unchanged. This follows the [Xen PVH boot
 ABI](https://xenbits.xenproject.org/docs/unstable/misc/pvh.html).
 
 ```sh
@@ -302,18 +455,17 @@ and then forks, execs and reaps a new BusyBox ash running all nine selected appl
 It verifies the uname-derived `HOSTNAME=moss`, exact captured stdout, pipeline
 results, directory/file cleanup and exit status. An independent counter advances
 only after a successful application workflow; `application_cycles` must match
-the core count. One warmup is excluded from both counts. Every **10** completed
-cycles records exact resource recovery, giving a baseline and completion checkpoint
-for CTest's 10-cycle run (or **101 checkpoints** with `--iterations 1000`). The original core-only
+the core count. One warmup is excluded from both counts. The guest records a
+baseline and checks resource recovery every **five** cycles. The core-only
 workload still records every 100 cycles and reports zero application cycles.
 
-This is an explicit CLI workload (`users.applications`), not a routine CTest entry.
-The former 10-cycle CTest passed `--iterations 10`, so its 30 s **no-progress**
-watchdog observed the baseline and completion checkpoint and its total budget was
-90 s, with another 60 s for CTest cleanup/reporting. Direct invocation keeps the
-1,000-cycle default unless `--iterations` supplies another checkpoint-aligned
-count. A short explicit total budget still terminates a progressing guest.
-Select `--workload users.applications` explicitly to include repeated applications.
+Select `--workload users.applications` explicitly. Routine CTest skips this workload.
+For a short run, `--iterations 10` produces checkpoints at 0, 5 and 10 with a
+120-second total budget. The default 1,000 cycles produce 201 checkpoints with a
+6,060-second total budget. Each budget includes 30 seconds for startup and
+30 seconds per checkpoint, including the baseline. The 30-second no-progress
+watchdog resets only on valid progress. An explicit total budget can still
+terminate a progressing guest.
 
 The pinned ash profile enables upstream `ASH_BASH_COMPAT`, which contains
 pipefail. Scripts must successfully enable it; the text-pipeline probe additionally
@@ -351,11 +503,22 @@ namespace mutations for 64 lifecycles with exact pool/heap recovery.
 credential path. Supplementary groups, set-ID executables and complete POSIX
 permissions still need separate work.
 
+The `users.timers` suite requires at least three CPUs. `absolute_sleep` and
+`invalid_arguments` check [native clock IDs](adr/0073-validate-native-clock-ids.md),
+including equal tick resolution, a single nanosecond word, unchanged outputs
+on rejection and an already expired absolute deadline. Callers that do not
+request a remainder must still pass a zero second argument to native `nanosleep`.
+The managed-fork [host probe](../scripts/tests/test_userspace_build.py) checks both
+arguments while retrying a transient child attachment error.
 The `users.timers/cancel_in_flight` fixture waits until its CPU 1/CPU 2 actors
 have masked local IRQs before arming the real periodic timer. The callback
 must execute off those actor CPUs, so it cannot preempt a participant whose
 progress it deliberately waits for. The real cancellation and rejected-restart
 assertions, observation window and five-second host deadline are unchanged.
+A separate one-shot callback observes CPU 1 enter exit during expiry. CPU 2 must
+register its cancellation before CPU 1 exits, wait for dispatch to drain and
+reserve the timer again. CPU 0 checks that reservation after both children exit.
+The fixture retains the owner through cancellation. Thread destruction happens later.
 
 `timers/dispatch` checks ordinary setup and delayed registration of the second
 timer. Its unchanged 100 ms dispatch observation window begins only after both
@@ -376,8 +539,9 @@ Reports record `stability_release_seconds`. The default 30-second case budget be
 deadline, refreshed only by ordered checkpoints with advancing guest time.
 The overall guest budget is at least 30 minutes + startup budget + 60 seconds.
 Core-only stability remains the default. Full-profile stability must select
-`users.applications`; its interval-derived default total budget is **30060 s**,
-because completing 10000 actual workflows may take longer than 30 minutes.
+`users.applications`. Completing 10,000 real workflows may take longer than
+30 minutes. The default total budget is **60,060 seconds** for 2,001 checkpoints
+and startup. Both profiles continue running until the host releases the guest.
 Neither the minimum duration nor the cycle/resource requirements are reduced.
 The required stage matrix is all three architectures in both Debug and Release;
 one passing configuration does not establish that matrix or concurrency closure.
@@ -418,8 +582,21 @@ uv run scripts/check_heap_layout.py --manifest build/arm64-debug/moss-artifacts.
 ```
 
 The firmware check requires QEMU and dtc's `fdtget`/`fdtput`. It reuses an unchanged
-image with altered DTBs; ARM64 tests reserved regions, while RV64 also tests RAM
-bank shape/order/capacity. The heap-layout check requires an existing Ninja build
+image with altered DTBs. On ARM64 and RV64, `--case unaligned_reserved`
+checks the test reservation in the frozen DTB, loads a nonzero 8,193-byte
+pattern and checks it through QMP at zero free pages and after release. The
+validation guest holds the allocations until the runner sends `R` after a
+successful peak comparison. The `pfa` directory retains `reserved-before.bin`,
+`reserved-peak.bin` and `reserved-after.bin`. RV64 also tests RAM
+bank shape, order and capacity, plus missing and zero `/cpus/timebase-frequency`.
+OpenSBI can reject a missing property before the kernel starts. The runner records
+that firmware diagnostic separately from kernel rejection. A zero value must
+reach the kernel and fail hardware initialization. The separate `fdt/interrupt_controllers`
+case parses a private platform snapshot with valid RAM, two harts and PLIC contexts.
+An absent, empty, zero or oversized timebase must not retain the previous frequency.
+`fdt/parser_edges` checks a three-byte property. Neither case reinitializes live hardware.
+
+The heap-layout check requires an existing Ninja build
 and LLVM tools. It reuses that build's actual link command to create a disposable
 image with an overlapping heap limit; original artifacts and sources are untouched.
 Generated images, manifests, DTBs and reports remain under the supplied build directory.
@@ -469,16 +646,18 @@ Ownership snapshots ignore only hardware Accessed/Dirty state; address, permissi
 and software ownership bits remain protected by the hash. Framework self-checks
 verify this distinction without modifying an installed page table.
 
-The `users.user_ranges` case uses actual architecture syscalls to reject invalid
+The `users/user_ranges` case uses actual architecture syscalls to reject invalid
 debug pointers, kernel/overflow/reserved mmap ranges, unsupported flags and
 read-only/PROT_NONE output. It creates two adjacent anonymous VMAs and exercises
 copy-in, copy-out and pathname copying across their boundary, then removes one
 VMA and requires EFAULT. Bounded strings without a NUL return ENAMETOOLONG instead
 of silently using a truncated name. This follows the current Moss ABI:
-clock_gettime writes one u64 nanosecond value; zero-count read/write return EINVAL.
-These are policy checks, not recoverable CPU-fault tests: copy helpers and VFS
-buffer accesses still need fault fixups and VM lifetime protection (MOSS-002).
-The subsequent users case covers fork/exec/reaping; containers.smp covers CPU1.
+clock_gettime writes one u64 nanosecond value for ID 0 or 1 and rejects other IDs with EINVAL;
+zero-count read/write return EINVAL.
+For recoverable copy faults, check `mm.transactions/raw_copy_fixup` and
+`users.uaccess`. The `mm.uaccess` suite checks copies racing with unmap and
+fork. Full VM lifetime coverage remains open under MOSS-002.
+The next case is `users/fork_exec_exit_reap`. `containers.smp` covers CPU1.
 
 ## VM and Memory Object Regressions
 
@@ -524,12 +703,32 @@ For [ADR-0054](adr/0054-share-ramfs-pages-with-mappings.md), run these workloads
 - `vfs/writable_lifecycle` checks ownership in the sticky `/dev/shm` directory and cross-device rename.
 - `users.libc/static_runtime` checks names, exclusive creation, close-on-exec, descriptor permissions,
   coherence, unlink, name reuse and [live resize within the final page](adr/0059-resize-the-final-shared-ramfs-page-in-place.md).
-  A mapped store past the shortened EOF must read as zero after regrowth. Page count changes still return `EBUSY`.
-- `users.vm/partial_unmap` checks nonzero offsets, fork, split views and resize after the last unmap.
-- `syscall_contracts/memory_allocation_matrix` verifies allocation rollback and final frame recovery.
-  `mm.permissions/vma_boundaries` checks that each view lies inside the retained page list.
+  A mapped store past the shortened EOF must read as zero after regrowth. Exercise
+  [growth through new pages](adr/0063-grow-live-shared-ramfs-mappings.md) with both `ftruncate`
+  and extending writes. For [live truncation](adr/0070-revoke-truncated-shared-ramfs-pages.md),
+  exercise `truncate` on a ramfs file, `ftruncate` on a `/dev/shm` object and `O_TRUNC` through
+  both `open` and `shm_open`. Verify that open file positions and private snapshots stay intact
+  and that newly exposed bytes read as zero through existing shared views after regrowth.
+- `users.vm/partial_unmap` checks split views, nonzero offsets and growth from zero. After shrink,
+  a forked reader must receive `SIGBUS` when it rereads a removed page. A `PROT_NONE` alias must
+  raise `SIGSEGV` until access is restored, then `SIGBUS` while the page remains past EOF.
+- `syscall_contracts/memory_allocation_matrix` verifies rollback with zero or one free frame
+  and final frame recovery. Shrinking must preserve the first frame, remove the second page's
+  PTEs from both aliases and drop the second frame's reference count to zero. After regrowth,
+  both aliases must share a zero-filled page and retain their original permissions. Check the
+  same backing in an unpublished address space and heap recovery when the file becomes empty.
+- `mm.concurrent/file_shrink` orders a shrink on a second CPU between the fault's EOF check
+  and frame lookup. Check the EOF result, frame lifetime, zero-filled regrowth and cleanup.
+- `mm.permissions/vma_boundaries` checks owner-relative indices and release of unused staged pages.
 - `users.exec/mutable_snapshot_rollback` checks executable snapshots after page promotion.
-- `users.uaccess/partial_write` checks that short and failed overwrites leave unrelated bytes intact.
+- `users.uaccess/partial_read` and `partial_write` check short transfers and first-byte faults.
+  [Positioned I/O](adr/0071-position-regular-file-io.md) keeps the shared open position on both paths.
+  `syscall_contracts` checks the two slots, signed offsets, access errors and append behavior.
+  `users.libc/static_runtime` uses duplicate descriptions and a forked writer with a shared view.
+  For [overlapping transfers](adr/0072-preserve-overlapping-ramfs-transfers.md), check the same
+  file through a shared buffer across page boundaries, after trimming its first page and at EOF.
+  `syscall_contracts/memory_allocation_matrix` checks `ENOMEM` before any overlap is published,
+  non-overlapping reads under the same heap pressure and successful retries.
 - `vfs/devfs_edges` checks that `getdents` exposes `dev` and `shm` once in their respective
   parents, including copyout retry through a duplicated descriptor. `users.libc/static_runtime`
   enumerates `/dev` through `readdir`.
@@ -569,6 +768,36 @@ required by [ADR-0036](adr/0036-develop-a-general-purpose-hybrid-kernel.md).
 
 Run `syscall_contracts/filesystem_syscall_paths`, `vfs/syscall_error_paths`, `mm.uaccess`
 and `users.uaccess` for the [one-image I/O contract](adr/0044-bind-io-to-one-address-space.md).
+
+For [descriptor readiness](adr/0060-wait-for-ordinary-descriptor-readiness.md), run `syscall_contracts`,
+`vfs`, `users`, `users.libc`, `users.uaccess`, `users.timers` and `users.signals`. The full-pipe test
+waits until the writer has committed its poll sleep before draining the pipe. A handled signal
+interrupts the wait even with `SA_RESTART`. On ARM64 and x64 the `users.console_irq` runner sends
+one byte at each of two ready markers. The second byte survives two readiness probes and is
+consumed by exactly one read. Production boot also checks redirected `read -t` and interactive `top`.
+
+For [console input modes](adr/0064-control-console-echo-and-input-mode.md), run
+`vfs/devfs_edges` and `users.libc/static_runtime`. Independent opens and duplicated
+descriptors must observe mode changes. Rejected settings leave the old mode intact.
+Production boot waits for the prompt from managed ash `read -s -n 1 -t 2`, sends one
+public byte without a newline and requires only the explicit result before the next
+prompt. The following command must be echoed and produce its own output.
+
+The [masked wait](adr/0061-share-poll-waits-with-atomic-signal-masks.md) adds
+`syscall_contracts/kernel_entry_edges` for withdrawal of an interrupting signal and
+`users.libc/static_runtime` for exception-only waits at EOF. The same user suites check
+temporary mask installation, handler delivery, sigreturn and timer exhaustion.
+
+For [signal inspection and waits](adr/0062-reuse-signal-waits-and-inspect-pending-signals.md),
+run `syscall_contracts`, `users.signals` and `users.libc`. Check `kernel_entry_edges` for
+signal 31 and reserved bits. `sigaction_race` changes only the handler, then only the mask,
+then only the flags between copyout and replacement. The caller must receive the last
+old action and install its requested action. The `sigprocmask` and `sigaction_discard` cases exercise
+coalescing, repeated inspection, single delivery and removal of ignored signals.
+`static_runtime` verifies `sigpending` and `sigsuspend`. In `pipe_interrupted` the parent
+waits for the libc child to sleep in `pause` before sending `SIGUSR1`. Both waits return
+`EINTR` with `SA_RESTART` and preserve the caller's mask.
+
 Verify both bytes of a wrapped pipe transfer stay with the original image, the replacement
 image remains unchanged, and VFS pools and free pages return to their prior counts.
 
@@ -603,7 +832,7 @@ uv run scripts/kernel_validation.py run --manifest build/arm64-debug/moss-artifa
   --workload users.libc --workload users.exec --workload users.busybox
 ```
 
-`users.exec` has 28 cases. It checks malformed entry/header/load rejection, file
+`users.exec` has 32 cases. It checks malformed entry/header/load rejection, file
 and address wraparound, page-offset/alignment and reserved/overlap policy,
 PT_INTERP/PT_DYNAMIC, orphan file-backed TLS, bad environment pointers, combined
 argument/environment count and byte limits, exact accepted boundaries, and empty
@@ -617,14 +846,15 @@ process name, changing the open file's position, or leaking heap/pages/files.
 
 `mutable_snapshot_rollback` copies the real child ELF into writable ramfs and
 separately exhausts the runtime heap at argument storage, mutable-image object,
-shared control block, image bytes, address-space object, and a partially prepared
-VMA list. Every stage preserves the old address-space identity/root hash/name,
+image control block, image bytes, address-space object, a partially prepared
+VMA list and the address-space control block. Every stage preserves the old address-space identity/root hash/name,
 stack canary, sequential file offset, and the complete lifecycle-resource baseline.
 After pressure is released, the suite successfully fork/execs. `boundary_load_plan`
 executes an independently constructed ELF with non-page-aligned RX/RW segments. It
 checks file-prefix and cross-page bytes, BSS/page-tail zero fill, target code execution,
-RW writes, RX write faults and RW execute faults. `users.libc` also
-checks that successful exec retains an independent mutable-file snapshot, preserves
+RW writes, RX write faults and RW execute faults. The final four cases are
+`source_version`, `registration_gate`, `shared_thread_gate` and `startup_capability`.
+`users.libc` also checks that successful exec retains an independent mutable-file snapshot, preserves
 ordinary descriptors, and closes only descriptors marked close-on-exec. These
 checks close MOSS-016 for the documented fixed-address static subset. They do not
 cover multithreaded exec, dynamic linking/relocation, shared LOAD pages or kernel
@@ -636,13 +866,28 @@ pipelines, redirection, directory lifecycle, copy/rename and the combined
 application workflow. Repeated application acceptance is the separate
 `users.applications` workload described above.
 
+## Console input flushing and output draining
+
+Run `users.signals`, `vfs`, `vfs.smp` and `users.libc` to verify
+[input flushing](adr/0066-discard-unread-console-input.md) and
+[output draining](adr/0067-drain-console-output-before-changing-mode.md).
+In `console_multi_reader`, the runner sends `z` at each of two `MOSS_CONSOLE_FLUSH_READY`
+markers. Rejection and `TCSADRAIN` must preserve input. Both `TCIFLUSH` and `TCSAFLUSH`
+must clear poll readiness and raw input. After both readers block, the runner sends
+`ab` at `MOSS_CONSOLE_MULTI_READY`. Each reader must receive one fresh byte. The report
+records `7a`, `7a` and `6162`. The libc test checks the public calls and descriptor
+errors. The VFS tests cover writer contention and descriptor lifetime.
+
 ## User Floating-Point State
 
-On x64, `users.fork_exec_exit_reap` also checks x87 data/control, MXCSR and
+On x64, `users/fork_exec_exit_reap` also checks x87 data/control, MXCSR and
 XMM15 across yield and fork, child state changes without parent contamination,
 default state after exec, and real x87 invalid-operation termination followed by
 parent continuation. Exec validates argc/argv. `containers.smp` additionally
 checks inherited FP state on its actual CPU1 child and the surviving CPU0 parent.
+`users.signals/inheritance` checks both lanes of XMM0–XMM15, all eight 80-bit x87
+values, the x87 control, status and tag fields, and MXCSR across a fork inside a signal handler. Both parent and child must see
+the handler pattern after fork and recover the interrupted pattern on signal return.
 These checks do not cover every extended register, signal frame or CPU feature.
 
 The additional `users.simd_fault` workload requires a real unmasked SSE invalid
@@ -654,11 +899,23 @@ uv run scripts/kernel_validation.py run --manifest build/x64-debug/moss-artifact
   --workload users.simd_fault
 ```
 
-The current QEMU 11.1.1 TCG run fails this assertion: its CPU trace records #MF
-but no #XM. QEMU's [upstream explanation](https://github.com/qemu/qemu/commit/418b0f93d12a1589d5031405de857844f32e9ccc)
-distinguishes SSE status-flag emulation from trapping support. Do not replace the
-arithmetic with a software interrupt or classify its early return as a pass.
-SIMD-fault isolation remains unaccepted until exercised in a suitable environment.
+On a compatible Linux x64 host with access to KVM, run the same guest with
+hardware acceleration. The validation runner defaults to TCG. Explicit `--kvm`
+requires KVM and records the accelerator in `comparison_environment`. The
+`tcg_cache_mib` field is null on KVM. Measurements across different accelerators
+are incomparable.
+
+```sh
+uv run scripts/kernel_validation.py run --manifest build/x64-debug/moss-artifacts.json \
+  --kvm --workload users.simd_fault --workload users.frame --workload users.signals
+```
+
+[QEMU 11.1.3 results](../moss-todo.md#3151-architecture-variants-and-x64-simd-exception-delivery-2026-12-30)
+show the assertion passing on KVM and failing on TCG for all three x64 presets.
+An earlier QEMU 11.1.1 TCG trace recorded #MF without #XM. QEMU's
+[upstream explanation](https://github.com/qemu/qemu/commit/418b0f93d12a1589d5031405de857844f32e9ccc)
+distinguishes SSE status-flag emulation from trapping support. Keep the real
+arithmetic and require the child's `SIGFPE` wait status.
 
 ## Container Ownership
 
@@ -715,7 +972,11 @@ later batches must restore heap, physical pages, processes, threads, user/stack
 pages, descriptors and File references. Timer fixtures also require exact
 resource recovery and synchronous callback cancellation before stack teardown.
 
-Add a callback in `src/test/validation.cpp` and register it during `moss_validation_boot`:
+Register a kernel callback inside `register_benchmarks()` in
+[benchmark_control.cpp](../src/test/validation/benchmark_control.cpp).
+For a named callback such as `allocation_benchmark`, put the implementation in
+[benchmark_cases.cpp](../src/test/validation/benchmark_cases.cpp) and its declaration in
+[benchmark.hpp](../src/test/validation/benchmark.hpp).
 
 ```cpp
 bench::register_benchmark("bench.my_function", [](bench::Context& context) {
@@ -729,7 +990,19 @@ bench::register_benchmark("bench.my_function", [](bench::Context& context) {
 
 The three application-specific functions above are author-provided: prepare and cleanup return `bool`; the operation returns `void` and retains its result in the fixture for untimed validation. A failed prepare still invokes cleanup, so partially initialized fixtures must be safe to release. Cleanup failures invalidate the scenario. Refer to `allocation_benchmark` for a complete production example with bounded ownership and free-page accounting.
 
-Add the stable scenario ID to the host `CATALOG` in `scripts/kernel_validation.py`. Similarly, add functional cases with `ut::register_test` inside an explicit `ut::register_suite`, then update that suite's host catalog. IDs and descriptor strings must have static lifetime and use ASCII letters/digits or `_-.=/`, at most 80 characters. Capacities are 160 cases, 32 suites and 16 benchmarks. Change the workload version when changing its definition or fixture semantics.
+Add the `bench.*` ID to `CATALOG` in [kernel_validation.py](../scripts/kernel_validation.py).
+For functional cases, call `ut::register_test` inside `ut::register_suite` in
+[`declare_cases()`](../src/test/validation/registry.cpp) or a domain registration function.
+Match the host case order and, for user cases, the [userspace dispatch](../src/userspace/validation.c).
+Bump `CATALOG_VERSION` when identities or meanings change. Check `functional_workloads()`
+and [CTest registration](../CMakeLists.txt) separately for new suites.
+
+Use unique suite and benchmark IDs and unique case IDs within each suite.
+IDs need static lifetime and 1–80 ASCII letters, digits or characters from `_-.=/`.
+The [test registry](../src/test/framework/ut_kernel.hpp) holds 512 cases across 48 suites.
+The [benchmark registry](../src/test/framework/benchmark.hpp) holds 16 benchmarks.
+The guest registers all suites in the image, including selftests and explicit-only suites,
+before it filters cases by workload.
 
 Counters are ordered and frequencies are validated: ARM64 CNTFRQ/CNTVCT, RISC-V 64 DTB timebase/time, and x86 CPUID.15 or three bounded PIT-channel-0 calibration samples. A bounded pilot selects an operation count, then all batches keep it fixed. The worker is pinned to CPU 0; other CPUs stay online and normal interrupts remain enabled during measured kernel operations.
 
@@ -752,7 +1025,7 @@ operation, not an automatic runner side effect.
 
 ## Reports and Baselines
 
-Every run retains `results.json`, per-case `junit.xml`, and original `<workload>/serial.log` and `qemu.log`. The JSON records build/compiler flags, revision, dirty state, image/fixture hashes, QEMU arguments, resources, clock calibration, raw batches, completion, host termination reason and raw child exit status. Expected fatal self-checks retain both the expected and observed outcome.
+Completed runs retain `results.json`, per-case `junit.xml`, and original `<workload>/serial.log` and `qemu.log`. A local write failure may leave only the last complete checkpoint; check the exit status and `finalized` before using a report. The JSON records build/compiler flags, revision, dirty state, image/fixture hashes, QEMU arguments, resources, clock calibration, raw batches, completion, host termination reason and raw child exit status. Expected fatal self-checks retain both the expected and observed outcome.
 
 The validation build writes `<validation-image>.provenance.json` beside the image. Reports use that build-time record, not the current checkout's HEAD. An image/initramfs mismatch requires a rebuild; missing source records are marked `source_status: unrecorded`, not attributed to the current source. Keep source files stable while building: the source snapshot is recorded at link completion, not continuously during compilation.
 
@@ -783,7 +1056,8 @@ run-to-run noise ratio with `--max-noise` in a separate output run.
 The user confirmed **5% as the trial noise ceiling on 2026-09-15**. Use
 `--max-noise 0.05`; the CLI still requires an explicit value for a gate decision.
 This caps variability in both repeat groups, not the permitted slowdown.
-For example, replay a complete pinned x64 Release campaign with a new output filename:
+Set `perf_evidence` to your campaign directory and choose a new output filename.
+This example uses the historical pinned x64 Release path.
 
 ```sh
 perf_evidence=build/performance-pinned.uoPXu1/x64-release

@@ -112,17 +112,30 @@ void wake_and_migrate_edges() {
       const bool pending = original->sleep_handoff.load() == 2 && original->state == ProcessState::Sleeping &&
                            original->cpu == cpu && !original->se.rb_on_rq && !original->rt_on_rq;
       g_scheduler->commit_sleep();
-      const bool resumed = running_on(target, cpu);
+      const bool resumed = running_on(target, cpu) && !original->need_resched;
+      // Excluding CPU1 rules out self-selection. Only the unlocked checkpoint may move the worker.
+      containers::TicketSpinLock outer;
+      outer.lock();
       pin(cpu);
-      const bool requested = original->need_resched;
+      const bool requested =
+          !arch::interrupts_enabled() && !original->cpu_affinity_mask.test(target) && original->need_resched;
+      g_scheduler->check_need_resched();
+      const bool deferred = running_on(target, cpu) && original->preempt_count == 1 && original->need_resched;
+      outer.unlock();
+      const bool released = !arch::interrupts_enabled() && running_on(target, cpu) && original->is_preemptible() &&
+                            original->need_resched;
       g_scheduler->check_need_resched();
       const bool returned = running_on(cpu, target);
+      const bool consumed = !original->need_resched && original->is_preemptible() && !arch::interrupts_enabled();
       if (!returned) {
         ut::expect(g_scheduler->migrate_current(cpu));
       }
       ut::expect(pending);
       ut::expect(resumed);
+      ut::expect(deferred);
+      ut::expect(released);
       ut::expect(requested && returned);
+      ut::expect(consumed);
     }
   }
   if (restore_irqs) {
@@ -495,6 +508,12 @@ void try_lock_preemption() {
   arch::disable_interrupts();
   auto *original = CfsScheduler::get_current_task();
   CfsScheduler::set_current_task(&current);
+  const auto running = [&](u32 guards, bool pending, u64 preemptions) {
+    return CfsScheduler::get_current_task() == &current && current.cpu == cpu &&
+           current.state == ProcessState::Running && !current.se.rb_on_rq && !current.rt_on_rq &&
+           scheduler->get_cpu_nr_running(cpu) == 0 && current.preempt_count == guards &&
+           current.need_resched.load() == pending && scheduler->total_preemptions() == preemptions;
+  };
   const auto exercise = [&](auto &inner) {
     containers::TicketSpinLock outer;
     outer.lock();
@@ -507,14 +526,19 @@ void try_lock_preemption() {
     if (acquired) {
       inner.unlock();
     }
-    const bool outer_guarded = current.preempt_count == 1;
+    const bool outer_guarded = running(1, false, switches);
     current.rt.time_slice_remaining = 0; // Force RR expiry on this tick, independent of elapsed time.
-    current.need_resched = false;
     scheduler->scheduler_tick();
-    const bool deferred =
-        current.need_resched && current.state == ProcessState::Running && scheduler->total_preemptions() == switches;
+    const bool expired = current.rt.time_slice_remaining == rt_params::RR_TIMESLICE_NS && running(1, true, switches);
+    scheduler->check_need_resched();
+    const bool deferred = running(1, true, switches);
     outer.unlock();
-    return nested && refused && outer_guarded && deferred && current.preempt_count == 0;
+    const bool released = running(0, true, switches);
+    scheduler->check_need_resched();
+    const bool consumed = running(0, false, switches + 1);
+    scheduler->check_need_resched();
+    const bool once = running(0, false, switches + 1);
+    return nested && refused && outer_guarded && expired && deferred && released && consumed && once;
   };
   containers::TicketSpinLock plain;
   containers::IrqSpinLock irq_safe;
@@ -1881,7 +1905,17 @@ void process_surfaces() {
     ut::expect(manager.process_exists(first_proc->pid()));
     ut::expect(manager.find_process(first_proc->pid()).get() == first_proc.get());
     ut::expect(manager.terminate_process(first_proc->pid(), 3).has_value());
+    ut::expect(first_proc->state() == ProcessState::Terminated && first_proc->exit_code() == 3);
     ut::expect(manager.total_processes() == 0 && !manager.process_exists(first_proc->pid()));
+  }
+  auto zombie = manager.create_process();
+  if (ut::expect(zombie.has_value())) {
+    auto retained = *zombie;
+    retained->set_exit_status(42, 0);
+    retained->set_state(ProcessState::Zombie);
+    ut::expect(manager.terminate_process(retained->pid(), 0).has_value());
+    ut::expect(retained->state() == ProcessState::Terminated && retained->exit_code() == 42 &&
+               retained->wait_status() == (42 << 8));
   }
   ut::expect(!manager.terminate_process(INVALID_PROCESS_ID, 0));
 }
@@ -1926,8 +1960,22 @@ void load_balancer_contracts() {
   ut::expect(balancer.select_cpu_for_task(&affinity, scheduler) == other_cpu);
   balancer.set_policy(BalancePolicy::Conservative);
 
+  // After the source selects its minimum, balancing must leave its last eligible task in place.
+  const auto take = [&](u32 cpu, const Thread &task, u32 remaining) {
+    return task.cpu == cpu && task.state == ProcessState::Ready && task.se.rb_on_rq && !task.rt_on_rq &&
+           scheduler.take_next_task(cpu) == &task && !task.se.rb_on_rq && !task.rt_on_rq &&
+           scheduler.get_cpu_nr_running(cpu) == remaining;
+  };
+  if (!ut::expect(take(other_cpu, tasks[0], 1) && scheduler.get_cpu_nr_running(current_cpu) == 1)) {
+    return;
+  }
+  ut::expect(!balancer.migrate_task(other_cpu, current_cpu, scheduler));
+  if (!ut::expect(take(other_cpu, tasks[1], 0) && take(current_cpu, tasks[2], 0) &&
+                  scheduler.take_next_task(other_cpu) == nullptr && scheduler.take_next_task(current_cpu) == nullptr)) {
+    return;
+  }
+
   for (u32 i = 0; i < 3; ++i) {
-    scheduler.dequeue_task(&tasks[i]);
     tasks[i].se.load_avg = 100;
     tasks[i].state = ProcessState::Ready;
     scheduler.enqueue_task(&tasks[i], current_cpu);

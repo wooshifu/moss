@@ -1,4 +1,6 @@
 #include "validation/internal.h"
+#include <moss/monitor.h>
+#include <moss/poll.h>
 
 static int decimal_equal(const char *actual, const char *expected) {
   while (*actual && *actual == *expected) {
@@ -101,12 +103,191 @@ static int wait_for_pipe_sleep(long child, long fd) {
   return ready == 1;
 }
 
+enum { PIPE_POLL_MS = 1000, PIPE_POLL_NS = PIPE_POLL_MS * 1000000 };
+
+static int wait_for_poll_sleep(long parent) {
+  struct moss_domain_info info;
+  unsigned long start;
+  if (clock_gettime_ns(&start) != 0) {
+    return 0;
+  }
+  // Only poll can sleep between phases on the parent's nonblocking pipe.
+  while (syscall3(SYS_DOMAIN_INFO, parent, (long)&info, sizeof(info)) == 0 && info.sampled_ns - start < PIPE_POLL_NS) {
+    if (info.state == 3) { // ProcessState::Sleeping
+      return 1;
+    }
+    sched_yield();
+  }
+  return 0;
+}
+
+static int poll_pipe(int fd, int16_t events, int16_t expected) {
+  struct moss_pollfd entry = {.fd = fd, .events = events};
+  unsigned long start, end;
+  // A lost wake can still report readiness on the deadline's final scan.
+  return clock_gettime_ns(&start) == 0 && syscall3(SYS_POLL, (long)&entry, 1, PIPE_POLL_MS) == 1 &&
+         entry.revents == expected && clock_gettime_ns(&end) == 0 && end - start < PIPE_POLL_NS;
+}
+
+static unsigned long pipe_poll_wakes(unsigned char record[static sizeof(vm_rodata)]) {
+  enum { O_NONBLOCK = 0x800 };
+  int ends[2];
+  if (pipe2(ends, O_NONBLOCK) != 0) {
+    return 1;
+  }
+  const long self = syscall0(SYS_DOMAIN_SELF);
+  const long parent = self > 0 ? syscall2(SYS_CAP_DUPLICATE, self, MOSS_CAP_DOMAIN_INSPECT | MOSS_CAP_DUPLICATE) : -1;
+  const long child = parent > 0 && syscall2(SYS_CAP_SET_INHERIT, parent, 1) == 0 ? fork() : -1;
+  if (child == 0) {
+    if (close(ends[0]) != 0 || !wait_for_poll_sleep(parent) ||
+        write(ends[1], vm_rodata, sizeof(vm_rodata)) != sizeof(vm_rodata)) {
+      _exit(91);
+    }
+    // The full pipe becomes writable only after the parent drains the record.
+    if (!poll_pipe(ends[1], MOSS_POLLOUT, MOSS_POLLOUT) || !wait_for_poll_sleep(parent)) {
+      _exit(92);
+    }
+    _exit(close(ends[1]) == 0 ? 37 : 93);
+  }
+  unsigned long errors = close(ends[1]) != 0 || child < 0;
+  if (parent > 0) {
+    errors |= syscall1(SYS_CAP_CLOSE, parent) != 0;
+  }
+  if (self > 0) {
+    errors |= syscall1(SYS_CAP_CLOSE, self) != 0;
+  }
+  if (!errors) {
+    errors |= (unsigned long)!poll_pipe(ends[0], MOSS_POLLIN, MOSS_POLLIN) << 1;
+    // Control 39 with -1 observes a committed one-entry poll on the full pipe.
+    errors |= (unsigned long)!wait_for_pipe_sleep(child, -1) << 7;
+    errors |=
+        (unsigned long)(read(ends[0], record, sizeof(vm_rodata)) != sizeof(vm_rodata) || record[0] != vm_rodata[0])
+        << 2;
+    errors |= (unsigned long)!poll_pipe(ends[0], 0, MOSS_POLLHUP) << 3;
+    errors |= (unsigned long)(read(ends[0], record, 1) != 0) << 4;
+  }
+  errors |= (unsigned long)(close(ends[0]) != 0) << 5;
+  if (child > 0) {
+    errors |= (unsigned long)!wait_exit(child, 37) << 6;
+  }
+  return errors;
+}
+
+static volatile int pipe_writer_signal;
+
+static void pipe_writer_handler(int signo) { pipe_writer_signal = signo; }
+
+static unsigned long pipe_atomic_interrupt(void) {
+  long ends[2];
+  if (pipe(ends) != 0) {
+    return 1;
+  }
+  // Leave room for all but the last byte of a PIPE_BUF record.
+  const long child = write((int)ends[1], "!", 1) == 1 ? fork() : -1;
+  if (child == 0) {
+    const struct sigaction_t action = {(unsigned long)pipe_writer_handler, 0, 0};
+    if (close((int)ends[0]) != 0 || moss_sigaction(SIGUSR1, &action, 0) != 0) {
+      _exit(91);
+    }
+    const long result = write((int)ends[1], vm_rodata, sizeof(vm_rodata));
+    _exit(result == -4 && pipe_writer_signal == SIGUSR1 ? 37 : 92); // EINTR
+  }
+  unsigned long errors = close((int)ends[1]) != 0 || child < 0;
+  if (child > 0) {
+    if (!wait_for_pipe_sleep(child, ends[1]) || kill(child, SIGUSR1) != 0) {
+      errors |= 2;
+      (void)kill(child, SIGKILL);
+    }
+    // Reap before draining so the reader cannot make the write succeed.
+    errors |= (unsigned long)!wait_exit(child, 37) << 2;
+  }
+  if (!errors) {
+    unsigned char marker;
+    errors |= (unsigned long)(read((int)ends[0], &marker, 1) != 1 || marker != '!') << 3;
+    errors |= (unsigned long)(read((int)ends[0], &marker, 1) != 0) << 4;
+  }
+  errors |= (unsigned long)(close((int)ends[0]) != 0) << 5;
+  return errors;
+}
+
+static unsigned long pipe_stream(unsigned char record[static sizeof(vm_rodata)], int close_reader) {
+  // Odd drains move both ring positions across the wrap on successive refills.
+  enum { CAPACITY = sizeof(vm_rodata), DRAIN = 1025, BLOCK = 8 * DRAIN, TOTAL = 8 * BLOCK };
+  long ends[2];
+  if (pipe(ends) != 0) {
+    return 1;
+  }
+  const long child = fork();
+  if (child == 0) {
+    const struct sigaction_t action = {(unsigned long)pipe_writer_handler, 0, SA_RESTART};
+    if (close((int)ends[0]) != 0 || moss_sigaction(SIGPIPE, &action, 0) != 0) {
+      _exit(91);
+    }
+    unsigned char data[BLOCK];
+    for (unsigned base = 0; base < TOTAL; base += BLOCK) {
+      for (unsigned i = 0; i < BLOCK; ++i) {
+        data[i] = (unsigned char)((base + i) % 251);
+      }
+      const long written = write((int)ends[1], data, BLOCK);
+      if (close_reader && base == TOTAL - BLOCK) {
+        if (written != CAPACITY + DRAIN || pipe_writer_signal != SIGPIPE) {
+          _exit(92);
+        }
+        pipe_writer_signal = 0;
+        _exit(write((int)ends[1], data, 1) == -32 && pipe_writer_signal == SIGPIPE ? 37 : 93); // EPIPE
+      }
+      if (written != BLOCK || pipe_writer_signal) {
+        _exit(94);
+      }
+    }
+    _exit(37);
+  }
+  unsigned long errors = close((int)ends[1]) != 0 || child < 0;
+  for (unsigned offset = 0; !errors && offset < TOTAL;) {
+    const unsigned remaining = TOTAL - offset;
+    if (remaining > CAPACITY) {
+      if (!wait_for_pipe_sleep(child, ends[1])) {
+        errors = 2;
+        break;
+      }
+      // The last write has refilled the ring after one drain of its own data.
+      if (close_reader && offset == TOTAL - BLOCK + DRAIN) {
+        break;
+      }
+    } else if (!poll_pipe((int)ends[0], 0, MOSS_POLLHUP)) {
+      errors = 4;
+      break;
+    }
+    const unsigned count = remaining > CAPACITY ? DRAIN : remaining;
+    if (read((int)ends[0], record, count) != count) {
+      errors = 8;
+      break;
+    }
+    for (unsigned i = 0; i < count; ++i) {
+      errors |= (unsigned long)(record[i] != (offset + i) % 251) << 4;
+    }
+    offset += count;
+  }
+  if (!errors && !close_reader) {
+    errors |= (unsigned long)(read((int)ends[0], record, 1) != 0) << 5;
+  }
+  errors |= (unsigned long)(close((int)ends[0]) != 0) << 6;
+  if (child > 0) {
+    if (errors) {
+      (void)kill(child, SIGKILL);
+    }
+    errors |= (unsigned long)!wait_exit(child, 37) << 7;
+  }
+  return errors;
+}
+
 unsigned long pipe_atomic_write(void) {
   long ends[2];
   if (pipe(ends) != 0) {
     return 1;
   }
-  // One marker leaves both PIPE_BUF-sized writes one byte short of fitting.
+  enum { RECORDS_PER_WRITER = 4 };
+  // One marker leaves both writers' first PIPE_BUF-sized records one byte short of fitting.
   // After draining it, each complete record must wrap around the ring.
   unsigned char record[4096];
   long writers[2] = {-1, -1};
@@ -117,10 +298,16 @@ unsigned long pipe_atomic_write(void) {
       if (close((int)ends[0]) != 0) {
         _exit(91);
       }
-      for (unsigned i = 0; i < sizeof(record); ++i) {
-        record[i] = (unsigned char)(i + w);
+      for (unsigned seq = 0; seq < RECORDS_PER_WRITER; ++seq) {
+        const unsigned tag = 2 * seq + w;
+        for (unsigned i = 0; i < sizeof(record); ++i) {
+          record[i] = (unsigned char)(i + tag);
+        }
+        if (write((int)ends[1], record, sizeof(record)) != sizeof(record)) {
+          _exit(92);
+        }
       }
-      _exit(write((int)ends[1], record, sizeof(record)) == sizeof(record) ? 37 : 92);
+      _exit(37);
     }
     if (writers[w] < 0) {
       errors = 4;
@@ -134,19 +321,21 @@ unsigned long pipe_atomic_write(void) {
   if (!errors) {
     errors |= (unsigned long)(read((int)ends[0], record, sizeof(record)) != 1 || record[0] != '!') << 5;
     // Either writer may win. Drain even malformed records before reaping.
-    unsigned seen = 0;
+    unsigned next[2] = {0};
     long count;
     while ((count = read((int)ends[0], record, sizeof(record))) > 0) {
-      if (count != sizeof(record) || record[0] > 1 || (seen & (1U << record[0]))) {
+      const unsigned tag = record[0];
+      const unsigned w = tag % 2;
+      if (count != sizeof(record) || tag >= 2 * RECORDS_PER_WRITER || tag / 2 != next[w]) {
         errors |= 64;
         continue;
       }
-      seen |= 1U << record[0];
+      ++next[w];
       for (unsigned i = 1; i < sizeof(record); ++i) {
-        errors |= (unsigned long)(record[i] != (unsigned char)(i + record[0])) << 7;
+        errors |= (unsigned long)(record[i] != (unsigned char)(i + tag)) << 7;
       }
     }
-    errors |= (unsigned long)(count != 0 || seen != 3) << 8;
+    errors |= (unsigned long)(count != 0 || next[0] != RECORDS_PER_WRITER || next[1] != RECORDS_PER_WRITER) << 8;
   }
   errors |= (unsigned long)(close((int)ends[0]) != 0) << 9;
   for (unsigned w = 0; w < 2; ++w) {
@@ -154,7 +343,16 @@ unsigned long pipe_atomic_write(void) {
       errors |= (unsigned long)!wait_exit(writers[w], 37) << 10;
     }
   }
-  return errors;
+  if (!errors) {
+    errors = pipe_atomic_interrupt() << 19;
+  }
+  if (!errors) {
+    errors = pipe_poll_wakes(record) << 11;
+  }
+  if (!errors) {
+    errors = pipe_stream(record, 0) << 25;
+  }
+  return errors ? errors : pipe_stream(record, 1) << 33;
 }
 
 unsigned long pipe_multi_reader(void) {

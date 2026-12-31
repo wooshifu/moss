@@ -84,6 +84,15 @@ u32 wait_exit_phase = 0;
 u32 sigaction_race_phase = 0;
 ProcessId sigaction_race_parent = INVALID_PROCESS_ID;
 constexpr long SIGACTION_RACE_CONTROL = 59;
+// Change just one field per retry so a partial comparison cannot pass.
+constexpr u64 SIGACTION_RACE_MASK = process::sig::sigmask(process::sig::SIGUSR2);
+constexpr process::Sigaction race_actions[] = {
+    {.handler = process::SIG_DFL},
+    {.handler = process::SIG_IGN},
+    {.handler = process::SIG_IGN, .mask = SIGACTION_RACE_MASK},
+    {.handler = process::SIG_IGN, .mask = SIGACTION_RACE_MASK, .flags = process::sa_flags::SA_RESTART},
+};
+constexpr u32 SIGACTION_RACE_DONE = sizeof(race_actions) / sizeof(race_actions[0]);
 ProcessId cpu_bound_probe_pid = INVALID_PROCESS_ID;
 u64 cpu_bound_probe_start = 0;
 u64 cpu_bound_probe_end = 0;
@@ -149,19 +158,13 @@ extern "C" void moss_validation_wait_before_register(u32 parent_pid, long wait_p
 
 extern "C" void moss_validation_sigaction_before_replace(u32 pid, u32 signo) noexcept {
   if (!ut::same_id(active_case, "sigaction_race") || pid != sigaction_race_parent || signo != process::sig::SIGUSR1 ||
-      sigaction_race_phase != 1) {
+      sigaction_race_phase == 0 || sigaction_race_phase >= SIGACTION_RACE_DONE) {
     return;
   }
   auto parent = process::g_process_manager->find_process(pid);
-  if (!parent) {
-    return;
-  }
-  const auto previous = parent->signal_action(signo);
-  const process::Sigaction injected{.handler = process::SIG_IGN,
-                                    .mask = process::sig::sigmask(process::sig::SIGUSR2),
-                                    .flags = process::sa_flags::SA_RESTART};
-  if (parent->try_replace_signal_action(signo, previous, injected)) {
-    sigaction_race_phase = 2;
+  const auto phase = sigaction_race_phase;
+  if (parent && parent->try_replace_signal_action(signo, race_actions[phase - 1], race_actions[phase])) {
+    ++sigaction_race_phase;
   }
 }
 
@@ -267,7 +270,7 @@ long signal_control(long op, long arg1, long arg2) {
       (ut::same_id(active_case, "wait_interrupted") || ut::same_id(active_case, "wait_restarted") ||
        ut::same_id(active_case, "wait_job_status") || ut::same_id(active_case, "no_cldstop") ||
        ut::same_id(active_case, "wait_process_group") || ut::same_id(active_case, "wait_group_change") ||
-       ut::same_id(active_case, "no_cldwait")) &&
+       ut::same_id(active_case, "no_cldwait") || ut::same_id(active_case, "adoption")) &&
       arch::get_current_cpu_id() == 1) {
     auto child = process::current_process();
     if (!child || arg1 != static_cast<long>(child->parent_pid()) || arg2 != static_cast<long>(child->pid())) {
@@ -283,7 +286,9 @@ long signal_control(long op, long arg1, long arg2) {
     // Native syscall 13 is waitpid; inspect the real blocked frame rather
     // than treating the child's readiness or a preceding syscall as proof.
     long expected_wait_pid = arg2;
-    if (ut::same_id(active_case, "wait_process_group")) {
+    if (ut::same_id(active_case, "adoption")) {
+      expected_wait_pid = -1;
+    } else if (ut::same_id(active_case, "wait_process_group")) {
       expected_wait_pid = -arg2;
     } else if (ut::same_id(active_case, "wait_group_change")) {
       expected_wait_pid = 0;
@@ -303,7 +308,7 @@ long signal_control(long op, long arg1, long arg2) {
       return 1;
     }
     if (arg1 == 1) {
-      const bool fired = sigaction_race_phase == 2;
+      const bool fired = sigaction_race_phase == SIGACTION_RACE_DONE;
       sigaction_race_phase = 0;
       sigaction_race_parent = INVALID_PROCESS_ID;
       return fired;
@@ -419,7 +424,8 @@ long signal_control(long op, long arg1, long arg2) {
   }
 #endif
   if (op == 39) {
-    const bool readers = ut::same_id(active_case, "pipe_multi_reader");
+    const bool adoption = ut::same_id(selection, "users.signals") && ut::same_id(active_case, "adoption");
+    const bool readers = ut::same_id(active_case, "pipe_multi_reader") || adoption;
     const bool child_wait = readers || ut::same_id(active_case, "pipe_atomic_write");
     const bool pipe_wait =
         ut::same_id(selection, "users") && (child_wait || ut::same_id(active_case, "pipe_waits_for_writer") ||
@@ -430,14 +436,15 @@ long signal_control(long op, long arg1, long arg2) {
          ut::same_id(active_case, "pipe_restarted") || ut::same_id(active_case, "pipe_noninterrupting_signals") ||
          ut::same_id(active_case, "console_interrupted") || ut::same_id(active_case, "console_partial_interrupt") ||
          ut::same_id(active_case, "console_restarted"));
-    if (!pipe_wait && !signal_wait) {
+    if (!pipe_wait && !signal_wait && !adoption) {
       invalid_control();
     }
     if (arg1 == 0 && arg2 == 0) {
       return 1; // The production image's weak hook still returns ENOSYS.
     }
     auto caller = process::current_process();
-    if (!caller || arg1 <= 0 || arg1 > MAX_PROCESS_ID || arg2 < 0 || arg2 >= vfs::MAX_FDS) {
+    const bool polling = pipe_wait && child_wait && !readers && arg2 == -1;
+    if (!caller || arg1 <= 0 || arg1 > MAX_PROCESS_ID || (!polling && arg2 < 0) || arg2 >= vfs::MAX_FDS) {
       return -1;
     }
     auto peer = process::g_process_manager->find_process(static_cast<ProcessId>(arg1));
@@ -464,11 +471,14 @@ long signal_control(long op, long arg1, long arg2) {
     }
     // Do not mistake the parent's preparation nanosleep for the intended I/O.
     auto *frame = thread->trap_frame;
+    if (polling) {
+      return frame && frame->syscall_number() == 108 && frame->argument(1) == 1;
+    }
     if (!frame || frame->argument(0) != static_cast<u64>(arg2)) {
       return 0;
     }
     const auto number = frame->syscall_number();
-    if (pipe_wait) {
+    if (pipe_wait || adoption) {
       return number == ((readers || ut::same_id(active_case, "pipe_waits_for_writer")) ? 32U : 33U);
     }
     return number == 32 || number == 33;

@@ -578,11 +578,11 @@ static long do_fork(u64 domain_cap_out_addr, const capability::ForkSelection *se
   }
   auto child_as = moss::move(*child_as_result);
 
-  // The child is unpublished. Hold only the parent's VM transaction through
-  // PTE/ref changes, TLB invalidation and the matching VMA/cursor snapshot.
-  // Release it before process-table cleanup or any later scheduling work.
+  // The fresh child is already visible to file revocation. Lock it after its
+  // parent through the complete PTE, VMA and cursor snapshot.
   const auto cloned = [&]() -> VoidResult {
     auto transaction = parent_as->lock_vm();
+    auto child_transaction = child_as->lock_vm();
     auto tables = mm::PageTableManager::clone_user_page_tables(parent_as->pgd_phys, child_as->pgd_phys);
     if (!tables) {
       return tables;
@@ -599,10 +599,12 @@ static long do_fork(u64 domain_cap_out_addr, const capability::ForkSelection *se
         return;
       }
       moss_validation_fork_metadata(0, true);
-      vmas_copied = child_as->add_vma(vma.start_addr, vma.end_addr, vma.flags, vma.type, vma.backing_data,
-                                      vma.backing_offset, vma.backing_size, vma.memory_object, vma.shared_pages,
-                                      vma.shared_page_count, vma.private_image);
+      vmas_copied =
+          child_as->add_vma(vma.start_addr, vma.end_addr, vma.flags, vma.type, vma.backing_data, vma.backing_offset,
+                            vma.backing_size, vma.memory_object, vma.first_page, vma.private_image);
       moss_validation_fork_metadata(0, false);
+      // A shrink may have swept the empty child before reaching the parent.
+      child_transaction.revoke_past_eof(vma);
     });
     if (!vmas_copied) {
       return VoidResult{ErrorCode::OutOfMemory};
@@ -2682,6 +2684,18 @@ long sys_sigaction(long sig_arg, long act_addr, long oldact_addr, long /*unused*
   }
 }
 
+static long sys_sigpending(long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/,
+                           long /*unused*/) noexcept {
+  using namespace process;
+  auto *thread = current_thread();
+  if (!thread) {
+    return -errc::ESRCH;
+  }
+  static_assert(sig::NSIG < 64);
+  constexpr u64 blockable = ((u64{1} << sig::NSIG) - 2) & ~sig::UNCATCHABLE_MASK;
+  return static_cast<long>(thread->pending_signals.load() & thread->signal_mask.load() & blockable);
+}
+
 // sigprocmask(how, set, oldset) — modify thread's signal mask.
 // how: 0=SIG_BLOCK, 1=SIG_UNBLOCK, 2=SIG_SETMASK
 long sys_sigprocmask(long how, long set_addr, long oldset_addr, long /*unused*/, long /*unused*/,
@@ -2863,54 +2877,65 @@ long sys_close(long fd, long /*unused*/, long /*unused*/, long /*unused*/, long 
 }
 
 // The caller holds the admitted image until synchronous VFS I/O finishes, including any wait.
+static bool file_overlap(void *context, u64 address, const mm::SharedPages &pages, usize position,
+                         usize count) noexcept {
+  return static_cast<process::AddressSpace *>(context)->overlaps_file(address, pages, position, count);
+}
+
 static vfs::OutputBuffer user_output(process::AddressSpace *space, u64 address, usize size) noexcept {
-  return vfs::OutputBuffer::user(address, size, space, [](void *context, u64 dst, const void *src, usize n) noexcept {
-    return static_cast<process::AddressSpace *>(context)->copy_to_user(dst, src, n);
-  });
+  return vfs::OutputBuffer::user(
+      address, size, space,
+      [](void *context, u64 dst, const void *src, usize n) noexcept {
+        return static_cast<process::AddressSpace *>(context)->copy_to_user(dst, src, n);
+      },
+      file_overlap);
+}
+
+template <bool Write>
+static long file_io(long fd, long buf_addr, long count, containers::Optional<i64> offset = {}) noexcept {
+  using namespace moss::kernel::process;
+  void *fdt = get_current_fd_table();
+  if (!fdt) {
+    return -errc::EBADF;
+  }
+  if (count < 0 || (offset ? *offset < 0 : !buf_addr || !count)) {
+    return -errc::EINVAL;
+  }
+
+  auto space = get_current_address_space();
+  const auto address = static_cast<u64>(buf_addr);
+  const auto size = static_cast<usize>(count);
+  constexpr u32 access = Write ? vma_flags::READ : vma_flags::WRITE;
+  if (!space || (size && !space->allows_user_access(address, size, access))) {
+    return -errc::EFAULT;
+  }
+  if constexpr (Write) {
+    auto buffer = vfs::InputBuffer::user(
+        address, size, space.get(),
+        [](void *context, void *dst, u64 src, usize n) noexcept {
+          return static_cast<AddressSpace *>(context)->copy_from_user(dst, src, n);
+        },
+        file_overlap);
+    return vfs::syscall::do_write(fdt, fd, buffer, offset);
+  } else {
+    return vfs::syscall::do_read(fdt, fd, user_output(space.get(), address, size), offset);
+  }
 }
 
 long sys_read(long fd, long buf_addr, long count, long /*unused*/, long /*unused*/, long /*unused*/) noexcept {
-  using namespace moss::kernel::process;
-  void *fdt = get_current_fd_table();
-  if (!fdt) {
-    return -errc::EBADF;
-  }
-
-  if (buf_addr == 0 || count <= 0) {
-    return -errc::EINVAL;
-  }
-
-  auto space = get_current_address_space();
-  const auto address = static_cast<u64>(buf_addr);
-  const auto size = static_cast<usize>(count);
-  if (!space || !space->allows_user_access(address, size, vma_flags::WRITE)) {
-    return -errc::EFAULT;
-  }
-  return vfs::syscall::do_read(fdt, fd, user_output(space.get(), address, size));
+  return file_io<false>(fd, buf_addr, count);
 }
 
 long sys_write(long fd, long buf_addr, long count, long /*unused*/, long /*unused*/, long /*unused*/) noexcept {
-  using namespace moss::kernel::process;
-  void *fdt = get_current_fd_table();
-  if (!fdt) {
-    return -errc::EBADF;
-  }
+  return file_io<true>(fd, buf_addr, count);
+}
 
-  if (buf_addr == 0 || count <= 0) {
-    return -errc::EINVAL;
-  }
+long sys_pread(long fd, long buf_addr, long count, long offset, long /*unused*/, long /*unused*/) noexcept {
+  return file_io<false>(fd, buf_addr, count, offset);
+}
 
-  auto space = get_current_address_space();
-  const auto address = static_cast<u64>(buf_addr);
-  const auto size = static_cast<usize>(count);
-  if (!space || !space->allows_user_access(address, size, vma_flags::READ)) {
-    return -errc::EFAULT;
-  }
-  auto buffer =
-      vfs::InputBuffer::user(address, size, space.get(), [](void *context, void *dst, u64 src, usize n) noexcept {
-        return static_cast<AddressSpace *>(context)->copy_from_user(dst, src, n);
-      });
-  return vfs::syscall::do_write(fdt, fd, buffer);
+long sys_pwrite(long fd, long buf_addr, long count, long offset, long /*unused*/, long /*unused*/) noexcept {
+  return file_io<true>(fd, buf_addr, count, offset);
 }
 
 // ── Additional VFS syscalls (dup, dup2, pipe, lseek, fstat) ────
@@ -3583,18 +3608,19 @@ long sys_sched_setaffinity(long pid_arg, long mask_size, long mask_addr, long /*
 
 // ── Time syscalls ─────────────────────────────────────────────
 
-// sys_clock_gettime(clock_id, time_ns_ptr)
-// Returns monotonic nanoseconds since boot via timer subsystem.
-long sys_clock_gettime(long /* clock_id */, long time_ns_addr, long /*unused*/, long /*unused*/, long /*unused*/,
+// 原生时钟 0 为兼容别名，与 1 一样返回启动后的单调时间。
+static constexpr bool supported_clock(long clock_id) noexcept { return clock_id == 0 || clock_id == 1; }
+
+long sys_clock_gettime(long clock_id, long time_ns_addr, long /*unused*/, long /*unused*/, long /*unused*/,
                        long /*unused*/) noexcept {
+  if (!supported_clock(clock_id)) {
+    return -errc::EINVAL;
+  }
   if (time_ns_addr == 0) {
     return -errc::EFAULT;
   }
-  u64 ns = timer::TimerSubsystem::instance().now_ns();
-  if (copy_to_user(static_cast<u64>(time_ns_addr), &ns, sizeof(ns)) < 0) {
-    return -errc::EFAULT;
-  }
-  return 0;
+  const u64 ns = timer::TimerSubsystem::instance().now_ns();
+  return copy_to_user(static_cast<u64>(time_ns_addr), &ns, sizeof(ns));
 }
 
 // sys_clock_getres(clock_id, resolution_ns_ptr)
@@ -3604,11 +3630,9 @@ long sys_clock_gettime(long /* clock_id */, long time_ns_addr, long /*unused*/, 
 // precision that the hardware clocksource cannot provide.
 long sys_clock_getres(long clock_id, long resolution_ns_addr, long /*unused*/, long /*unused*/, long /*unused*/,
                       long /*unused*/) noexcept {
-  constexpr long kClockRealtime = 0;
-  constexpr long kClockMonotonic = 1;
   constexpr u64 kNanosecondsPerSecond = 1000000000ULL;
 
-  if (clock_id != kClockRealtime && clock_id != kClockMonotonic) {
+  if (!supported_clock(clock_id)) {
     return -errc::EINVAL;
   }
   if (resolution_ns_addr == 0) {
@@ -3711,8 +3735,7 @@ long sys_nanosleep(long ns_addr, long remaining_addr, long /*unused*/, long /*un
 // ns_addr: pointer to u64 nanoseconds (relative duration or absolute timestamp)
 long sys_clock_nanosleep(long clockid, long flags, long ns_addr, long remaining_addr, long /*unused*/,
                          long /*unused*/) noexcept {
-  // Only support CLOCK_REALTIME (0) and CLOCK_MONOTONIC (1)
-  if (clockid < 0 || clockid > 1 || (flags != 0 && flags != 1)) {
+  if (!supported_clock(clockid) || (flags != 0 && flags != 1)) {
     return -errc::EINVAL;
   }
 
@@ -4079,7 +4102,7 @@ const SyscallDescriptor SYSCALL_TABLE[static_cast<int>(SyscallNumber::MAX_SYSCAL
     {"sendmsg", handlers::sys_not_implemented, 3, false, "发送消息"},
     {"recvmsg", handlers::sys_not_implemented, 3, false, "接收消息"},
     {"select", handlers::sys_not_implemented, 5, false, "I/O多路复用"},
-    {"poll", handlers::sys_not_implemented, 3, false, "轮询I/O事件"},
+    {"poll", handlers::sys_poll, 3, true, "Wait for descriptor readiness"},
     {"epoll_create", handlers::sys_not_implemented, 1, false, "创建epoll实例"},
 
     // === 系统信息和控制 (110-129) ===
@@ -4165,7 +4188,11 @@ const SyscallDescriptor SYSCALL_TABLE[static_cast<int>(SyscallNumber::MAX_SYSCAL
     {"getgroups", handlers::sys_getgroups, 2, true, "Read supplementary group IDs"},
     {"setgroups", handlers::sys_setgroups, 2, true, "Replace supplementary group IDs"},
     {"setpgid", handlers::sys_setpgid, 2, true, "Set an ordinary process group"},
-    {"domain_executed", handlers::sys_domain_executed, 1, true, "Inspect whether a domain has committed exec"}};
+    {"domain_executed", handlers::sys_domain_executed, 1, true, "Inspect whether a domain has committed exec"},
+    {"ppoll", handlers::sys_ppoll, 5, true, "Wait for descriptor readiness with a temporary signal mask"},
+    {"sigpending", handlers::sys_sigpending, 0, true, "Inspect blocked pending signals"},
+    {"pread", handlers::sys_pread, 4, true, "Read at a file offset"},
+    {"pwrite", handlers::sys_pwrite, 4, true, "Write at a file offset"}};
 
 // 系统调用分发器实现
 long SyscallDispatcher::dispatch(long syscall_number, long arg0, long arg1, long arg2, long arg3, long arg4,

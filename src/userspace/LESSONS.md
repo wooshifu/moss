@@ -1,5 +1,25 @@
 # Userspace regression lessons
 
+## Finish SMP rendezvous before reporting inherited state failures
+
+2026-12-30, x64 Debug, catalog 132. Clearing XMM15 in the child immediately
+before the mode 3 inheritance check timed out both `scheduler.smp` and `vfs.smp`.
+Normal fork preserved XMM15 and hid the early exit. CPU 0 waited for a peer
+that had already exited. Sample FP state before the first child syscall,
+complete the required peer operations, then report exit 97. With the same
+injection both suites must report assertion failures and reach protocol end.
+See the [SMP failure experiment](../../moss-todo.md#3159-competing-dequeues-and-absent-pages-2026-12-30).
+
+## Keep the runtime underflow operation in the x87 power function
+
+2026-12-30. Fresh Clang 24 x64 Debug builds reported two unsequenced reads of
+the same volatile object in [powl.c](../../third_party/mlibc/options/ansi/musl-generic-math/powl.c).
+An incremental build reused the math object. Read the factor once and square
+that value so the operation can still raise underflow and inexact. Compile
+the x64 entry from `compile_commands.json` with `-Werror=unsequenced-volatile`
+and check `powl(4.0L, -9000.0L)` and `powl(4.0L, -9000.5L)` in the default
+rounding mode. Both must produce positive zero with both flags set.
+
 ## Select a filesystem peer from the CPUs present
 
 2026-12-30, `arm64-debug` report `1798579162972939910`. The four-CPU suite hid a hard-coded
@@ -23,6 +43,16 @@ fork tests missed it until concurrent fanout filled the queue. Exercise the real
 and verify PID, handle ownership and cleanup with `uv run python -m pytest
 scripts/tests/test_userspace_build.py -k managed_fork`.
 
+## Pass the native sleep remainder even when unused
+
+2026-12-31, `test_mlibc_managed_fork_retries_parent_attach_on_eagain`. The old
+probe accepted a one-argument retry sleep. Successful sleeps never used the
+remaining-time register, but an interrupted sleep may write to a non-null
+second argument. Use `nanosleep_ns` for delays that discard the remainder.
+The regression executes the real wrapper with a host syscall stub, requires a
+positive duration and a zero second argument, and still checks the single retry.
+Run `uv run python -m pytest scripts/tests/test_userspace_build.py -k managed_fork`.
+
 ## Warm the measured instruction path before counting free pages
 
 2026-12-30, `x64-debug` report `1798576352188097200`. The measured interval recovered
@@ -43,3 +73,22 @@ used `-Wall` and still linked. Keep the `noreturn` attribute on the wrapper and 
 clang --target=aarch64-unknown-elf -ffreestanding -O2 -Wall -Werror=return-type \
   -Isrc/userspace -Isrc/abi/include -fsyntax-only src/userspace/validation/vm.c
 ```
+
+## Filter descriptor-set events before ending the wait
+
+2026-12-30, ARM64 Debug `except121`, `users.libc/static_runtime`, mask `0x3200`.
+Filtering an unconditional pipe hangup only after the kernel returned let an exception-only
+`pselect` return zero before its deadline. The earlier tests covered readable EOF and zero
+timeouts. The [runtime test](libc_validation.c) checks the monotonic lower bound with only
+the exception bit set on the same pipe. Run `uv run scripts/kernel_validation.py run
+--manifest build/arm64-debug/moss-artifacts.json --workload users.libc`.
+
+## Use the monotonic clock for BusyBox timeouts
+
+2026-12-30, x64 Debug production boots `run-8giy5b6v` and `run-ldlmtez4`.
+Ash `read -s -n 1 -t 2` returned immediately before polling the console. Without
+`CONFIG_MONOTONIC_SYSCALL`, BusyBox used `gettimeofday` and ignored failure of the
+unsupported realtime clock. The redirected read had data ready and missed the issue.
+Keep the monotonic option enabled. Run `uv run scripts/check_production_boot.py
+--manifest build/x64-debug/moss-artifacts.json` to exercise input sent after the
+prompt, silent delivery and restored echo.

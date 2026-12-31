@@ -2,16 +2,19 @@
 
 import copy
 import json
+import signal
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
+from contextlib import nullcontext
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from typer.testing import CliRunner
 
 from scripts import kernel_validation as kv
-from scripts.artifacts import Artifacts
+from scripts.artifacts import BOOT_PROTOCOLS, Artifacts
 
 LIFECYCLE_RESOURCES = dict(
     heap_bytes=4096,
@@ -145,10 +148,11 @@ def test_full_functional_completion_and_exit_are_both_required():
 @pytest.mark.parametrize(
     "workload,last_case",
     [
-        ("users.ipc", "queued_reply_exit"),
+        ("users.ipc", "received_reply_exit"),
         ("scheduler", "runqueue_ownership"),
+        ("scheduler.smp", "competing_take"),
         ("users", "pipe_multi_reader"),
-        ("mm.concurrent", "cow_oom_retry"),
+        ("mm.concurrent", "file_shrink"),
         ("storage", "sdhost"),
         ("storage.virtio", "sector_io"),
     ],
@@ -183,7 +187,13 @@ def test_users_vm_rejects_starting_kernel_isolation_before_fork_inheritance():
 
 def test_failed_case_keeps_later_cases_and_reports_assertion():
     state = ready("mm.concurrent")
-    assert state.expected[-3:-1] == ["fork_unmap", "active_fork_unmap"]
+    assert state.expected[-5:] == [
+        "fork_unmap",
+        "active_fork_unmap",
+        "cow_oom_retry",
+        "active_cow_oom_retry",
+        "file_shrink",
+    ]
     for name in state.expected:
         emit(state, "case_start", case=name)
         emit(state, "case_end", case=name, passed=1, failed=int(name == "fault_unmap"))
@@ -196,25 +206,144 @@ def test_failed_case_keeps_later_cases_and_reports_assertion():
         "passed",
         "passed",
         "passed",
+        "passed",
+        "passed",
     ]
     assert state.outcome("protocol_end", None, b"") == ("failed", "assertion")
 
 
-def test_cancelled_run_fails_and_marks_remaining_suite_skipped(tmp_path, monkeypatch):
+def _mock_runner(tmp_path, monkeypatch, arch="ARM64"):
     image = tmp_path / "test.Image"
     fixture = tmp_path / "test.initrd"
     image.write_bytes(b"image")
     fixture.write_bytes(b"fixture")
     cfg = Artifacts(
         tmp_path / "manifest.json",
-        "ARM64",
-        "linux-image",
+        arch,
+        BOOT_PROTOCOLS[arch],
         {"type": "Debug"},
         {"validation_kernel": image, "validation_initramfs": fixture, "validation_debug_symbols": None},
     )
     monkeypatch.setattr(kv.Artifacts, "load", classmethod(lambda _cls, _path: cfg))
     monkeypatch.setattr(kv, "resolve_qemu", lambda *_args: "unused-qemu")
     monkeypatch.setattr(kv, "get_qemu_version", lambda *_args: "unused")
+    return cfg
+
+
+@pytest.mark.parametrize("missing", ["validation_kernel", "validation_initramfs"])
+def test_missing_validation_input_fails_cli(tmp_path, monkeypatch, missing):
+    cfg = _mock_runner(tmp_path, monkeypatch)
+    cfg.require(missing).unlink()
+    run_guest = Mock()
+    monkeypatch.setattr(kv, "run_guest", run_guest)
+    output = tmp_path / "report"
+    result = CliRunner().invoke(
+        kv.app, ["run", "--manifest", str(cfg.manifest), "--workload", "mm", "--output", str(output)]
+    )
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, ValueError)
+    assert f"artifact {missing} is not built" in str(result.exception)
+    run_guest.assert_not_called()
+    assert not (output / "results.json").exists()
+    assert not (output / "junit.xml").exists()
+
+
+@pytest.mark.parametrize(("blocked", "preserved"), [("junit.xml", "results.json"), ("results.json", "junit.xml")])
+def test_report_publish_failure_keeps_previous_evidence(tmp_path, blocked, preserved):
+    kv.write_reports({"finalized": False, "guests": [], "not_run": ["mm"]}, tmp_path)
+    previous = (tmp_path / preserved).read_bytes()
+    (tmp_path / blocked).rename(tmp_path / "initial")
+    (tmp_path / blocked).mkdir()
+    with pytest.raises(OSError, match=blocked):
+        kv.write_reports(benchmark_report(), tmp_path)
+    assert (tmp_path / preserved).read_bytes() == previous
+
+
+def test_partial_junit_write_is_not_retried_as_success(tmp_path, monkeypatch):
+    cfg = _mock_runner(tmp_path, monkeypatch)
+    output = tmp_path / "report"
+    write = ET.ElementTree.write
+
+    def short_write(_tree, path, **_kwargs):
+        monkeypatch.setattr(ET.ElementTree, "write", write)
+        path.write_bytes(b"<testsuites>")
+        raise OSError("interrupted JUnit write")
+
+    def passed(_cfg, workload, _directory, _settings, _iterations):
+        monkeypatch.setattr(ET.ElementTree, "write", short_write)
+        state = ready(workload)
+        finish(state)
+        return dict(workload=workload, status="passed", observed="pass", expected="pass", cases=state.cases)
+
+    monkeypatch.setattr(kv, "run_guest", passed)
+    result = CliRunner().invoke(
+        kv.app, ["run", "--manifest", str(cfg.manifest), "--workload", "mm", "--output", str(output)]
+    )
+    assert result.exit_code == 1, result.output
+    assert isinstance(result.exception, OSError) and "interrupted JUnit write" in str(result.exception)
+    assert json.loads((output / "results.json").read_text())["finalized"] is False
+    assert ET.parse(output / "junit.xml").find("testsuite") is None
+
+
+@pytest.mark.parametrize("started", [False, True])
+def test_malformed_guest_preserves_junit_errors(tmp_path, monkeypatch, python_command, started):
+    cfg = _mock_runner(tmp_path, monkeypatch)
+    names = kv.CATALOG["mm"]
+    records = []
+    if started:
+        records = [
+            event("mm", "ready", detected_cpus=4, online_mask=15, work_mask=15, ram_bytes=2**31, managed_pages=500000),
+            *(event("mm", "catalog", case=name) for name in names),
+            event("mm", "worker", cpu=0, affinity=1),
+            event("mm", "case_start", case=names[0]),
+        ]
+    serial = "".join(f"@@MOSS {json.dumps(record)}\n" for record in records) + "x@@MOSS {}"
+    monkeypatch.setattr(kv, "build_qemu_args", lambda *_args, **_kwargs: python_command(f"print({serial!r})"))
+    monkeypatch.setattr(kv, "capture_failure", lambda *_args: {})
+    output = tmp_path / "report"
+    result = CliRunner().invoke(
+        kv.app, ["run", "--manifest", str(cfg.manifest), "--workload", "mm", "--output", str(output)]
+    )
+    assert result.exit_code == 1, result.output
+    report = json.loads((output / "results.json").read_text())
+    assert report["finalized"] is True and report["not_run"] == []
+    (guest,) = report["guests"]
+    assert guest["status"] == "error" and guest["observed"].startswith("infrastructure: malformed")
+    error_case = names[0] if started else "infrastructure"
+    unstarted = names[1:] if started else names
+    assert [(case["name"], case["status"]) for case in guest["cases"]] == [
+        (name, "error" if name == error_case else "not_run") for name in names
+    ]
+    suite = ET.parse(output / "junit.xml").find("./testsuite[@name='mm']")
+    assert suite is not None
+    (error,) = suite.findall("testcase[error]")
+    assert error.get("name") == error_case and error.find("error").get("message") == guest["observed"]
+    assert [case.get("name") for case in suite.findall("testcase[skipped]")] == unstarted
+
+
+@pytest.mark.parametrize("kvm", [False, True])
+def test_accelerator_matches_guest_command_and_report(tmp_path, monkeypatch, kvm):
+    cfg = _mock_runner(tmp_path, monkeypatch, "X64")
+    output = tmp_path / "report"
+    args = ["run", "--manifest", str(cfg.manifest), "--workload", "users.simd_fault", "--output", str(output)]
+    if kvm:
+        args.append("--kvm")
+    # The missing executable must remain an error, with the requested command preserved.
+    result = CliRunner().invoke(kv.app, args)
+    assert result.exit_code == 1
+    report = json.loads((output / "results.json").read_text())
+    environment = report["comparison_environment"]
+    assert environment["accelerator"] == ("kvm" if kvm else "tcg")
+    assert environment["tcg_cache_mib"] == (None if kvm else kv.TCG_CACHE_MIB)
+    (guest,) = report["guests"]
+    assert guest["status"] == "error"
+    command = guest["qemu_args"]
+    assert command.count("-accel") == 1
+    assert command[command.index("-accel") + 1] == ("kvm" if kvm else f"tcg,tb-size={kv.TCG_CACHE_MIB}")
+
+
+def test_cancelled_run_fails_and_marks_remaining_suite_skipped(tmp_path, monkeypatch):
+    cfg = _mock_runner(tmp_path, monkeypatch)
     launched = []
 
     def cancelled(_cfg, workload, _directory, _settings, _iterations):
@@ -233,6 +362,84 @@ def test_cancelled_run_fails_and_marks_remaining_suite_skipped(tmp_path, monkeyp
     assert report["finalized"] is True and report["not_run"] == ["pfa"]
     skipped = ET.parse(output / "junit.xml").getroot().find("./testsuite[@name='pfa']")
     assert skipped is not None and len(skipped.findall("./testcase/skipped")) == len(kv.CATALOG["pfa"])
+
+
+def _signal_runner():
+    directory, phase = Path(sys.argv[1]), sys.argv[2]
+    cfg = _mock_runner(directory, pytest.MonkeyPatch(), "RISCV64")
+    workload = "users.lifecycle"
+    case = kv.CATALOG[workload][0]
+    records = [
+        event(workload, "ready", detected_cpus=4, online_mask=15, work_mask=15, ram_bytes=2**31, managed_pages=500000),
+        event(workload, "catalog", case=case),
+        event(workload, "worker", cpu=0, affinity=1),
+        event(workload, "case_start", case=case),
+        event(workload, "checkpoint", case=case, cycles=0, application_cycles=0, elapsed_ns=0, **LIFECYCLE_RESOURCES),
+    ]
+    child = Mock(stdin=None)
+    child.poll.return_value = None
+
+    def spawn(_args, *, stdout, **_kwargs):
+        stdout.writelines(b"@@MOSS " + json.dumps(record).encode() + b"\n" for record in records)
+        stdout.flush()
+        return child
+
+    def sleep(_seconds):
+        if phase == "poll":
+            signal.raise_signal(signal.SIGTERM)
+        kv.time.monotonic.return_value += 31
+
+    def wait(timeout):
+        if "wait" in phase:
+            signal.raise_signal(signal.SIGTERM)
+        child.returncode = -signal.SIGTERM
+
+    write = kv.write_reports
+
+    def publish(report, output):
+        if report["finalized"] and "final" in phase:
+            signal.raise_signal(signal.SIGTERM)
+        write(report, output)
+        if not report["finalized"] and phase == "initial":
+            signal.raise_signal(signal.SIGTERM)
+
+    child.wait.side_effect = wait
+    kv.write_reports = publish
+    kv.build_qemu_args = lambda *_args, **_kwargs: ["unused"]
+    kv.subprocess = Mock(Popen=spawn, PIPE=subprocess.PIPE, TimeoutExpired=subprocess.TimeoutExpired)
+    kv.capture_failure = lambda *_args: {"status": "captured"}
+    kv.time = Mock(sleep=sleep)
+    kv.time.monotonic.return_value = 1.0
+    previous = signal.getsignal(signal.SIGTERM)
+    with pytest.raises(kv.typer.Exit) as exit_info:
+        kv.run(cfg.manifest, output=directory / "report", stability=True)
+    assert exit_info.value.exit_code == 1
+    assert signal.getsignal(signal.SIGTERM) == previous
+    if phase != "initial":
+        child.terminate.assert_called_once()
+        child.wait.assert_called_once()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signal delivery")
+@pytest.mark.parametrize("phase", ["initial", "poll", "wait", "wait_final", "final"])
+def test_sigterm_preserves_reports_and_reaps_guest(tmp_path, phase):
+    # A missing handler must only terminate the disposable runner.
+    script = "from scripts.tests.test_kernel_validation import _signal_runner; _signal_runner()"
+    subprocess.run([sys.executable, "-c", script, str(tmp_path), phase], check=True, timeout=10)
+    output = tmp_path / "report"
+    report = json.loads((output / "results.json").read_text())
+    xml = ET.parse(output / "junit.xml")
+    assert report["finalized"] and report["cancelled"]
+    if phase == "initial":
+        assert not (output / "users.lifecycle").exists()
+        assert report["guests"] == [] and report["not_run"] == ["users.lifecycle"]
+        assert xml.find(".//skipped") is not None
+        return
+    (guest,) = report["guests"]
+    assert not report["not_run"] and guest["raw_exit"] == -signal.SIGTERM
+    assert guest["observed"] == ("cancelled" if phase == "poll" else "no_progress_timeout")
+    assert guest["checkpoints"][0]["cycles"] == 0
+    assert guest["cases"][0]["status"] == "error" and xml.find(".//error") is not None
 
 
 @pytest.mark.parametrize(
@@ -310,13 +517,14 @@ def test_lifecycle_requires_ordered_resource_recovery_evidence(mode, workload):
     assert len(state.checkpoints) == 1000 // interval + 1
 
 
-def test_application_lifecycle_reports_midpoint_progress_for_the_ctest_profile():
+def test_application_lifecycle_requires_a_checkpoint_every_five_cycles():
     state = ready("users.applications", lifecycle_cycles=10)
     case = state.expected[0]
     emit(state, "case_start", case=case)
-    # CTest runs ten application cycles; a midpoint checkpoint keeps an active
-    # but host-throttled guest from looking stalled for the entire workload.
-    for cycle in (0, 5, 10):
+    emit(state, "checkpoint", case=case, cycles=0, application_cycles=0, elapsed_ns=0, **LIFECYCLE_RESOURCES)
+    with pytest.raises(ValueError, match="resource checkpoint sequence"):
+        emit(state, "checkpoint", case=case, cycles=10, application_cycles=10, elapsed_ns=10**7, **LIFECYCLE_RESOURCES)
+    for cycle in (5, 10):
         emit(
             state,
             "checkpoint",
@@ -347,11 +555,21 @@ def test_lifecycle_rejects_a_cycle_count_outside_its_checkpoint_cadence():
         ["mm.uaccess"],
         ["mm.tlb_broadcast"],
         ["scheduler"],
+        ["scheduler.smp"],
+        ["users"],
+        ["users.ipc"],
+        ["users.console_irq"],
     ],
 )
 def test_smp_workload_rejects_one_cpu_before_loading_artifacts(workload):
     with pytest.raises(kv.typer.BadParameter, match="requires at least 2 CPUs"):
         kv.run(manifest=Path("not-loaded.json"), workload=workload, cpus=1)
+
+
+@pytest.mark.parametrize("workload", ["users.signals", "users.timers"])
+def test_three_cpu_fixture_rejects_two_cpus_before_loading_artifacts(workload):
+    with pytest.raises(kv.typer.BadParameter, match=rf"{workload} .*requires at least 3 CPUs"):
+        kv.run(manifest=Path("not-loaded.json"), workload=[workload], cpus=2)
 
 
 @pytest.mark.parametrize("cycles,seconds", [(9900, 1800), (10000, 1799), (10000, 1800), (12000, 1900)])
@@ -443,8 +661,7 @@ def test_stability_host_releases_live_guest_only_after_duration_and_cycles(tmp_p
     script = "import sys, json\n" + "\n".join(
         f"print({('@@MOSS ' + json.dumps(record))!r}, flush=True)" for record in records
     )
-    # Generate in the child: 1001 literal print statements exceed Linux's
-    # single-argument size limit for python -c, independently of the runner.
+    # Generate checkpoints in the child to keep python -c below Linux's single-argument size limit.
     checkpoint = event(workload, "checkpoint", case=case, **LIFECYCLE_RESOURCES)
     script += (
         f"\nfor cycle in range(0, 10001, {kv.LIFECYCLE_INTERVAL[workload]}):\n"
@@ -484,8 +701,23 @@ def test_stability_host_releases_live_guest_only_after_duration_and_cycles(tmp_p
     )
     result = kv.run_guest(cfg, workload, tmp_path / "guest", settings, 0)
     assert result["status"] == "passed", result["observed"]
+    assert len(result["checkpoints"]) == (2001 if workload == "users.applications" else 101)
     assert result["stability_release_seconds"] >= 1800
     assert result["cases"][0]["elapsed_seconds"] >= 1800
+
+
+@pytest.mark.parametrize("stability,cycles,guest_timeout", [(False, 1000, 6060), (True, 10000, 60060)])
+def test_application_default_watchdog_budgets(tmp_path, monkeypatch, stability, cycles, guest_timeout):
+    workload = "users.applications"
+    assert ready(workload, stability=stability).lifecycle_cycles == cycles
+    monkeypatch.setattr(kv, "build_qemu_args", lambda *_args, **_kwargs: [str(tmp_path / "missing-qemu")])
+    cfg = Artifacts(tmp_path / "manifest.json", "ARM64", "linux-image", {}, {})
+    settings = dict(cpus=4, memory_mib=2048, warmup=1, samples=2, order=0, startup_timeout=30, stability=stability)
+    result = kv.run_guest(cfg, workload, tmp_path / "guest", settings, iterations=0)
+    assert result["status"] == "error"
+    assert result["case_timeout_kind"] == "no_progress"
+    assert result["case_timeout_seconds"] == 30
+    assert result["guest_timeout_seconds"] == guest_timeout
 
 
 @pytest.mark.parametrize("mode", ["progress", "stalled", "total_limit"])
@@ -549,6 +781,7 @@ def test_application_watchdog_requires_progress_and_a_total_bound(tmp_path, monk
     )
     assert result["case_timeout_kind"] == "no_progress"
     if mode == "progress":
+        assert len(result["checkpoints"]) == 201
         assert result["cases"][0]["elapsed_seconds"] >= routine_cycles / virtual_cycles_per_second
         assert (
             result["guest_timeout_seconds"]
@@ -573,6 +806,47 @@ def test_simd_fault_rejects_other_architectures_before_launch(tmp_path, monkeypa
 def test_lifetime_is_default_with_hardware_root_retirement():
     assert "mm.lifetime" in kv.FUNCTIONAL
     assert kv.CATALOG["mm.lifetime"] == ["held_readers", "hardware_root", "kernel_root"]
+
+
+def test_descriptor_and_signal_wait_cases_are_in_the_default_run():
+    for workload, case in (
+        ("users", "pipe_atomic_write"),
+        ("users.libc", "static_runtime"),
+        ("users.uaccess", "devices"),
+        ("users.signals", "pipe_interrupted"),
+        ("users.signals", "sigprocmask"),
+        ("users.signals", "sigaction_discard"),
+        ("users.signals", "adoption"),
+        ("users.signals", "pid_lifecycle"),
+        ("scheduler", "process_surfaces"),
+        ("containers", "map_and_wait_edges"),
+        ("users.timers", "arm_failure_recovery"),
+        ("syscall_contracts", "kernel_entry_edges"),
+        ("syscall_contracts", "filesystem_syscall_paths"),
+    ):
+        assert workload in kv.FUNCTIONAL
+        assert case in kv.CATALOG[workload]
+
+
+def test_shared_file_growth_and_lifetime_cases_are_in_the_default_run():
+    for workload, case in (
+        ("users.vm", "partial_unmap"),
+        ("users.vm", "fork_inheritance"),
+        ("scheduler", "try_lock_preemption"),
+        ("vfs", "devfs_edges"),
+        ("vfs", "console_write_irqs"),
+        ("users.libc", "static_runtime"),
+        ("mm.permissions", "vma_boundaries"),
+        ("syscall_contracts", "memory_allocation_matrix"),
+        ("users.signals", "inheritance"),
+        ("users.signals", "console_multi_reader"),
+        ("users.signals", "console_eof"),
+        ("users.signals", "console_kill"),
+        ("users.timers", "cancel_in_flight"),
+        ("vfs.smp", "shared_references"),
+    ):
+        assert workload in kv.FUNCTIONAL
+        assert case in kv.CATALOG[workload]
 
 
 def test_signal_stack_attacks_are_required_for_default_acceptance():
@@ -607,6 +881,88 @@ def test_virtio_disks_require_virt(tmp_path, monkeypatch, arch, machine):
     monkeypatch.setattr(Artifacts, "load", lambda _: cfg)
     with pytest.raises(kv.typer.BadParameter, match=r"storage\.virtio requires"):
         kv.run(manifest=cfg.manifest, workload=["storage.virtio"], machine=machine)
+
+
+@pytest.mark.parametrize(
+    "arch,machine,workload", [("X64", None, "pfa"), ("ARM64", "raspi3b", "pfa"), ("ARM64", None, "users")]
+)
+def test_pfa_reservation_requires_virt_allocator(tmp_path, monkeypatch, arch, machine, workload):
+    cfg = _mock_runner(tmp_path, monkeypatch, arch)
+    with pytest.raises(kv.typer.BadParameter, match="--pfa-reservation"):
+        kv.run(
+            manifest=cfg.manifest,
+            machine=machine,
+            workload=[workload],
+            pfa_reservation=True,
+            dtb=tmp_path / "board.dtb",
+        )
+
+
+def test_pfa_reservation_requires_dtb(tmp_path, monkeypatch):
+    cfg = _mock_runner(tmp_path, monkeypatch)
+    with pytest.raises(kv.typer.BadParameter, match="--pfa-reservation"):
+        kv.run(manifest=cfg.manifest, workload=["pfa"], pfa_reservation=True)
+
+
+@pytest.mark.parametrize("damage", [None, "peak", "after", "missing", "misplaced", "duplicate"])
+def test_pfa_requires_intact_reservation(tmp_path, monkeypatch, python_command, damage):
+    cfg = _mock_runner(tmp_path, monkeypatch)
+    names = kv.CATALOG["pfa"]
+    records = [
+        event("pfa", "ready", detected_cpus=4, online_mask=15, work_mask=15, ram_bytes=2**31, managed_pages=500000),
+        *(event("pfa", "catalog", case=name) for name in names),
+        event("pfa", "worker", cpu=0, affinity=1),
+    ]
+    for name in names:
+        records.append(event("pfa", "case_start", case=name))
+        records.append(event("pfa", "case_end", case=name, passed=1, failed=0))
+    records.append(event("pfa", "end", completed=len(names), selected=len(names), failed=0))
+    serial = ""
+    peak_case = "release_contract" if damage == "misplaced" else "exhaustion"
+    for record in records:
+        serial += f"@@MOSS {json.dumps(record)}\n"
+        if record["event"] == "case_start" and record["case"] == peak_case and damage != "missing":
+            serial += "MOSS_PFA_RESERVED_PEAK\n" * (2 if damage == "duplicate" else 1)
+    script = f"import time; print({serial!r}, flush=True); time.sleep(5)"
+    if damage in (None, "after", "peak"):
+        before, after = serial.split("MOSS_PFA_RESERVED_PEAK\n")
+        script = (
+            f"import sys,time; print({before!r}+'MOSS_PFA_RESERVED_PEAK', flush=True); "
+            f"assert sys.stdin.read(1)=='R'; print({after!r}, flush=True); time.sleep(5)"
+        )
+    monkeypatch.setattr(kv, "build_qemu_args", lambda *_a, **kw: python_command(script) + kw["extra_args"])
+    monkeypatch.setattr(kv, "capture_failure", lambda *_a: {})
+    monkeypatch.setattr(kv, "qmp_session", lambda *_a: nullcontext())
+    monkeypatch.setattr(kv, "checked_reservation", lambda *_a: (0x44000025, b"abcd"))
+
+    def read_back(_command, address, size, path):
+        assert address == 0x44000025 and size == 4
+        seed = (path.parent / "reserved-before.bin").read_bytes()
+        assert seed == b"abcd"
+        return seed[:-1] + b"x" if path.name == f"reserved-{damage}.bin" else seed
+
+    monkeypatch.setattr(kv, "read_pmemsave", read_back)
+    settings = dict(
+        cpus=4,
+        memory_mib=2048,
+        warmup=1,
+        samples=2,
+        order=0,
+        startup_timeout=3,
+        dtb=tmp_path / "board.dtb",
+        pfa_reservation=True,
+    )
+    directory = tmp_path / "guest,with,commas"
+    guest = kv.run_guest(cfg, "pfa", directory, settings, 0)
+    args = guest["qemu_args"]
+    path = str(directory / "reserved-before.bin").replace(",", ",,")
+    assert args[args.index("-device") + 1] == f"loader,file={path},addr=0x44000025,force-raw=on"
+    assert guest["status"] == ("error" if damage else "passed")
+    if damage in ("peak", "after"):
+        assert f"reserved RAM changed during allocation ({damage})" in guest["observed"]
+    elif damage:
+        assert "reserved RAM peak" in guest["observed"]
+    assert "moss.pfa_reservation=1" in args[args.index("-append") + 1].split()
 
 
 @pytest.mark.parametrize("damage", ["writable", "protected", None])
@@ -768,12 +1124,97 @@ def test_bad_lifecycle_events_are_rejected(kind, fields):
         emit(ready(), kind, **fields)
 
 
+@pytest.mark.parametrize("reason", ["invalid_control", "worker_setup", "", None, 0])
+def test_success_counts_cannot_override_an_error_reason(reason):
+    state = ready("resources")
+    emit(state, "case_start", case="cpu_memory")
+    emit(state, "case_end", case="cpu_memory", passed=1, failed=0)
+    with pytest.raises(ValueError, match="completion reason"):
+        emit(state, "end", completed=1, selected=1, failed=0, reason=reason)
+    assert state.end is None
+
+
+@pytest.mark.parametrize("kind", ["timeout", "panic"])
+def test_fatal_case_cannot_report_success(kind):
+    state = ready("resources")
+    emit(state, "case_start", case="cpu_memory")
+    emit(state, "fatal", case="cpu_memory", kind=kind)
+    with pytest.raises(ValueError, match="after fatal"):
+        emit(state, "case_end", case="cpu_memory", passed=1, failed=0)
+    assert state.active == "cpu_memory" and not state.cases
+
+
+@pytest.mark.parametrize("where", ["case_end", "end"])
+def test_guest_skip_cannot_pass(where):
+    state = ready("mm")
+    for name in state.expected:
+        emit(state, "case_start", case=name)
+        if where == "case_end":
+            with pytest.raises(ValueError, match="skipped"):
+                emit(state, "case_end", case=name, passed=1, failed=0, skipped=1)
+            return
+        emit(state, "case_end", case=name, passed=1, failed=0)
+    with pytest.raises(ValueError, match="skipped"):
+        emit(state, "end", completed=len(state.expected), selected=len(state.expected), failed=0, skipped=1)
+
+
+@pytest.mark.parametrize("sent", [0, 1, 2, 3])
+def test_live_irq_fixture_requires_two_inputs(sent):
+    state = ready("users.console_irq")
+    writes = []
+    case = state.expected[0]
+    start = event(state.workload, "case_start", case=case)
+    end = event(state.workload, "case_end", case=case, passed=1, failed=0)
+    state.accept_live(b"@@MOSS " + json.dumps(start).encode(), writes.append)
+    for _ in range(sent):
+        state.accept_live(b"MOSS_CONSOLE_IRQ_READY", writes.append)
+    assert writes == [b"r"] * min(sent, 2)
+    line = b"@@MOSS " + json.dumps(end).encode()
+    if sent < 2:
+        with pytest.raises(ValueError, match="console input"):
+            state.accept_live(line, writes.append)
+        assert state.active == case and not state.cases
+    else:
+        state.accept_live(line, writes.append)
+        assert state.cases[0]["status"] == "passed"
+
+
+def test_failed_console_write_preserves_incomplete_case():
+    state = ready("users.console_irq")
+    case = state.expected[0]
+    state.accept_live(b"@@MOSS " + json.dumps(event(state.workload, "case_start", case=case)).encode(), Mock())
+    with pytest.raises(OSError, match="disconnected"):
+        state.accept_live(b"MOSS_CONSOLE_IRQ_READY", Mock(side_effect=OSError("disconnected")))
+    assert not state.serial_inputs and state.active == case
+    emit(state, "case_end", case=case, passed=0, failed=1)
+    assert state.cases[0]["status"] == "failed"
+
+
 def test_assertion_failure_stops_suite_without_losing_not_run_cases():
     state = ready("self.fail")
     finish(state, failed=True)
     assert len(state.cases) == 1
     assert state.outcome("protocol_end", None, b"") == ("passed", "assertion")
     assert state.outcome("process_exit", None, b"")[0] == "error"
+
+
+@pytest.mark.parametrize("failure_index", [0, 1])
+def test_expected_assertion_must_stop_at_the_declared_case(failure_index):
+    state = ready("self.fail")
+    for index, name in enumerate(state.expected):
+        emit(state, "case_start", case=name)
+        emit(state, "case_end", case=name, passed=1, failed=int(index == failure_index))
+    emit(state, "end", completed=2, selected=2, failed=1, reason="complete")
+    assert state.outcome("protocol_end", None, b"") == ("failed", "assertion")
+
+
+def test_explicit_failure_reason_preserves_normal_assertion_failure():
+    state = ready("mm.concurrent")
+    name = state.expected[0]
+    emit(state, "case_start", case=name)
+    emit(state, "case_end", case=name, passed=1, failed=1)
+    emit(state, "end", completed=1, selected=len(state.expected), failed=1, reason="fault_ownership")
+    assert state.outcome("protocol_end", None, b"") == ("failed", "assertion")
 
 
 def test_expected_panic_needs_matching_case_and_actual_panic_evidence():
@@ -799,10 +1240,11 @@ def test_offline_comparison_recomputes_samples_and_allows_revision_changes():
     assert result["informational_only"]
 
 
-def test_catalog_version_keeps_legacy_evidence_but_rejects_cross_version():
+@pytest.mark.parametrize("previous_version", [2, 132, 133, 134, 135, 136, 137, 138])
+def test_catalog_version_keeps_legacy_evidence_but_rejects_cross_version(previous_version):
     legacy = benchmark_report()  # Reports written before catalog v2 had no catalog_version field.
     previous = copy.deepcopy(legacy)
-    previous["catalog_version"] = 2
+    previous["catalog_version"] = previous_version
     current = copy.deepcopy(legacy)
     current["catalog_version"] = kv.CATALOG_VERSION
     assert kv.saved_measurement(legacy, legacy["guests"][0]) is not None
@@ -838,7 +1280,9 @@ def test_uncalibrated_clock_frequency_changes_are_not_comparable():
     assert kv.comparison(before, after)[0]["status"] == "not_comparable"
 
 
-@pytest.mark.parametrize("damage", ["failed", "missing_batch", "clock", "count", "cpu", "version", "completion"])
+@pytest.mark.parametrize(
+    "damage", ["failed", "missing_batch", "clock", "count", "cpu", "version", "completion", "reason"]
+)
 def test_invalid_saved_measurements_are_not_comparable(damage):
     before = benchmark_report()
     after = copy.deepcopy(before)
@@ -855,6 +1299,8 @@ def test_invalid_saved_measurements_are_not_comparable(damage):
         guest["batches"][0]["cpu"] = 1
     elif damage == "version":
         guest["version"] = 2
+    elif damage == "reason":
+        guest["completion"]["reason"] = "invalid_sample"
     else:
         guest["completion"] = None
     assert kv.comparison(before, after)[0]["status"] == "not_comparable"
@@ -871,13 +1317,16 @@ def test_unfinished_or_duplicate_reports_are_rejected():
         kv.comparison(report, report)
 
 
-@pytest.mark.parametrize("change", ["cpus", "governor"])
+@pytest.mark.parametrize("change", ["cpus", "governor", "accelerator"])
 def test_environment_changes_are_not_comparable(change):
     before = benchmark_report()
     before["comparison_environment"]["host"] = {"cpu_governors": {"8": "ondemand"}}
     after = copy.deepcopy(before)
     if change == "cpus":
         after["comparison_environment"]["settings"]["cpus"] = 8
+    elif change == "accelerator":
+        before["comparison_environment"]["accelerator"] = "tcg"
+        after["comparison_environment"]["accelerator"] = "kvm"
     else:
         after["comparison_environment"]["host"]["cpu_governors"]["8"] = "performance"
     assert kv.comparison(before, after)[0]["status"] == "not_comparable"

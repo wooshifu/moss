@@ -611,10 +611,17 @@ void interrupt_controllers() {
     ut::expect(parsed.ok);
     ut::expect(!parsed.info.intc.valid);
   }
-  {
+  // RV64 early init checks RAM, PLIC and harts before the timebase. Keep all three usable.
+  const auto live_frequency = platform::timer_frequency();
+  const auto parse_timebase = [&](const u32 *cells, usize count) {
     DtbBuilder dtb;
     dtb.begin("").u32_property("#address-cells", 1).u32_property("#size-cells", 1);
+    const u32 ram[] = {0x80000000, 0x10000000};
+    dtb.begin("memory").string("device_type", "memory").words("reg", ram, count_of(ram)).end();
     dtb.begin("cpus");
+    if (cells) {
+      dtb.words("timebase-frequency", cells, count);
+    }
     add_cpu(dtb, 0, 1);
     add_cpu(dtb, 1, 2);
     dtb.end();
@@ -626,12 +633,25 @@ void interrupt_controllers() {
     const u32 extended[] = {1, 9, 2, 9};
     dtb.words("reg", reg, count_of(reg)).words("interrupts-extended", extended, count_of(extended)).end();
     dtb.end().finish();
+    dtb.snapshot().timebase_frequency = 1; // Missing or malformed properties must clear a stale rate.
     const auto parsed = parse_platform(dtb);
-    ut::expect(parsed.ok);
     const auto &info = parsed.info;
+    ut::expect(parsed.ok && info.dtb_valid && info.memory_map_valid);
+    ut::expect(info.cpu_count == 2 && info.cpus[0].hardware_id == 0 && info.cpus[1].hardware_id == 1);
     ut::expect(info.intc.valid && info.intc.gic_version == 0);
     ut::expect(info.plic_contexts[0] == 0 && info.plic_contexts[1] == 1);
-  }
+    ut::expect(info.timer_interrupt == expected_timer_interrupt(0));
+    ut::expect(platform::timer_frequency() == live_frequency);
+    return info.timebase_frequency;
+  };
+  const u32 rate[] = {24000000};
+  const u32 zero[] = {0};
+  const u32 oversized[] = {24000000, 1};
+  ut::expect(parse_timebase(rate, 1) == rate[0]);
+  ut::expect(parse_timebase(nullptr, 0) == 0);
+  ut::expect(parse_timebase(zero, 1) == 0);
+  ut::expect(parse_timebase(rate, 0) == 0);
+  ut::expect(parse_timebase(oversized, 2) == 0);
   {
     DtbBuilder dtb;
     dtb.begin("").u32_property("#address-cells", 1).u32_property("#size-cells", 1);
@@ -1777,7 +1797,7 @@ void parser_edges() {
     dtb.begin("memory").string("device_type", "memory").words("reg", reg, count_of(reg)).end();
     dtb.end().finish();
     const auto info = parsed_dtb(dtb);
-    ut::expect(info.ok && info.info.timebase_frequency != 0x616263);
+    ut::expect(info.ok && info.info.timebase_frequency == 0);
   }
   {
     DtbBuilder dtb;

@@ -1,10 +1,21 @@
 """Local QEMU control sockets: Unix on POSIX, loopback TCP on Windows."""
 
+import os
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
+
+
+def socket_directory(longest_name: str = "control.sock") -> tempfile.TemporaryDirectory[str]:
+    directory = tempfile.TemporaryDirectory(prefix="moss-qmp-")
+    # macOS 的 sun_path 只有 104 字节（含结尾 NUL）；Linux 为 108 字节。
+    if sys.platform != "win32" and len(os.fsencode(Path(directory.name) / longest_name)) >= 104:
+        directory.cleanup()
+        directory = tempfile.TemporaryDirectory(prefix="moss-qmp-", dir="/tmp")
+    return directory
 
 
 def server_socket(path: Path) -> str:

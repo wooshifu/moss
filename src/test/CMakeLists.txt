@@ -30,6 +30,7 @@ add_executable(
     validation/registry.cpp
     validation/smp.cpp
     validation/smp_containers.cpp
+    validation/smp_scheduler.cpp
     validation/smp_lifetime.cpp
     validation/smp_copy.cpp
     validation/smp_interrupt.cpp

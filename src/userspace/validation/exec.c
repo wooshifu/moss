@@ -491,8 +491,8 @@ unsigned long exec_mutable_snapshot_rollback(void) {
     // Validation-only controls; these are unrelated to native syscall numbers.
     EXEC_HEAP_PRESSURE_ARM = 48,
     EXEC_HEAP_PRESSURE_RELEASE = 49,
-    // Arguments, SharedPtr object/control, bytes, address space and VMA node.
-    EXEC_HEAP_ALLOCATION_STAGES = 6,
+    // Arguments, image object/control/bytes, address space, VMA node and address-space control block.
+    EXEC_HEAP_ALLOCATION_STAGES = 7,
     EXEC_ENOMEM = 12,
     // Moss user mappings use 4 KiB pages on every supported architecture.
     USER_PAGE_BYTES = 4096,
@@ -504,6 +504,7 @@ unsigned long exec_mutable_snapshot_rollback(void) {
     EXEC_HEAP_ERR_ROLLBACK = 1UL << 3,
     EXEC_HEAP_ERR_FD_OFFSET = 1UL << 4,
     EXEC_HEAP_ERR_CLEANUP = 1UL << 5,
+    EXEC_HEAP_ERR_RETRY = 1UL << 6,
   };
   const char *path = "/exec-copy.elf";
   if (!copy_mutable_exec_fixture("/validation_child.elf", path)) {
@@ -511,7 +512,7 @@ unsigned long exec_mutable_snapshot_rollback(void) {
   }
 
   long fd = open("/fixture.bin", 0);
-  // Outside the fixture's expected 0..6 sequence, so an unread sentinel cannot pass.
+  // Outside the fixture's expected byte sequence, so an unread sentinel cannot pass.
   unsigned char byte = 255;
   unsigned long errors = 0;
   if (fd < 0 || read((int)fd, &byte, 1) != 1 || byte != 0) {
@@ -564,6 +565,14 @@ unsigned long exec_mutable_snapshot_rollback(void) {
     }
   }
   errors |= close((int)fd) != 0 ? EXEC_HEAP_ERR_CLEANUP : 0;
+  if (!errors) {
+    long child = fork();
+    if (!child) {
+      syscall3(SYS_EXECVE, (long)path, (long)args, 0);
+      _exit(98);
+    }
+    errors |= wait_exit(child, 37) ? 0 : EXEC_HEAP_ERR_RETRY;
+  }
   errors |= syscall1(SYS_UNLINK, (long)path) != 0 ? EXEC_HEAP_ERR_CLEANUP : 0;
   return errors ? errors : exec_shared_snapshot() << 8;
 }

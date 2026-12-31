@@ -554,9 +554,18 @@ void map_and_wait_edges() {
   ut::expect(map.extract(99U).has_value());
   ut::expect(!map.extract(99U).has_value());
   {
+    containers::LockedList<u32> adopted;
+    list.push_front(1U);
+    list.push_front(2U);
+    const auto keep = [](u32 value) { return value == 2; };
+    ut::expect(!list.transfer_front_to(list, keep) && list.size() == 2);
     HeapPressure pressure;
     if (ut::expect(pressure.acquire(sizeof(u64)))) {
       ut::expect(!map.try_insert_or_update(100U, 1000U));
+      ut::expect(!adopted.try_push_front(3U));
+      ut::expect(list.transfer_front_to(adopted, keep) && list.size() == 1 && adopted.find(2U));
+      ut::expect(list.transfer_front_to(adopted, keep) && list.empty() && adopted.size() == 1);
+      ut::expect(!list.transfer_front_to(adopted, keep));
       pressure.release();
     }
   }

@@ -22,6 +22,7 @@ unsigned long ipc_code_revocation(void);
 unsigned long ipc_code_service_survival(void);
 unsigned long ipc_sched_profile(void);
 unsigned long ipc_queued_reply_exit(void);
+unsigned long ipc_received_reply_exit(void);
 unsigned long ipc_deadline(void);
 unsigned long ipc_deadline_propagation(void);
 unsigned long ipc_bounded_mutual_wait(void);

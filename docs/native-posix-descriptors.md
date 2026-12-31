@@ -1,15 +1,16 @@
 # Native POSIX Descriptor Migration
 
-This is the implementation contract for the descriptor part of
-[ADR-0018](adr/0018-move-vfs-and-filesystems-to-userspace.md). It is not a
-completion claim.
+[ADR-0036](adr/0036-develop-a-general-purpose-hybrid-kernel.md) keeps ordinary POSIX
+file descriptions in the kernel. The service migration described in
+[ADR-0018](adr/0018-move-vfs-and-filesystems-to-userspace.md) is historical.
 
 ## Current split
 
 The kernel [FdTable](../src/vfs/src/vfs-file.cppm) allocates 0–255 for console,
 regular files and pipes. Managed [mlibc](../third_party/mlibc/sysdeps/moss/sysdeps.cpp)
-still sends `open`, `read`, `write`, `close`, `dup`, `fcntl`, `pipe` and `lseek`
-to that table. The [Process Compatibility Service](../src/userspace/moss_process_service.c)
+uses that table for `open`, `read`, `write`, [`pread` and `pwrite`](adr/0071-position-regular-file-io.md),
+`close`, `dup`, `fcntl`, `pipe` and `lseek`. Explicit offsets leave the position
+shared across `dup` and `fork` unchanged. The [Process Compatibility Service](../src/userspace/moss_process_service.c)
 independently allocates 0–255 for its console, file and pipe view; the same
 number can name different objects in the two tables. The supervisor seeds
 0–2 from a supervised Console Object Service before managed children fork.
@@ -58,10 +59,11 @@ pipe makes retrying useful. A wake can be spurious. Cancellation invalidates
 the Reply Capability; the object service reclaims its handle on the next
 state change or when a full waiter list evicts its oldest entry. The existing
 one-second backend deadline bounds the handoff, not the caller's wait.
-Physical console input still needs a dedicated reader domain, and managed
-libc still uses the kernel descriptor table. Kernel `SYS_POLL` remains
-unimplemented. Uncertain writes and cancellation across service death still
-need a complete transaction contract before libc can use these descriptors.
+The Console Service still needs a dedicated reader domain for physical input.
+Managed libc uses the kernel descriptor table for ordinary I/O, including
+readiness checks through [`SYS_POLL`](../src/kernel/src/poll.cpp).
+Uncertain writes and cancellation across service death still need a complete
+transaction contract before libc can use the service descriptors.
 
 ## Ownership boundary
 

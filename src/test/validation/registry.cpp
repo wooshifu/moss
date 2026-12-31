@@ -206,6 +206,7 @@ void declare_cases() {
     ut::register_test("code_service_survival", empty_case);
     ut::register_test("sched_profile", empty_case);
     ut::register_test("queued_reply_exit", empty_case);
+    ut::register_test("received_reply_exit", empty_case);
   });
   ut::register_suite("users.libc", [] {
     ut::register_test("static_runtime", empty_case);
@@ -317,7 +318,10 @@ void declare_cases() {
     ut::register_test("console_partial_interrupt", empty_case);
     ut::register_test("console_restarted", empty_case);
     ut::register_test("console_multi_reader", empty_case);
+    ut::register_test("console_eof", empty_case);
+    ut::register_test("console_kill", empty_case);
     ut::register_test("group_signal_wait", empty_case);
+    ut::register_test("adoption", empty_case);
   });
 #if defined(MOSS_ARCH_ARM64) || defined(MOSS_ARCH_X64)
   ut::register_suite("users.console_irq", [] { ut::register_test("irq_before_registration", empty_case); });

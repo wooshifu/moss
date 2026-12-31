@@ -1,13 +1,65 @@
 import hashlib
+import json
+import signal
+import subprocess
 import sys
 import time
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from scripts import check_production_boot as boot
 from scripts.artifacts import Artifacts
 from scripts.gen_initramfs import make_cpio_entry, make_cpio_trailer
+
+
+def _interrupted_boot():
+    directory, phase = Path(sys.argv[1]), sys.argv[2]
+    files = {key: directory / key for key in ("kernel", "initramfs")}
+    files["kernel"].write_bytes(b"image")
+    files["initramfs"].write_bytes(make_cpio_entry("init.elf", b"ELF", ino=1) + make_cpio_trailer())
+    cfg = Artifacts(directory / "manifest.json", "RISCV64", "linux-image", {"type": "Release"}, files)
+    guest = Mock(returncode=-signal.SIGTERM)
+    guest.poll.return_value = None
+
+    def launch(_args, *, stdout, **_kwargs):
+        if phase == "launch":
+            signal.raise_signal(signal.SIGTERM)
+        if phase == "wait":
+            stdout.write(b"MOSS_PROCESS_ERROR\n")
+            stdout.flush()
+        return guest
+
+    def wait(timeout):
+        signal.raise_signal(signal.SIGTERM)
+        signal.raise_signal(signal.SIGINT)
+
+    guest.wait.side_effect = wait
+    boot.resolve_qemu = lambda _: "unused"
+    boot.build_qemu_args = lambda *_a, **_kw: ["unused"]
+    boot.subprocess = Mock(Popen=launch, PIPE=subprocess.PIPE, TimeoutExpired=subprocess.TimeoutExpired)
+    boot.time = SimpleNamespace(monotonic=time.monotonic, sleep=lambda _: signal.raise_signal(signal.SIGTERM))
+    signals = (signal.SIGINT, signal.SIGTERM)
+    previous = [signal.getsignal(sig) for sig in signals]
+    result = boot.run(cfg, directory / "guest", timeout=2)
+    assert previous == [signal.getsignal(sig) for sig in signals]
+    guest.terminate.assert_called_once()
+    guest.wait.assert_called_once()
+    assert result == json.loads((directory / "guest/results.json").read_text())
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signal delivery")
+@pytest.mark.parametrize("phase", ["launch", "poll", "wait"])
+def test_production_cancellation_keeps_report_and_reaps_guest(tmp_path, phase):
+    # Exercise real signals only in a disposable runner.
+    script = "from scripts.tests.test_production_boot import _interrupted_boot; _interrupted_boot()"
+    subprocess.run([sys.executable, "-c", script, str(tmp_path), phase], check=True, timeout=10)
+    report = json.loads((tmp_path / "guest/results.json").read_text())
+    assert report["cancelled"] and report["status"] == "error" and report["raw_exit"] == -signal.SIGTERM
+    assert report["observed"] == ("production process probe failed" if phase == "wait" else "cancelled")
+    assert report["completed_steps"] == 0
 
 
 def test_validation_marker_is_added_only_to_copy():
@@ -31,8 +83,18 @@ def test_validation_marker_is_added_only_to_copy():
         "missing_validation_mode",
         "missing_bridge",
         "legacy_shell",
+        "poll_read_wrong_value",
+        "silent_read_echoed",
+        "echo_not_restored",
         "applets_failed",
         "echo_only",
+        "missing_hello_28",
+        "missing_prompt_29",
+        "truncated_pipeline",
+        "masked_pipeline_failure",
+        "echoed_eof",
+        "discarded_input_leaked",
+        "literal_kill",
         "exit",
         "late_panic",
         "sleep_runtime_failure",
@@ -127,6 +189,23 @@ assert input() == '/busybox.elf ash -c \'printf "MOSS_EXEC_READY\\n"\''
 print('\nMOSS_EXEC_READY\nmoss$ ', end='', flush=True)
 assert input().startswith('mkdir /shell-check && ')
 print('moss$ ', end='', flush=True)
+assert input() == 'read -t 2 poll_line < /shell-check/result && printf "MOSS_POLL_READ=%s\\n" "$poll_line"'
+"""
+    poll_line = "moss-extra" if mode == "poll_read_wrong_value" else "moss"
+    script += rf"""
+print('\nMOSS_POLL_READ={poll_line}\nmoss$ ', end='', flush=True)
+command = input()
+assert command == 'read -s -n 1 -t 2 -p MOSS_READ_BYTE: byte && printf "MOSS_SILENT_READ=%s\\n" "$byte"'
+print(command + '\nMOSS_READ_BYTE:', end='', flush=True)
+assert sys.stdin.read(1) == 'Z'
+if {mode == "silent_read_echoed"}:
+    print('Z', end='')
+print('MOSS_SILENT_READ=Z\nmoss$ ', end='', flush=True)
+command = input()
+assert command == 'echo MOSS_ECHO_RESTORED'
+if {mode != "echo_not_restored"}:
+    print(command)
+print('MOSS_ECHO_RESTORED\nmoss$ ', end='', flush=True)
 assert input().startswith('count=$(cat /shell-check/result | grep moss | wc -l); ')
 """
     if mode == "applets_failed":
@@ -279,6 +358,35 @@ assert input() == 'echo MOSS_PRODUCTION_READY'
         )
         script += "assert input() == '/moss-process.elf console-fd-probe'\n"
         script += "print('MOSS_CONSOLE_OBJECT_WRITE\\n\\nMOSS_CONSOLE_READY\\nmoss$ ', end='', flush=True)\n"
+        script += rf"""
+for cycle in range(1, 33):
+    command = input()
+    assert command == f"/busybox.elf ash -c 'echo hello-{{cycle}}' && echo reaped-{{cycle}}"
+    print(command)
+    if {mode != "missing_hello_28"} or cycle != 28:
+        print(f'hello-{{cycle}}')
+    print(f'reaped-{{cycle}}', flush=True)
+    if {mode == "missing_prompt_29"} and cycle == 28:
+        time.sleep(30)
+    print('moss$ ', end='', flush=True)
+command = input()
+assert command == ("/busybox.elf ash -c 'set -o pipefail && (echo one; echo two; exit 7) | /busybox.elf cat'; "
+                   "echo MOSS_PIPE_STATUS=$?")
+print(command)
+print('one')
+if {mode != "truncated_pipeline"}:
+    print('two')
+print('MOSS_PIPE_STATUS={0 if mode == "masked_pipeline_failure" else 7}\nmoss$ ', end='', flush=True)
+assert input() == r"printf 'MOSS_EOF_READY\n'; /busybox.elf cat && printf '\nMOSS_EOF_DONE\n'"
+print('\nMOSS_EOF_READY', flush=True)
+assert sys.stdin.read(8) == 'bad\x15ok\x04\x04'
+print('bad\x15' if {mode == "literal_kill"} else 'bad^U')
+if {mode == "discarded_input_leaked"}:
+    print('okbadok')
+else:
+    print('ok\x04ok' if {mode == "echoed_eof"} else 'okok')
+print('MOSS_EOF_DONE\nmoss$ ', end='', flush=True)
+"""
         script += "time.sleep(30)\n"
     monkeypatch.setattr(boot, "resolve_qemu", lambda _: "unused")
     monkeypatch.setattr(boot, "build_qemu_args", lambda *_a, **_kw: python_command(script))
@@ -331,21 +439,39 @@ assert input() == 'echo MOSS_PRODUCTION_READY'
     assert result["sha256"]["initramfs"] == hashlib.sha256(runtime).hexdigest()
     assert runtime == boot.add_validation_marker(source)
     if mode == "interleaved_kernel_log":
-        assert result["completed_steps"] == 184
+        assert result["completed_steps"] == 257
         assert b"mo[D][0.792]" in (tmp_path / "run" / "serial.log").read_bytes()
     assert result["raw_exit"] is not None
     # Partial fake shells stop at their first missing marker; prompts and
     # command outputs each count as one completed probe step.
     if mode == "echo_only":
-        assert result["completed_steps"] == 61
+        assert result["completed_steps"] == 66
+    if mode in ("truncated_pipeline", "masked_pipeline_failure"):
+        assert result["observed"] == "unexpected pipeline output or exit status"
+        assert result["completed_steps"] == 253
+    if mode in ("echoed_eof", "discarded_input_leaked", "literal_kill"):
+        assert result["completed_steps"] == 255
+    if mode == "missing_hello_28":
+        assert result["completed_steps"] == 243
+    if mode == "missing_prompt_29":
+        assert result["completed_steps"] == 244
     if mode == "legacy_shell":
         assert result["completed_steps"] == 10
     if mode == "missing_bridge":
         assert result["completed_steps"] == 9
     if mode == "missing_validation_mode":
         assert result["completed_steps"] == 1
-    if mode == "applets_failed":
+    if mode == "poll_read_wrong_value":
+        assert result["observed"] == "timeout"
         assert result["completed_steps"] == 57
+    if mode == "silent_read_echoed":
+        assert result["observed"] == "unexpected silent console read response"
+        assert result["completed_steps"] == 60
+    if mode == "echo_not_restored":
+        assert result["observed"] == "console echo was not restored"
+        assert result["completed_steps"] == 61
+    if mode == "applets_failed":
+        assert result["completed_steps"] == 62
     if mode == "late_panic":
         assert "panicked" in result["observed"]
     if mode == "sleep_runtime_failure":

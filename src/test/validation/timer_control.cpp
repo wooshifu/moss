@@ -126,6 +126,11 @@ struct TimerCancellation {
   static constexpr u32 arm_failed = 2;
   timer::HrTimer pending;
   timer::HrTimer remote_probe;
+  timer::HrTimer exit_probe;
+  shared_ptr<process::Process> exit_owner;
+  process::Thread *exit_thread = nullptr;
+  u32 exit_fired = 0, exit_cancelling = 0;
+  bool exit_observed = false;
   u32 peers_ready = 0, peers_masked = 0, callback_cpu = ~0U;
   u32 entered = 0, release = 0, callback_returned = 0, cancel_returned = 0, observer_returned = 0;
   u32 probe_go = 0, probe_started = 0, probe_fired = 0, probe_done = 0;
@@ -133,21 +138,25 @@ struct TimerCancellation {
   u32 retired_fired = 0;
   containers::IrqSpinLock stack_lock;
   timer::HrTimer *stack_probe = nullptr;
-  u32 stack_fired = 0, stack_waiters = 0, stack_checked = 0;
+  u32 stack_fired = 0, stack_cpu = ~0U, stack_waiters = 0, stack_checked = 0;
   bool both_waiting = false, second_held = false;
   bool cancel_ok = false, observer_ok = false;
   bool probe_arm_ok = false, probe_rearmed = false;
 
-  static bool wait_bounded(const u32 &phase, u32 target) {
+  static bool wait_bounded(auto ready) {
     const auto start = hal::timer::read_counter();
     const auto timeout = hal::timer::frequency(); // One second per handshake, including in IRQ context.
-    while (__atomic_load_n(&phase, __ATOMIC_ACQUIRE) < target) {
+    while (!ready()) {
       if (hal::timer::read_counter() - start >= timeout) {
         return false;
       }
       arch::cpu_yield();
     }
     return true;
+  }
+
+  static bool wait_bounded(const u32 &phase, u32 target) {
+    return wait_bounded([&] { return __atomic_load_n(&phase, __ATOMIC_ACQUIRE) >= target; });
   }
 
   static bool reuse_blocked(timer::HrTimer &probe) {
@@ -162,9 +171,13 @@ struct TimerCancellation {
 
   static void stack_callback(void *data) noexcept {
     auto &self = *static_cast<TimerCancellation *>(data);
-    __atomic_add_fetch(&self.stack_fired, 1U, __ATOMIC_RELEASE);
+    const auto cpu = arch::get_current_cpu_id();
+    __atomic_store_n(&self.stack_cpu, cpu, __ATOMIC_RELAXED);
+    if (__atomic_add_fetch(&self.stack_fired, 1U, __ATOMIC_RELEASE) != 1) {
+      return; // Only the first dispatch has two cancellers.
+    }
     // The hook runs after registration under queue_lock_. Both CPUs must be cancelling this dispatch.
-    const bool joined = arch::get_current_cpu_id() == 0 && wait_bounded(self.stack_waiters, 6);
+    const bool joined = cpu == 0 && wait_bounded(self.stack_waiters, 6);
     __atomic_store_n(&self.both_waiting, joined, __ATOMIC_RELEASE);
   }
 
@@ -176,8 +189,10 @@ struct TimerCancellation {
     local.cancel_sync();
     // CPU1 has observed completion. CPU2 is still inside the hook outside the queue lock.
     bool blocked = fired && __atomic_load_n(&both_waiting, __ATOMIC_ACQUIRE) && reuse_blocked(local);
-    // A late nonblocking cancel on CPU1 must leave CPU2's synchronous cancellation intact.
+    // Neither a late cancel() nor a repeated cancel_sync() may clear CPU2's outstanding wait.
     local.cancel();
+    blocked = blocked && reuse_blocked(local);
+    local.cancel_sync();
     blocked = blocked && reuse_blocked(local);
     __atomic_store_n(&stack_checked, 1U, __ATOMIC_RELEASE);
     {
@@ -185,9 +200,11 @@ struct TimerCancellation {
       containers::LockGuard<containers::IrqSpinLock> guard(stack_lock);
       __atomic_store_n(&stack_probe, nullptr, __ATOMIC_RELEASE);
     }
-    const bool reused = local.reserve() && !local.is_active();
+    // After both waiters drain, dispatch the same timer again before control 23's later heap key.
+    const bool reused = local.reserve() && !local.is_active() && __atomic_load_n(&stack_fired, __ATOMIC_ACQUIRE) == 1 &&
+                        local.tighten(2) && wait_bounded(stack_fired, 2) && !local.is_active();
     local.cancel_sync();
-    return blocked && reused;
+    return blocked && reused && __atomic_load_n(&stack_cpu, __ATOMIC_RELAXED) == 0;
   }
 
   bool cancel_stack_peer() {
@@ -203,10 +220,46 @@ struct TimerCancellation {
     return second_held;
   }
 
+  static void exit_callback(void *data) noexcept {
+    auto &self = *static_cast<TimerCancellation *>(data);
+    const auto &state = self.exit_thread->state;
+    const bool running = state.load() == process::ProcessState::Running;
+    __atomic_add_fetch(&self.exit_fired, 1U, __ATOMIC_RELEASE);
+    // do_exit marks the thread before teardown can need CPU0 to service an IPI.
+    const bool observed = running && arch::get_current_cpu_id() == 0 &&
+                          wait_bounded([&] { return state.load() == process::ProcessState::Terminated; });
+    __atomic_store_n(&self.exit_observed, observed, __ATOMIC_RELEASE);
+  }
+
+  bool arm_exit_probe() {
+    exit_owner = process::current_process();
+    exit_thread = exit_owner ? exit_owner->get_main_thread() : nullptr;
+    exit_probe.init(timer::TimerMode::OneShot, exit_callback, this);
+    // CPU1 may exit only after CPU2 has registered its wait on CPU0's live callback.
+    return exit_thread && exit_thread == process::current_thread() && exit_probe.start(1) &&
+           wait_bounded(exit_cancelling, 1) && reuse_blocked(exit_probe);
+  }
+
+  bool cancel_exit_probe() {
+    if (!wait_bounded(exit_fired, 1)) {
+      return false;
+    }
+    exit_probe.cancel_sync();
+    // CPU2 must see CPU1's exit before reusing the slot. CPU0 releases it after both waitpid calls.
+    return __atomic_load_n(&exit_observed, __ATOMIC_ACQUIRE) && exit_probe.reserve() && !exit_probe.is_active();
+  }
+
   bool check_owner_exit() {
     // Control 23 follows both waitpid calls. Dispatch behind the retired timer's heap key.
     const bool restore_irqs = arch::interrupts_enabled();
     arch::enable_interrupts();
+    // CPU2's reservation survives its exit. Keep CPU1 pinned even on a late dispatch.
+    const auto held = exit_probe.reserve();
+    exit_probe.cancel_sync();
+    const bool reclaimed =
+        !held && held.error() == ErrorCode::InvalidState && exit_probe.reserve() && !exit_probe.is_active();
+    exit_probe.cancel_sync();
+    exit_owner.reset();
     const bool dispatched = __atomic_load_n(&probe_checked, __ATOMIC_ACQUIRE) &&
                             __atomic_load_n(&probe_fired, __ATOMIC_ACQUIRE) == 2 && remote_probe.start(3) &&
                             wait_bounded(probe_fired, 3);
@@ -214,8 +267,11 @@ struct TimerCancellation {
     if (!restore_irqs) {
       arch::disable_interrupts();
     }
-    return dispatched && __atomic_load_n(&probe_fired, __ATOMIC_ACQUIRE) == 3 &&
-           __atomic_load_n(&stack_fired, __ATOMIC_ACQUIRE) == 1 &&
+    return reclaimed && dispatched && __atomic_load_n(&exit_observed, __ATOMIC_ACQUIRE) &&
+           __atomic_load_n(&exit_fired, __ATOMIC_ACQUIRE) == 1 &&
+           __atomic_load_n(&exit_cancelling, __ATOMIC_ACQUIRE) == 1 &&
+           __atomic_load_n(&probe_fired, __ATOMIC_ACQUIRE) == 3 &&
+           __atomic_load_n(&stack_fired, __ATOMIC_ACQUIRE) == 2 &&
            __atomic_load_n(&retired_fired, __ATOMIC_ACQUIRE) == 0;
   }
 
@@ -293,11 +349,14 @@ struct TimerCancellation {
         const auto early = remote_probe.reserve();
         const bool dispatched =
             !early && early.error() == ErrorCode::InvalidState && !remote_probe.is_active() && remote_probe.tighten(1);
+        // CPU0 holds the callback until the cancel_sync() hook. cancel() alone must revoke the fired deadline.
+        remote_probe.cancel();
+        const bool blocked = !__atomic_load_n(&probe_cancelling, __ATOMIC_ACQUIRE) && reuse_blocked(remote_probe);
         remote_probe.cancel_sync();
-        reused = dispatched && remote_probe.reserve() && !remote_probe.is_active();
+        reused = dispatched && blocked && remote_probe.reserve() && !remote_probe.is_active();
         remote_probe.cancel_sync();
       }
-      const bool owner_ok = probe_rearmed && cancel_stack_owner();
+      const bool owner_ok = probe_rearmed && cancel_stack_owner() && arm_exit_probe();
       if (restore_irqs) {
         arch::enable_interrupts();
       }
@@ -325,7 +384,7 @@ struct TimerCancellation {
     observer_ok = observer_ok && !__atomic_load_n(&cancel_returned, __ATOMIC_ACQUIRE);
     __atomic_store_n(&release, 1U, __ATOMIC_RELEASE);
     __atomic_store_n(&observer_returned, 1U, __ATOMIC_RELEASE);
-    const bool peer_ok = probe_rearmed && cancel_stack_peer();
+    const bool peer_ok = probe_rearmed && cancel_stack_peer() && cancel_exit_probe();
     if (restore_irqs) {
       arch::enable_interrupts();
     }
@@ -399,6 +458,8 @@ extern "C" void moss_validation_timer_cancel_wait(const void *timer) noexcept {
   if (timer_cancellation && timer == &timer_cancellation->remote_probe) {
     __atomic_store_n(&timer_cancellation->probe_cancelling, 1U, __ATOMIC_RELEASE);
     wait_for_phase(timer_cancellation->probe_checked, 1);
+  } else if (timer_cancellation && timer == &timer_cancellation->exit_probe && arch::get_current_cpu_id() == 2) {
+    __atomic_add_fetch(&timer_cancellation->exit_cancelling, 1U, __ATOMIC_RELEASE);
   } else if (timer_cancellation && timer == __atomic_load_n(&timer_cancellation->stack_probe, __ATOMIC_ACQUIRE)) {
     const auto cpu = arch::get_current_cpu_id();
     __atomic_fetch_or(&timer_cancellation->stack_waiters, 1U << cpu, __ATOMIC_RELEASE);

@@ -361,6 +361,7 @@ void sector_contracts() {
   selection_failure([](MediaSlot &s) { s.r6 |= 0x2000; }, sd::Error::InvalidRca);
   selection_failure([](MediaSlot &s) { s.csd[3] = 0; }, sd::Error::InvalidCsd);
   selection_failure([](MediaSlot &s) { s.csd[2] ^= 1U << 16; }, sd::Error::InvalidCsd);
+  selection_failure([](MediaSlot &s) { s.csd[0] ^= 1U << 22; }, sd::Error::InvalidCsd); // WRITE_BL_LEN = 8
   selection_failure([](MediaSlot &s) { s.csd[2] &= ~(1U << 22); }, sd::Error::InvalidCsd);
   selection_failure([](MediaSlot &s) { s.stuck_at = 8; }, sd::Error::CommandTimeout);
   selection_failure([](MediaSlot &s) { s.card_status = 0x800; }, sd::Error::DataTimeout);

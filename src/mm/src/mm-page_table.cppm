@@ -38,8 +38,8 @@ struct UserFaultContext {
   const u8 *backing;
   usize backing_offset;
   usize backing_size;
-  const PhysAddr *shared_pages;
-  usize shared_page_count;
+  const SharedPages *shared_pages;
+  usize first_page;
 };
 
 [[nodiscard]] bool resolve_user_cow_fault(const UserFaultContext &context, VirtAddr far_addr) noexcept;

@@ -1,5 +1,9 @@
 #include "validation/internal.h"
 
+#include <moss/monitor.h>
+#include <moss/poll.h>
+#include <moss/terminal.h>
+
 // Signal regression fixtures use nonzero child exit codes for failures; 42 is
 // a successful child sentinel. Wait status stores the exit byte at bits 8..15
 // (shift 8, mask 255). Each case runs in a freshly executed validation image.
@@ -709,6 +713,147 @@ static int test_wait_group_change(void) {
   return 0;
 }
 
+enum adoption_order { PARENT_FIRST, CHILD_FIRST, EXIT_ON_EOF };
+
+static int check_adoption(enum adoption_order order, int discard) {
+  long report[2], release[2] = {-1, -1};
+  if (pipe(report) != 0) {
+    return 1;
+  }
+  if (order == PARENT_FIRST && pipe(release) != 0) {
+    close((int)report[0]);
+    close((int)report[1]);
+    return 1;
+  }
+  const long child = fork();
+  if (child == 0) {
+    const struct sigaction_t normal = {SIG_DFL, 0, 0};
+    if (moss_sigaction(SIGCHLD, &normal, 0) != 0 || syscall0(SYS_SETPGRP) != 0 ||
+        (order == EXIT_ON_EOF && pipe(release) != 0)) {
+      _exit(98);
+    }
+    const long group = getpid();
+    const long grandchild = fork();
+    if (grandchild == 0) {
+      if (order != CHILD_FIRST) {
+        unsigned cpu_mask = 1U << 1;
+        char byte;
+        if (close((int)release[1]) != 0 || syscall3(SYS_SCHED_SETAFFINITY, 0, sizeof(cpu_mask), (long)&cpu_mask) != 0 ||
+            read((int)release[0], &byte, 1) != 0 || current_cpu() != 1 || (order == PARENT_FIRST && getppid() != 1)) {
+          _exit(98);
+        }
+      }
+      // Neither exit status is available after auto-reap. Require both success records.
+      const long self = getpid();
+      _exit(syscall0(SYS_GETPGRP) == group && write((int)report[1], &self, sizeof(self)) == sizeof(self) ? 42 : 98);
+    }
+    if (order == EXIT_ON_EOF && grandchild > 1) {
+      // Only this process holds a writer when its exit wakes the reader on CPU 1.
+      long ready;
+      while ((ready = control(39, grandchild, release[0])) == 0) {
+        sched_yield();
+      }
+      if (ready != 1) {
+        _exit(98);
+      }
+    }
+    // EFAULT proves the status is available without consuming it.
+    if (grandchild <= 1 || (order == CHILD_FIRST && waitpid(grandchild, (int *)1, 0) != -14) ||
+        write((int)report[1], &grandchild, sizeof(grandchild)) != sizeof(grandchild)) {
+      _exit(98);
+    }
+    _exit(37);
+  }
+  close((int)report[1]);
+  int status = 0x12345678;
+  int errors = discard ? child <= 1 || waitpid(child, &status, 0) != -10 : !wait_exit(child, 37);
+  if (order == PARENT_FIRST) {
+    errors |= waitpid(-child, &status, WAIT_NOHANG) != 0;
+    errors |= close((int)release[0]) != 0;
+    errors |= close((int)release[1]) != 0;
+  }
+  long grandchild = 0, confirmed = 0;
+  errors |= read((int)report[0], &grandchild, sizeof(grandchild)) != sizeof(grandchild) || grandchild <= 1;
+  errors |= read((int)report[0], &confirmed, sizeof(confirmed)) != sizeof(confirmed) || confirmed != grandchild;
+  close((int)report[0]);
+  if (grandchild > 1) {
+    if (discard) {
+      errors |= waitpid(grandchild, &status, 0) != -10 || status != 0x12345678;
+    } else {
+      errors |= waitpid(-child, &status, 0) != grandchild || status != (42 << 8);
+    }
+    status = 0x12345678;
+    errors |= waitpid(grandchild, &status, WAIT_NOHANG) != -10 || status != 0x12345678 || kill(grandchild, 0) != -3;
+  }
+  return errors;
+}
+
+// Keep PID 1's direct child alive so only an adopted stop can wake its wait.
+static int check_adopted_stop(void) {
+  long release[2];
+  if (pipe(release) != 0) {
+    return 1;
+  }
+  const long child = fork();
+  if (child == 0) {
+    unsigned cpu_mask = 1U << 1;
+    if (close((int)release[1]) != 0 || syscall3(SYS_SCHED_SETAFFINITY, 0, sizeof(cpu_mask), (long)&cpu_mask) != 0) {
+      _exit(98);
+    }
+    long ready;
+    while ((ready = control(55, getppid(), getpid())) == 0) {
+      sched_yield();
+    }
+    if (ready != 1) {
+      _exit(98);
+    }
+    const long parent = fork();
+    if (parent == 0) {
+      const long stopped = fork();
+      if (stopped == 0) {
+        _exit(kill(getpid(), SIGSTOP) == 0 && getppid() == 1 ? 42 : 98);
+      }
+      // Leave the stop unconsumed when this process exits.
+      _exit(stopped > 1 && waitpid(stopped, (int *)1, WAIT_UNTRACED) == -14 ? 37 : 98);
+    }
+    char byte;
+    _exit(wait_exit(parent, 37) && read((int)release[0], &byte, 1) == 0 ? 37 : 98);
+  }
+  close((int)release[0]);
+  int status = 0;
+  const long adopted = child > 1 ? waitpid(-1, &status, WAIT_UNTRACED) : -1;
+  int errors = adopted <= 1 || adopted == child || status != ((SIGSTOP << 8) | 0x7f);
+  if (!errors) {
+    errors |= waitpid(adopted, 0, WAIT_UNTRACED | WAIT_NOHANG) != 0;
+    errors |= kill(adopted, SIGCONT) != 0 || !wait_exit(adopted, 42);
+  }
+  close((int)release[1]);
+  return errors || !wait_exit(child, 37);
+}
+
+static int test_adoption(void) {
+  if (getpid() != 1 || check_adoption(PARENT_FIRST, 0) || check_adoption(CHILD_FIRST, 0)) {
+    print("  FAIL: waitable child adoption\n");
+    return 1;
+  }
+  const struct sigaction_t actions[] = {{SIG_DFL, 0, SA_NOCLDWAIT}, {SIG_IGN, 0, 0}};
+  for (unsigned i = 0; i < sizeof(actions) / sizeof(actions[0]); ++i) {
+    struct sigaction_t previous;
+    if (moss_sigaction(SIGCHLD, &actions[i], &previous) != 0) {
+      return 1;
+    }
+    int errors = check_adoption(PARENT_FIRST, 1) || check_adoption(CHILD_FIRST, 1);
+    for (unsigned cycle = 0; !errors && cycle < 16; ++cycle) {
+      errors = check_adoption(EXIT_ON_EOF, 1);
+    }
+    if (moss_sigaction(SIGCHLD, &previous, 0) != 0 || errors) {
+      print("  FAIL: adopted zombie auto-reap\n");
+      return 1;
+    }
+  }
+  return check_adopted_stop();
+}
+
 static int test_no_cldwait(void) {
   enum { NOCLDWAIT_HANDLER, NOCLDWAIT_DEFAULT, SIGCHLD_IGNORED };
   for (int mode = NOCLDWAIT_HANDLER; mode <= SIGCHLD_IGNORED; ++mode) {
@@ -752,7 +897,8 @@ static int test_sigaction_race(void) {
   if (moss_sigaction(SIGUSR1, &base, &previous) != 0) {
     return 1;
   }
-  struct sigaction_t desired = {(unsigned long)sigusr1_handler, 1UL << SIGUSR1, SA_RESTART};
+  // The hook changes handler, mask and flags on successive attempts. Keep every requested field distinct from oldact.
+  struct sigaction_t desired = {(unsigned long)sigusr1_handler, 1UL << SIGUSR1, SA_ONSTACK};
   struct sigaction_t observed = {0}, current = {0};
   int errors = control(SIGACTION_RACE_CONTROL, 0, 0) != 1;
   if (!errors) {
@@ -779,8 +925,11 @@ static int test_sigaction_discard(void) {
   handler_called = 0;
   if (!errors) {
     errors |= kill(getpid(), SIGUSR1) != 0;
+    errors |= syscall0(SYS_SIGPENDING) != (long)mask;
     errors |= moss_sigaction(SIGUSR1, &ignored, 0) != 0;
+    errors |= syscall0(SYS_SIGPENDING) != 0;
     errors |= kill(getpid(), SIGUSR1) != 0;
+    errors |= syscall0(SYS_SIGPENDING) != 0;
     errors |= moss_sigaction(SIGUSR1, &handler, 0) != 0;
     errors |= sigprocmask(SIG_UNBLOCK, &mask, 0) != 0;
     sched_yield();
@@ -823,29 +972,37 @@ static int test_signal_exit_status(void) {
   return 0;
 }
 
+static void count_sigusr1(int signo) { handler_called += signo == SIGUSR1; }
+
 // Test 4: sigprocmask — block and unblock
 static int test_sigprocmask(void) {
+  _Static_assert(SYS_SIGPENDING == 191, "native sigpending syscall number changed");
   print("\n=== Test 4: sigprocmask block/unblock ===\n");
   handler_called = 0;
 
   struct sigaction_t sa;
-  sa.handler = (unsigned long)sigusr1_handler;
+  sa.handler = (unsigned long)count_sigusr1;
   sa.mask = 0;
   sa.flags = 0;
   if (moss_sigaction(SIGUSR1, &sa, 0) != 0) {
     return 1;
   }
 
-  // Block SIGUSR1
-  unsigned long mask = (1UL << SIGUSR1);
-  if (sigprocmask(SIG_BLOCK, &mask, 0) != 0) {
+  const unsigned long mask = 1UL << SIGUSR1;
+  if (sigprocmask(SIG_BLOCK, &mask, 0) != 0 || syscall0(SYS_SIGPENDING) != 0) {
     return 1;
   }
 
-  // Send — should be pended, not delivered
-  kill(getpid(), SIGUSR1);
-  if (handler_called) {
-    print("  FAIL: handler called while signal blocked\n");
+  // Duplicate sends coalesce into one bit that survives repeated inspection.
+  const long pid = getpid();
+  for (int i = 0; i < 2; ++i) {
+    if (kill(pid, SIGUSR1) != 0 || syscall0(SYS_SIGPENDING) != (long)mask || handler_called) {
+      print("  FAIL: expected only SIGUSR1 pending while blocked\n");
+      return 1;
+    }
+  }
+  if (syscall0(SYS_SIGPENDING) != (long)mask || handler_called) {
+    print("  FAIL: sigpending did not preserve blocked SIGUSR1\n");
     return 1;
   }
 
@@ -856,11 +1013,11 @@ static int test_sigprocmask(void) {
   // Force a syscall to trigger signal checkpoint
   sched_yield();
 
-  if (handler_called) {
-    print("  PASS: signal delivered after unblock\n");
+  if (syscall0(SYS_SIGPENDING) == 0 && handler_called == 1) {
+    print("  PASS: signal delivered once after unblock\n");
     return 0;
   }
-  print("  FAIL: signal not delivered after unblock\n");
+  print("  FAIL: expected one delivery and no pending signals after unblock\n");
   return 1;
 }
 
@@ -1265,6 +1422,7 @@ static void frame_handler(int signo) {
     sf->flags |= 0x1a3000UL; // IOPL, VM, VIF, VIP (not the user's DF)
 #else
     sf->flags |= (1UL << 8) | (1UL << 18) | 2; // SPP, SUM, SIE
+    sf->flags |= (3UL << 13) | (3UL << 9);     // Request Dirty in both sstatus.FS and VS.
 #endif
     sf->mask |= (1UL << SIGKILL) | (1UL << SIGSTOP);
   } else if (frame_mode == 4) {
@@ -1277,6 +1435,7 @@ static void frame_handler(int signo) {
     frame_errors |= (sf->flags & 0x1a3000UL) != 0;
 #else
     frame_errors |= (sf->flags & ((1UL << 8) | (1UL << 18) | 2)) != 0;
+    frame_errors |= (sf->flags & ((3UL << 13) | (3UL << 9))) != 0; // rv64imac/lp64 keeps FS and VS Off.
 #endif
   }
 #if defined(__x86_64__)
@@ -1353,37 +1512,95 @@ static int test_exec_reset(void) {
 
 static volatile long handler_child = -1;
 
+#if defined(__riscv)
+long signal_gp_probe(long number, unsigned long marker, unsigned long *actual);
+#endif
+
 #if defined(__x86_64__)
 // Masked MXCSR round-down/up values double as exact x87 integer markers.
 enum { INTERRUPTED_FP = 0x3f80, HANDLER_FP = 0x5f80 };
 
+static unsigned short signal_x87_control(unsigned marker) { return marker == INTERRUPTED_FP ? 0x077f : 0x0b7f; }
+
 static void set_signal_fp(unsigned marker) {
-  asm volatile("fninit; fildl %0; ldmxcsr %0" : : "m"(marker) : "st", "memory");
+  const unsigned short control = signal_x87_control(marker);
+  asm volatile("fninit; fldcw %1; fildl %0; fchs; fildl %0; ldmxcsr %0"
+               :
+               : "m"(marker), "m"(control)
+               : "st", "st(1)", "memory");
 }
 
 static int check_signal_fp(unsigned marker) {
-  unsigned value, mxcsr;
-  asm volatile("fistpl %0; stmxcsr %1" : "=m"(value), "=m"(mxcsr) : : "st", "memory");
-  return value == marker && mxcsr == marker;
+  int st0, st1;
+  unsigned mxcsr;
+  unsigned short control;
+  asm volatile("fistpl %0; fistpl %1; stmxcsr %2; fnstcw %3"
+               : "=m"(st0), "=m"(st1), "=m"(mxcsr), "=m"(control)
+               :
+               : "st", "st(1)", "memory");
+  return st0 == (int)marker && st1 == -(int)marker && mxcsr == marker && control == signal_x87_control(marker);
+}
+
+long signal_xmm_probe(long number, long pid, const unsigned long expected[32], unsigned long actual[32]);
+
+static long probe_signal_fp(long number, long pid, int *intact) {
+  const unsigned marker = number == SYS_FORK ? HANDLER_FP : INTERRUPTED_FP;
+  unsigned long expected[32], actual[32];
+  for (unsigned i = 0; i < 32; ++i) {
+    // Distinct high and low words expose truncation, lane swaps and stale handler state.
+    const unsigned long tag = marker + i;
+    expected[i] = (tag << 48) | (0xa55a0000UL + tag);
+  }
+  set_signal_fp(marker);
+  const long result = signal_xmm_probe(number, pid, expected, actual);
+  *intact = check_signal_fp(marker);
+  for (unsigned i = 0; i < 32; ++i) {
+    *intact &= actual[i] == expected[i];
+  }
+  return result;
 }
 #endif
 
 static void fork_in_handler(int signo) {
-#if defined(__x86_64__)
-  set_signal_fp(HANDLER_FP);
+#if defined(__aarch64__)
+  // frame_register_probe checks the interrupted lanes, round-up and IOC after sigreturn.
+  // Keep the handler's distinct lanes, round-down and DZC live across the raw fork.
+  enum { HANDLER_FPCR = 2 << 22, HANDLER_FPSR = 1 << 1 };
+  unsigned long vectors[32][2] __attribute__((aligned(16)));
+  unsigned long fpcr = HANDLER_FPCR, fpsr = HANDLER_FPSR;
+  register long x8 asm("x8") = SYS_FORK;
+  register long child asm("x0");
+  asm volatile(".irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31\n"
+               "mov x9, #(768 + \\n); mov x10, #(1024 + \\n)\n"
+               "movk x9, #0xc33c, lsl #48; movk x10, #0x3cc3, lsl #48\n"
+               "ins v\\n\\().d[0], x9; ins v\\n\\().d[1], x10\n"
+               ".endr\n"
+               "msr fpcr, %1; msr fpsr, %2; svc #0; mrs %1, fpcr; mrs %2, fpsr\n"
+               ".irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31\n"
+               "str q\\n, [%3, #(\\n * 16)]\n"
+               ".endr\n"
+               : "=&r"(child), "+&r"(fpcr), "+&r"(fpsr)
+               : "r"(vectors), "r"(x8)
+               : "x9", "x10", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13",
+                 "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27",
+                 "v28", "v29", "v30", "v31", "memory");
+  handler_child = child;
+  int inherited = fpcr == HANDLER_FPCR && fpsr == HANDLER_FPSR;
+  for (unsigned i = 0; i < 32; ++i) {
+    inherited &= vectors[i][0] == (0xc33cUL << 48) + 768 + i && vectors[i][1] == (0x3cc3UL << 48) + 1024 + i;
+  }
+#elif defined(__x86_64__)
+  int inherited;
+  handler_child = probe_signal_fp(SYS_FORK, 0, &inherited);
 #elif defined(__riscv)
   // frame_register_probe checks that sigreturn restores its interrupted tp in both processes.
+  const unsigned long handler_gp = 0xc33c000000000303UL;
+  unsigned long gp;
   asm volatile("mv tp, %0" : : "r"(frame_stack) : "memory");
-#endif
-  handler_child = fork();
-#if defined(__x86_64__)
-  const int inherited = check_signal_fp(HANDLER_FP);
-#elif defined(__riscv)
+  handler_child = signal_gp_probe(SYS_FORK, handler_gp, &gp);
   unsigned char *tp;
   asm volatile("mv %0, tp" : "=r"(tp) : : "memory");
-  const int inherited = tp == frame_stack;
-#else
-  const int inherited = 1;
+  const int inherited = tp == frame_stack && gp == handler_gp;
 #endif
   struct stack_t current;
   unsigned long mask = 0;
@@ -1439,11 +1656,10 @@ static int test_inheritance(void) {
   handler_called = 0;
   const long parent = getpid();
 #if defined(__x86_64__)
-  set_signal_fp(INTERRUPTED_FP);
-#endif
+  int fp_restored;
+  int errors = probe_signal_fp(SYS_KILL, parent, &fp_restored) != 0 || !handler_called || !fp_restored;
+#else
   int errors = frame_register_probe(SYS_KILL, parent) != 0 || !handler_called;
-#if defined(__x86_64__)
-  errors |= !check_signal_fp(INTERRUPTED_FP);
 #endif
   unsigned long restored = 0;
   struct stack_t current;
@@ -1654,9 +1870,119 @@ static int pipe_signal_wait(int writing, enum pipe_disposition disposition) {
   return errors;
 }
 
+enum signal_wait { WAIT_POLL, WAIT_POLL_RESTART, WAIT_MASKED, WAIT_LIBC_PAUSE };
+
+static int ppoll_signal_wait(unsigned long flags, int queued);
+
+static int poll_signal_wait(enum signal_wait mode) {
+  enum { POLL_TIMEOUT_MS = 10000 };
+  unsigned long start;
+  if (clock_gettime_ns(&start) != 0) {
+    return 1;
+  }
+  long domain = 0;
+  const long child = syscall1(SYS_FORK_DOMAIN, (long)&domain);
+  if (child == 0) {
+    if (mode == WAIT_MASKED) {
+      _exit(ppoll_signal_wait(SA_RESTART, 0) ? 98 : 42);
+    }
+    if (mode == WAIT_LIBC_PAUSE) {
+      const char *args[] = {"libc_validation", "pause", 0};
+      syscall3(SYS_EXECVE, (long)"/libc_validation.elf", (long)args, 0);
+      _exit(98);
+    }
+    const struct sigaction_t action = {(unsigned long)quiet_handler, 0, mode == WAIT_POLL_RESTART ? SA_RESTART : 0};
+    handler_called = 0;
+    long ends[2];
+    if (moss_sigaction(SIGUSR1, &action, 0) != 0 || pipe(ends) != 0) {
+      _exit(98);
+    }
+    // Keep the empty pipe's writer open. Poll must return -EINTR even with SA_RESTART.
+    struct moss_pollfd fd = {(int)ends[0], MOSS_POLLIN, 0};
+    const long result = syscall3(SYS_POLL, (long)&fd, 1, POLL_TIMEOUT_MS);
+    int errors = result != -4 || handler_called != 1;
+    errors |= close((int)ends[0]) != 0;
+    errors |= close((int)ends[1]) != 0;
+    _exit(errors ? 98 : 42);
+  }
+  if (child < 0) {
+    return 1;
+  }
+
+  // Only the tested wait can block. Require exit before the deadline can hide a lost wakeup.
+  enum { THREAD_SLEEPING = 3, DOMAIN_TERMINATED = 5 };
+  const unsigned long timeout_ns = POLL_TIMEOUT_MS * 1000000UL;
+  const unsigned long deadline = start + timeout_ns / 2;
+  struct moss_domain_info info;
+  int sent = 0;
+  while (syscall3(SYS_DOMAIN_INFO, domain, (long)&info, sizeof(info)) == 0 && info.sampled_ns < deadline &&
+         info.state != DOMAIN_TERMINATED) {
+    if (info.state == THREAD_SLEEPING) {
+      sent = syscall2(SYS_DOMAIN_SIGNAL, domain, SIGUSR1) == 0;
+      break;
+    }
+    sched_yield();
+  }
+  struct moss_domain_exit status;
+  int errors = !sent || syscall6(SYS_OBJECT_WAIT, (long)&domain, 1, 0, (long)deadline, 0, 0) != 0;
+  if (errors) {
+    syscall1(SYS_DOMAIN_TERMINATE, domain);
+    syscall6(SYS_OBJECT_WAIT, (long)&domain, 1, 0, (long)(start + timeout_ns), 0, 0);
+  } else {
+    errors = syscall2(SYS_DOMAIN_STATUS, domain, (long)&status) != 0 || status.code != 42 || status.signal != 0;
+  }
+  errors |= syscall1(SYS_CAP_CLOSE, domain) != 0;
+  if (errors) {
+    if (mode == WAIT_LIBC_PAUSE) {
+      print("  FAIL: libc pause with SA_RESTART\n");
+    } else if (mode == WAIT_MASKED) {
+      print("  FAIL: ppoll after sleeping\n");
+    } else {
+      print(mode == WAIT_POLL_RESTART ? "  FAIL: poll interruption with SA_RESTART\n" : "  FAIL: poll interruption\n");
+    }
+  }
+  return errors;
+}
+
+static void ppoll_handler(int signo) {
+  unsigned long mask = 0;
+  // Only the temporary SIGHUP bit and the handler's own signal may be blocked.
+  const unsigned long expected = (1UL << SIGHUP) | (1UL << SIGUSR1);
+  handler_called = signo == SIGUSR1 && sigprocmask(SIG_SETMASK, 0, &mask) == 0 && mask == expected ? 1 : -1;
+}
+
+static int ppoll_signal_wait(unsigned long flags, int queued) {
+  const long timeout_ns = queued ? 1000000000L : 10000000000L;
+  const struct sigaction_t action = {(unsigned long)ppoll_handler, 0, flags};
+  const unsigned long original = (1UL << SIGUSR1) | (1UL << SIGUSR2);
+  const unsigned long temporary = (1UL << SIGHUP) | (1UL << SIGKILL) | (1UL << SIGSTOP);
+  unsigned long previous = 0, restored = 0;
+  handler_called = 0;
+  if (moss_sigaction(SIGUSR1, &action, 0) != 0 || sigprocmask(SIG_SETMASK, &original, &previous) != 0) {
+    return 1;
+  }
+  int errors = queued && (kill(getpid(), SIGUSR1) != 0 || handler_called != 0);
+  if (!errors) {
+    const long result = syscall6(SYS_PPOLL, 0, 0, timeout_ns, (long)&temporary, 0, 0);
+    // A later syscall could deliver a delayed signal and hide a missed checkpoint.
+    errors = handler_called != 1 || result != -4;
+  }
+  errors |= sigprocmask(SIG_SETMASK, &previous, &restored) != 0 || restored != original;
+  if (errors) {
+    print(flags == SA_RESTART ? "  FAIL: ppoll interruption with SA_RESTART\n" : "  FAIL: ppoll interruption\n");
+  }
+  return errors;
+}
+
 static int test_pipe_interrupted(void) {
   int errors = pipe_signal_wait(0, PIPE_CAUGHT);
   errors |= pipe_signal_wait(1, PIPE_CAUGHT);
+  errors |= poll_signal_wait(WAIT_POLL);
+  errors |= poll_signal_wait(WAIT_POLL_RESTART);
+  errors |= poll_signal_wait(WAIT_LIBC_PAUSE);
+  errors |= poll_signal_wait(WAIT_MASKED);
+  errors |= ppoll_signal_wait(0, 1);
+  errors |= ppoll_signal_wait(SA_RESTART, 1);
   return errors;
 }
 
@@ -1862,7 +2188,74 @@ static int test_console_interrupted(void) { return console_signal_wait(0, 0); }
 static int test_console_partial_interrupt(void) { return console_signal_wait(1, 0); }
 static int test_console_restarted(void) { return console_signal_wait(0, 1); }
 
+static int test_console_eof(void) {
+  const int fd = (int)open("/dev/console", 0);
+  if (fd < 0) {
+    return 1;
+  }
+  const long mode = syscall3(SYS_IOCTL, fd, MOSS_IOCTL_GET_MODE, 0);
+  int errors = mode < 0 || !(mode & MOSS_TTY_ICANON);
+  if (!errors) {
+    // The host sends a, EOF, EOF, b, newline and one literal Ctrl-D for the raw read.
+    unsigned char data[4] = {0};
+    print("MOSS_CONSOLE_EOF_READY\n");
+    errors = read(fd, data, sizeof(data)) != 1 || data[0] != 'a' || data[1] || read(fd, data, sizeof(data)) != 0 ||
+             data[0] != 'a' || read(fd, data, sizeof(data)) != 2 || data[0] != 'b' || data[1] != '\n' ||
+             syscall3(SYS_IOCTL, fd, MOSS_IOCTL_SET_MODE, 0) != 0 || read(fd, data, sizeof(data)) != 1 || data[0] != 4;
+    errors |= syscall3(SYS_IOCTL, fd, MOSS_IOCTL_SET_MODE, mode) != 0;
+  }
+  errors |= close(fd) != 0;
+  return errors;
+}
+
+static int test_console_kill(void) {
+  const int fd = (int)open("/dev/console", 0);
+  if (fd < 0) {
+    return 1;
+  }
+  const long mode = syscall3(SYS_IOCTL, fd, MOSS_IOCTL_GET_MODE, 0);
+  int errors = mode < 0 || syscall3(SYS_IOCTL, fd, MOSS_IOCTL_SET_MODE, MOSS_TTY_ICANON) != 0;
+  if (!errors) {
+    // Kill an empty prefix and "bad" without echo, then read one raw Ctrl-U.
+    unsigned char data[8] = {0};
+    print("MOSS_CONSOLE_KILL_READY\n");
+    errors = read(fd, data, sizeof(data)) != 3 || data[0] != 'o' || data[1] != 'k' || data[2] != '\n' ||
+             syscall3(SYS_IOCTL, fd, MOSS_IOCTL_SET_MODE, 0) != 0 || read(fd, data, sizeof(data)) != 1 ||
+             data[0] != 0x15;
+    errors |= syscall3(SYS_IOCTL, fd, MOSS_IOCTL_SET_MODE, mode) != 0;
+  }
+  errors |= close(fd) != 0;
+  return errors;
+}
+
 static int test_console_multi_reader(void) {
+  // Exercise both input discard operations before the two readers block for fresh input.
+  const int input = (int)open("/dev/console", 0);
+  if (input < 0) {
+    return 1;
+  }
+  struct moss_pollfd pending = {.fd = input, .events = MOSS_POLLIN};
+  print("MOSS_CONSOLE_FLUSH_READY\n");
+  int flush_failed = syscall3(SYS_POLL, (long)&pending, 1, 1000) != 1 || pending.revents != MOSS_POLLIN ||
+                     syscall3(SYS_IOCTL, input, MOSS_IOCTL_FLUSH_INPUT, 1) != -22 ||
+                     syscall3(SYS_POLL, (long)&pending, 1, 0) != 1 || pending.revents != MOSS_POLLIN ||
+                     syscall3(SYS_IOCTL, input, MOSS_IOCTL_FLUSH_INPUT, 0) != 0 ||
+                     syscall3(SYS_POLL, (long)&pending, 1, 0) != 0 || pending.revents != 0 ||
+                     syscall3(SYS_IOCTL, input, MOSS_IOCTL_TRY_GETC, 0) != -11;
+  const long mode = syscall3(SYS_IOCTL, input, MOSS_IOCTL_GET_MODE, 0);
+  if (!flush_failed && mode >= 0) {
+    print("MOSS_CONSOLE_FLUSH_READY\n");
+    flush_failed = syscall3(SYS_POLL, (long)&pending, 1, 1000) != 1 || pending.revents != MOSS_POLLIN ||
+                   syscall3(SYS_IOCTL, input, MOSS_IOCTL_SET_MODE_FLUSH, 8) != -22 ||
+                   syscall3(SYS_IOCTL, input, MOSS_IOCTL_SET_MODE_DRAIN, mode) != 0 ||
+                   syscall3(SYS_POLL, (long)&pending, 1, 0) != 1 || pending.revents != MOSS_POLLIN ||
+                   syscall3(SYS_IOCTL, input, MOSS_IOCTL_SET_MODE_FLUSH, mode) != 0 ||
+                   syscall3(SYS_POLL, (long)&pending, 1, 0) != 0 || pending.revents != 0 ||
+                   syscall3(SYS_IOCTL, input, MOSS_IOCTL_TRY_GETC, 0) != -11;
+  }
+  if (close(input) != 0 || mode < 0 || flush_failed) {
+    return 1;
+  }
   long results[2];
   if (pipe(results) != 0) {
     return 1;
@@ -1980,6 +2373,25 @@ static int test_console_irq_registration(void) {
     int status = 0;
     errors |= waitpid(child, &status, 0) != child || status != (42 << 8);
   }
+  if (!errors) {
+    enum { O_NONBLOCK = 0x800 };
+    long fd = open("/dev/console", O_NONBLOCK);
+    struct moss_pollfd input = {.fd = (int)fd, .events = MOSS_POLLIN, .revents = -1};
+    errors = fd < 0 || syscall3(SYS_POLL, (long)&input, 1, 0) != 0 || input.revents != 0;
+    if (!errors) {
+      print("MOSS_CONSOLE_IRQ_READY\n");
+      char byte = 0;
+      // Repeated probes must leave the same byte for the nonblocking read.
+      errors = syscall3(SYS_POLL, (long)&input, 1, 1000) != 1 || input.revents != MOSS_POLLIN ||
+               syscall3(SYS_POLL, (long)&input, 1, 0) != 1 || input.revents != MOSS_POLLIN ||
+               read((int)fd, &byte, 1) != 1 || byte != 'r' || syscall3(SYS_POLL, (long)&input, 1, 0) != 0 ||
+               input.revents != 0;
+      print("\n");
+    }
+    if (fd >= 0) {
+      errors |= close((int)fd) != 0;
+    }
+  }
   return errors;
 }
 #endif
@@ -1991,12 +2403,27 @@ static int test_pid_lifecycle(void) {
   // Eight redispatches are a bounded repeat, not a claimed minimum: they keep
   // the 300-cycle boundary test short while checking more than one TLB refill.
   enum { ASID_REDISPATCHES = 8 };
+  const unsigned long usr1 = 1UL << SIGUSR1;
+  unsigned long previous_mask = 0;
+  if (sigprocmask(SIG_BLOCK, &usr1, &previous_mask) != 0) {
+    return 1;
+  }
+  const struct sigaction_t action = {(unsigned long)count_sigusr1, 0, 0};
+  struct sigaction_t previous;
+  if (syscall0(SYS_SIGPENDING) != 0 || moss_sigaction(SIGUSR1, &action, &previous) != 0) {
+    sigprocmask(SIG_SETMASK, &previous_mask, 0);
+    return 1;
+  }
+  const int previous_calls = handler_called;
+  handler_called = 0;
+  int failed = kill(getpid(), SIGUSR1) != 0 || syscall0(SYS_SIGPENDING) != (long)usr1 || handler_called;
   asid_pattern = 0;
-  for (unsigned cycle = 0; cycle < ASID_REUSE_CYCLES; ++cycle) {
+  for (unsigned cycle = 0; !failed && cycle < ASID_REUSE_CYCLES; ++cycle) {
     long child = fork();
     if (child == 0) {
       struct sigaction_t sa = {(unsigned long)quiet_handler, 0, 0};
-      unsigned long mask = 0;
+      unsigned long mask = 0, inherited_mask = 0;
+      const long pending = syscall0(SYS_SIGPENDING);
       const unsigned expected_cpu = cycle & 1U;
       const unsigned cpu_mask = 1U << expected_cpu; // CPU0/CPU1 affinity bits alternate on each reused lease.
       const unsigned long expected_pattern = (unsigned long)cycle + 1; // Nonzero and distinct in all 300 cycles.
@@ -2004,7 +2431,6 @@ static int test_pid_lifecycle(void) {
       // direct check below remains the oracle if a loaded host lets the
       // deadline expire before the guest can block.
       unsigned long migration_delay = 1000000;
-      handler_called = 0;
       asid_pattern = expected_pattern;
       int errors = syscall3(SYS_SCHED_SETAFFINITY, 0, sizeof(cpu_mask), (long)&cpu_mask) != 0;
       // A successful affinity change must return on an allowed CPU. The sleep
@@ -2033,14 +2459,20 @@ static int test_pid_lifecycle(void) {
       for (unsigned redispatch = 0; redispatch < ASID_REDISPATCHES; ++redispatch) {
         errors |= (sched_yield() != 0 || asid_pattern != expected_pattern) << 3;
       }
-      errors |= (sigprocmask(SIG_SETMASK, &mask, 0) != 0) << 4;
+      // Fork inherits the blocked mask. Only the parent owns the pending signal.
+      errors |= (sigprocmask(SIG_SETMASK, &mask, &inherited_mask) != 0 || !(inherited_mask & usr1)) << 4;
       errors |= (moss_sigaction(SIGUSR1, &sa, 0) != 0) << 5;
+      if (pending != 0 || handler_called) {
+        print("  FAIL: child observed SIGUSR1 before self-signal\n");
+        errors |= 1 << 7;
+      }
       errors |= (kill(getpid(), SIGUSR1) != 0) << 6;
       errors |= (!handler_called) << 7;
       _exit(errors);
     }
     int status = 0;
-    if (child < 0 || waitpid(child, &status, 0) != child || status != 0 || asid_pattern != 0) {
+    if (child < 0 || waitpid(child, &status, 0) != child || status != 0 || asid_pattern != 0 ||
+        syscall0(SYS_SIGPENDING) != (long)usr1 || handler_called) {
       print("  FAIL: signal lifecycle cycle ");
       print_ulong(cycle);
       print(" child=");
@@ -2048,15 +2480,20 @@ static int test_pid_lifecycle(void) {
       print(" status=");
       print_long(status);
       print("\n");
-      return 1;
+      failed = 1;
     }
   }
-  return 0;
+  failed |= sigprocmask(SIG_UNBLOCK, &usr1, 0) != 0 || handler_called != 1;
+  // SIGPENDING only exposes blocked signals. Reblock to detect a stale pending bit.
+  failed |= sigprocmask(SIG_BLOCK, &usr1, 0) != 0 || syscall0(SYS_SIGPENDING) != 0 || handler_called != 1;
+  failed |= sigprocmask(SIG_SETMASK, &previous_mask, 0) != 0 || handler_called != 1;
+  failed |= moss_sigaction(SIGUSR1, &previous, 0) != 0;
+  handler_called = previous_calls;
+  return failed;
 }
 
-// Each signal case re-executes this validation image so dispositions, pending
-// signals and writable fixture state cannot leak between cases. The inheritance
-// case also re-executes it to verify the kernel's exec-time signal reset rules.
+// Only adoption needs PID 1 and restores its own dispositions. Other cases
+// re-execute this image to isolate signal state and writable fixtures.
 int signal_case(const char *name) {
 #if defined(__aarch64__) || defined(__x86_64__)
   if (streq(name, "irq_before_registration")) {
@@ -2101,7 +2538,10 @@ int signal_case(const char *name) {
                {"console_partial_interrupt", test_console_partial_interrupt},
                {"console_restarted", test_console_restarted},
                {"console_multi_reader", test_console_multi_reader},
-               {"group_signal_wait", test_group_signal_wait}};
+               {"console_eof", test_console_eof},
+               {"console_kill", test_console_kill},
+               {"group_signal_wait", test_group_signal_wait},
+               {"adoption", test_adoption}};
   if (streq(name, "exec_reset")) {
     return test_exec_reset();
   }

@@ -911,11 +911,15 @@ template <typename T> class LockedList {
   usize size_{0};
   mutable IrqSpinLock lock_{};
 
-  void publish(Node *node) {
-    LockGuard<IrqSpinLock> guard(lock_);
+  void publish_locked(Node *node) {
     node->next = head_;
     head_ = node;
     ++size_;
+  }
+
+  void publish(Node *node) {
+    LockGuard<IrqSpinLock> guard(lock_);
+    publish_locked(node);
   }
 
 public:
@@ -979,6 +983,32 @@ public:
 
   bool remove(const T &value) {
     return remove_if([&](const T &item) { return item == value; });
+  }
+
+  // Caller orders source before destination. Consume one entry without allocating.
+  // The predicate runs under both locks. Rejected entries are destroyed after unlocking.
+  template <typename Predicate> bool transfer_front_to(LockedList &destination, Predicate keep) {
+    if (this == &destination) {
+      return false;
+    }
+    Node *removed = nullptr;
+    {
+      LockGuard<IrqSpinLock> source_guard(lock_);
+      if (!head_) {
+        return false;
+      }
+      LockGuard<IrqSpinLock> destination_guard(destination.lock_);
+      auto *node = head_;
+      head_ = node->next;
+      --size_;
+      if (keep(static_cast<const T &>(node->data))) {
+        destination.publish_locked(node);
+      } else {
+        removed = node;
+      }
+    }
+    delete removed;
+    return true;
   }
 
   template <typename Predicate> [[nodiscard]] Optional<T> find_if(Predicate pred) const {

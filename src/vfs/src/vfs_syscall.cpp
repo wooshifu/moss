@@ -1,9 +1,9 @@
 // MOSS VFS syscall handler — implementation
 // Bridges kernel syscall dispatch to VFS operations.
 
-module;
-
 module moss.vfs;
+
+import moss.abi;
 
 // Validation can pause the caller after descriptor publication, with no table
 // lock held. The production image keeps this observation point empty.
@@ -210,8 +210,27 @@ long do_close(void *fd_table_ptr, long fd) noexcept {
   return fdt->close_fd(fd);
 }
 
-long do_read(void *fd_table_ptr, long fd, OutputBuffer buffer) noexcept {
-  if (fd_table_ptr == nullptr || !buffer.valid()) {
+u16 do_poll(void *fd_table_ptr, int fd, u16 events, bool &periodic) noexcept {
+  using enum moss::abi::PollEvent;
+  if (fd < 0) {
+    return 0;
+  }
+  auto *table = static_cast<FdTable *>(fd_table_ptr);
+  auto file = table ? table->acquire_file(fd) : FileRef{};
+  if (!file) {
+    return MOSS_POLLNVAL;
+  }
+
+  // Regular files, directories, /dev/null and /dev/zero never wait for I/O.
+  u16 ready = MOSS_POLLIN | MOSS_POLLRDNORM | MOSS_POLLOUT | MOSS_POLLWRNORM;
+  if (file->f_ops && file->f_ops->poll) {
+    ready = file->f_ops->poll(file.get(), events, periodic);
+  }
+  return static_cast<u16>(ready & (events | MOSS_POLLERR | MOSS_POLLHUP | MOSS_POLLNVAL));
+}
+
+long do_read(void *fd_table_ptr, long fd, OutputBuffer buffer, containers::Optional<i64> offset) noexcept {
+  if (!fd_table_ptr || (offset && *offset < 0) || ((!offset || buffer.size()) && !buffer.valid())) {
     return -static_cast<long>(VfsError::InvalidArg);
   }
   auto *fdt = static_cast<FdTable *>(fd_table_ptr);
@@ -222,14 +241,21 @@ long do_read(void *fd_table_ptr, long fd, OutputBuffer buffer) noexcept {
   if ((file->flags & O_ACCMODE) == O_WRONLY) {
     return -static_cast<long>(VfsError::BadFd);
   }
+  if (offset) {
+    if (file->inode && file->inode->is_directory()) {
+      return -static_cast<long>(VfsError::IsDirectory);
+    }
+    return file->f_ops && file->f_ops->pread ? file->f_ops->pread(file.get(), buffer, static_cast<usize>(*offset))
+                                             : -static_cast<long>(VfsError::IsPipe);
+  }
   if (file->f_ops == nullptr || file->f_ops->read == nullptr) {
     return -static_cast<long>(VfsError::NotSupported);
   }
   return file->f_ops->read(file.get(), buffer);
 }
 
-long do_write(void *fd_table_ptr, long fd, InputBuffer buffer) noexcept {
-  if (fd_table_ptr == nullptr || !buffer.valid()) {
+long do_write(void *fd_table_ptr, long fd, InputBuffer buffer, containers::Optional<i64> offset) noexcept {
+  if (!fd_table_ptr || (offset && *offset < 0) || ((!offset || buffer.size()) && !buffer.valid())) {
     return -static_cast<long>(VfsError::InvalidArg);
   }
   auto *fdt = static_cast<FdTable *>(fd_table_ptr);
@@ -239,6 +265,10 @@ long do_write(void *fd_table_ptr, long fd, InputBuffer buffer) noexcept {
   }
   if ((file->flags & O_ACCMODE) == O_RDONLY) {
     return -static_cast<long>(VfsError::BadFd);
+  }
+  if (offset) {
+    return file->f_ops && file->f_ops->pwrite ? file->f_ops->pwrite(file.get(), buffer, static_cast<usize>(*offset))
+                                              : -static_cast<long>(VfsError::IsPipe);
   }
   if (file->f_ops == nullptr || file->f_ops->write == nullptr) {
     return -static_cast<long>(VfsError::NotSupported);

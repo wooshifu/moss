@@ -55,10 +55,17 @@ HeapPressure *fork_clone_pressure = nullptr;
 LifecycleResources fork_clone_baseline;
 bool fork_clone_exhausted = false;
 HeapPressure *user_heap_pressure = nullptr;
+bool fork_space_pending = false;
 LifecycleResources user_heap_baseline;
 } // namespace
 
 extern "C" void moss_validation_process_published(u32 pid) noexcept {
+  if (fork_space_pending) {
+    // The child PID is visible. Page tables and ASID precede the next heap request.
+    fork_space_pending = false;
+    ut::expect(user_heap_pressure->acquire(sizeof(process::AddressSpace)));
+    return;
+  }
   if (!ut::same_id(selection, "users.libc") || !ut::same_id(active_case, "filesystem_permissions")) {
     return;
   }
@@ -157,6 +164,16 @@ long process_control(long op, long arg1, [[maybe_unused]] long arg2) {
     if (op == (mmap_pressure_case ? 42 : 44) && !user_heap_pressure) {
       user_heap_baseline = LifecycleResources::capture();
       user_heap_pressure = new HeapPressure{};
+      // 前四轮继续耗尽 Process 分配，随后单独验证地址空间和引用控制块。
+      if (!mmap_pressure_case && arg1 == 4) {
+        fork_space_pending = true;
+        return 1;
+      }
+      if (!mmap_pressure_case && arg1 == 5) {
+        address_space_control_exhausted = false;
+        address_space_control_pressure = user_heap_pressure;
+        return 1;
+      }
       if (user_heap_pressure->acquire(mmap_pressure_case ? sizeof(process::VmaRegion) : sizeof(process::Process))) {
         return 1;
       }
@@ -165,6 +182,13 @@ long process_control(long op, long arg1, [[maybe_unused]] long arg2) {
       return 0;
     }
     if (op == (mmap_pressure_case ? 43 : 45) && user_heap_pressure) {
+      ut::expect(!fork_space_pending);
+      fork_space_pending = false;
+      if (address_space_control_pressure == user_heap_pressure) {
+        address_space_control_pressure = nullptr;
+        ut::expect(address_space_control_exhausted && !user_heap_pressure->head);
+        address_space_control_exhausted = false;
+      }
       delete user_heap_pressure;
       user_heap_pressure = nullptr;
       return ut::expect(LifecycleResources::capture() == user_heap_baseline);

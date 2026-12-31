@@ -21,13 +21,18 @@ import moss.interrupts;
 import moss.drivers.console;
 
 #include "framework/ut_kernel.hpp"
+#include "validation/memory_internal.hpp"
 #include "validation_internal.hpp"
 
 using namespace moss::kernel;
 namespace ut = boost::ut;
 
 namespace moss::test::validation {
+using enum moss::abi::PollEvent;
 namespace {
+constexpr u16 read_events = MOSS_POLLIN | MOSS_POLLRDNORM;
+constexpr u16 write_events = MOSS_POLLOUT | MOSS_POLLWRNORM;
+
 void *fd_table() {
   auto *thread = process::CfsScheduler::get_current_task();
   auto proc = process::g_process_manager->find_process(thread->owner_pid);
@@ -91,6 +96,14 @@ usize console_irq_copy(void *target, u64 source, usize count) noexcept {
   if (console_competitor) {
     auto *table = console_competitor;
     console_competitor = nullptr;
+    bool periodic = false;
+    ut::expect(vfs::syscall::do_poll(table, static_cast<int>(competing_fd), write_events, periodic) == 0);
+    using enum moss::abi::TerminalIoctl;
+    const auto mode = vfs::syscall::do_ioctl(table, competing_fd, MOSS_IOCTL_GET_MODE, 0);
+    constexpr long busy = -static_cast<long>(vfs::VfsError::WouldBlock);
+    ut::expect(vfs::syscall::do_ioctl(table, competing_fd, MOSS_IOCTL_DRAIN_OUTPUT, 0) == busy);
+    ut::expect(vfs::syscall::do_ioctl(table, competing_fd, MOSS_IOCTL_SET_MODE_FLUSH, 0) == busy);
+    ut::expect(vfs::syscall::do_ioctl(table, competing_fd, MOSS_IOCTL_GET_MODE, 0) == mode);
     competing_result = vfs::syscall::do_write(table, competing_fd, vfs::InputBuffer::kernel("\n", 1));
   }
   const usize copied = count < console_copy_remaining ? count : console_copy_remaining;
@@ -137,6 +150,8 @@ void console_write_irqs() {
       ut::expect(competing_result == -static_cast<long>(vfs::VfsError::WouldBlock));
       ut::expect(vfs::syscall::do_write(&table, competing_fd, vfs::InputBuffer::kernel("\n", 1)) == 1);
       ut::expect(restored);
+      ut::expect(vfs::syscall::do_ioctl(&table, fd, moss::abi::TerminalIoctl::MOSS_IOCTL_DRAIN_OUTPUT, 0) == 0);
+      ut::expect(arch::interrupts_enabled() == original_irqs);
       ut::expect(result == (limit ? static_cast<long>(limit) : -static_cast<long>(vfs::VfsError::BadAddress)));
     }
   }
@@ -415,8 +430,16 @@ void pipe_edges() {
   ut::expect(fds[0] == -1 && fds[1] == -1);
   ut::expect(vfs::syscall::do_pipe2(&table, short_copy, flags) == fault);
   ut::expect(fds[0] == 0 && fds[1] == -1 && vfs::pool_usage() == baseline);
+  bool periodic = false;
+  const auto poll = [&](long fd, u16 events) {
+    return vfs::syscall::do_poll(&table, static_cast<int>(fd), events, periodic);
+  };
+  ut::expect(poll(fds[0], 0) == MOSS_POLLNVAL);
+  ut::expect(poll(fds[1], read_events) == 0);
   if (ut::expect(vfs::syscall::do_pipe2(&table, vfs::OutputBuffer::kernel(fds, sizeof(fds)), flags) == 0)) {
     ut::expect(fds[0] == 0 && fds[1] == 1);
+    ut::expect(poll(fds[0], read_events | write_events) == 0);
+    ut::expect(poll(fds[1], read_events | write_events) == write_events && !periodic);
     ut::expect(table.descriptor_flags(fds[0]) == 1 && table.descriptor_flags(fds[1]) == 1);
     ut::expect(vfs::syscall::do_fcntl(&table, fds[0], 3) == (vfs::O_RDONLY | vfs::O_NONBLOCK));
     ut::expect(vfs::syscall::do_fcntl(&table, fds[1], 3) == (vfs::O_WRONLY | vfs::O_NONBLOCK));
@@ -438,6 +461,18 @@ void pipe_edges() {
       child->close_all();
       delete child;
     }
+
+    // Only the last writer's close adds HUP. A probe must leave buffered input intact.
+    ut::expect(vfs::syscall::do_write(&table, fds[1], vfs::InputBuffer::kernel("x", 1)) == 1);
+    ut::expect(table.close_fd(fds[1]) == 0);
+    ut::expect(poll(fds[1], write_events) == MOSS_POLLNVAL);
+    ut::expect(poll(fds[0], MOSS_POLLRDNORM) == MOSS_POLLRDNORM);
+    ut::expect(table.close_fd(alias) == 0);
+    ut::expect(poll(fds[0], 0) == MOSS_POLLHUP);
+    ut::expect(poll(fds[0], read_events) == (read_events | MOSS_POLLHUP));
+    char byte = 0;
+    ut::expect(vfs::syscall::do_read(&table, fds[0], vfs::OutputBuffer::kernel(&byte, 1)) == 1 && byte == 'x');
+    ut::expect(poll(fds[0], read_events) == MOSS_POLLHUP);
   }
   table.close_all();
   ut::expect(vfs::pool_usage() == baseline);
@@ -471,16 +506,50 @@ void pipe_edges() {
              static_cast<long>(sizeof(payload)));
   ut::expect(vfs::syscall::do_write(&table, ends[1], vfs::InputBuffer::kernel(payload, 1)) ==
              -static_cast<long>(vfs::VfsError::WouldBlock));
+  ut::expect(poll(ends[1], write_events) == 0);
   u8 received[32]{};
   ut::expect(vfs::syscall::do_read(&table, ends[0], vfs::OutputBuffer::kernel(received, sizeof(received))) ==
              static_cast<long>(sizeof(received)));
+  ut::expect(poll(ends[1], MOSS_POLLWRNORM) == MOSS_POLLWRNORM);
   ut::expect(vfs::syscall::do_write(&table, ends[1], vfs::InputBuffer::kernel(payload, sizeof(payload))) ==
              -static_cast<long>(vfs::VfsError::WouldBlock));
   ut::expect(vfs::syscall::do_read(&table, ends[0], vfs::OutputBuffer::kernel(payload, sizeof(payload))) ==
              static_cast<long>(sizeof(payload) - sizeof(received)));
   ut::expect(vfs::syscall::do_write(&table, ends[1], vfs::InputBuffer::kernel(payload, sizeof(payload))) ==
              static_cast<long>(sizeof(payload)));
+  // 将读位置留在环尾前四字节，回绕后只允许再交付两个字节。
+  constexpr usize drain = sizeof(payload) - 4;
+  ut::expect(vfs::syscall::do_read(&table, ends[0], vfs::OutputBuffer::kernel(payload, drain)) ==
+             static_cast<long>(drain));
+  ut::expect(vfs::syscall::do_write(&table, ends[1], vfs::InputBuffer::kernel("abcdef", 6)) == 6);
+  struct ShortRead {
+    u8 bytes[10]{};
+    usize calls = 0;
+  } probe;
+  const auto copy_prefix = [](void *context, u64 dst, const void *src, usize size) noexcept {
+    auto &sample = *static_cast<ShortRead *>(context);
+    ++sample.calls;
+    const auto offset = dst - reinterpret_cast<u64>(sample.bytes);
+    const usize n = offset < 6 ? moss::min<usize>(size, 6 - offset) : 0;
+    __builtin_memcpy(reinterpret_cast<void *>(dst), src, n);
+    return size - n;
+  };
+  const auto wrapped =
+      vfs::OutputBuffer::user(reinterpret_cast<u64>(probe.bytes), sizeof(probe.bytes), &probe, copy_prefix);
+  const auto rejected =
+      vfs::OutputBuffer::user(1, sizeof(probe.bytes), [](u64, const void *, usize size) noexcept { return size; });
+  ut::expect(vfs::syscall::do_read(&table, ends[0], rejected) == fault);
+  ut::expect(vfs::syscall::do_read(&table, ends[0], wrapped) == 6);
+  ut::expect(probe.calls == 2);
+  ut::expect(moss::memcmp(probe.bytes, payload + drain, 4) == 0 && moss::memcmp(probe.bytes + 4, "ab", 2) == 0 &&
+             probe.bytes[6] == 0);
+  ut::expect(vfs::syscall::do_read(&table, ends[0], vfs::OutputBuffer::kernel(received, sizeof(received))) == 4 &&
+             moss::memcmp(received, "cdef", 4) == 0);
+  ut::expect(vfs::syscall::do_write(&table, ends[1], vfs::InputBuffer::kernel(payload, sizeof(payload))) ==
+             static_cast<long>(sizeof(payload)));
   ut::expect(vfs::syscall::do_close(&table, ends[0]) == 0);
+  ut::expect(poll(ends[1], 0) == MOSS_POLLERR);
+  ut::expect(poll(ends[1], write_events) == MOSS_POLLERR);
   ut::expect(vfs::syscall::do_write(&table, ends[1], vfs::InputBuffer::kernel(payload, 1)) ==
              -static_cast<long>(vfs::VfsError::BrokenPipe));
   ut::expect(vfs::syscall::do_close(&table, ends[1]) == 0);
@@ -550,6 +619,16 @@ void devfs_edges() {
     table.close_all();
     return;
   }
+  bool periodic = false;
+  constexpr u16 normal = read_events | write_events;
+  ut::expect(vfs::syscall::do_poll(&table, static_cast<int>(null_fd), normal | MOSS_POLLPRI, periodic) == normal);
+  ut::expect(vfs::syscall::do_poll(&table, static_cast<int>(zero_fd), normal, periodic) == normal);
+  ut::expect(vfs::syscall::do_poll(&table, static_cast<int>(console_wo), write_events, periodic) == write_events);
+  ut::expect(!periodic);
+  ut::expect(vfs::syscall::do_poll(&table, static_cast<int>(console_ro), MOSS_POLLRDNORM, periodic) == 0);
+  ut::expect(periodic == arch::is_riscv64);
+  periodic = true;
+  ut::expect(vfs::syscall::do_poll(&table, static_cast<int>(console_wo), 0, periodic) == 0 && periodic);
   u8 bytes[512]{};
   ut::expect(vfs::syscall::do_read(&table, null_fd, vfs::OutputBuffer::kernel(bytes, sizeof(bytes))) == 0);
   ut::expect(vfs::syscall::do_write(&table, null_fd, vfs::InputBuffer::kernel(bytes, sizeof(bytes))) ==
@@ -574,6 +653,37 @@ void devfs_edges() {
   ut::expect(vfs::syscall::do_ioctl(&table, console_ro, vfs::MOSS_IOCTL_ISATTY, 0) == 0);
   ut::expect(vfs::syscall::do_ioctl(&table, console_ro, vfs::MOSS_IOCTL_ISATTY, 1) ==
              -static_cast<long>(vfs::VfsError::InvalidArg));
+
+  using enum moss::abi::TerminalIoctl;
+  using enum moss::abi::TerminalFlag;
+  const long original_mode = vfs::syscall::do_ioctl(&table, console_ro, MOSS_IOCTL_GET_MODE, 0);
+  if (ut::expect(original_mode == (MOSS_TTY_ECHO | MOSS_TTY_ICANON | MOSS_TTY_ICRNL))) {
+    constexpr long invalid = -static_cast<long>(vfs::VfsError::InvalidArg);
+    constexpr long not_terminal = -static_cast<long>(vfs::VfsError::NotTerminal);
+    ut::expect(vfs::syscall::do_ioctl(&table, console_ro, MOSS_IOCTL_SET_MODE, MOSS_TTY_ICRNL) == 0);
+    ut::expect(vfs::syscall::do_ioctl(&table, console_wo, MOSS_IOCTL_GET_MODE, 0) == MOSS_TTY_ICRNL);
+    ut::expect(vfs::syscall::do_ioctl(&table, console_ro, MOSS_IOCTL_GET_MODE, 1) == invalid);
+    ut::expect(vfs::syscall::do_ioctl(&table, console_ro, MOSS_IOCTL_FLUSH_INPUT, 1) == invalid);
+    ut::expect(vfs::syscall::do_ioctl(&table, null_fd, MOSS_IOCTL_FLUSH_INPUT, 0) == not_terminal);
+    ut::expect(vfs::syscall::do_ioctl(&table, console_wo, MOSS_IOCTL_FLUSH_INPUT, 0) == 0);
+    ut::expect(vfs::syscall::do_ioctl(&table, console_ro, MOSS_IOCTL_DRAIN_OUTPUT, 1) == invalid);
+    ut::expect(vfs::syscall::do_ioctl(&table, null_fd, MOSS_IOCTL_DRAIN_OUTPUT, 0) == not_terminal);
+    ut::expect(vfs::syscall::do_ioctl(&table, console_wo, MOSS_IOCTL_DRAIN_OUTPUT, 0) == 0);
+    constexpr u64 invalid_modes[] = {1U << 3, (1ULL << 63) | MOSS_TTY_ECHO};
+    for (const u64 mode : invalid_modes) {
+      ut::expect(vfs::syscall::do_ioctl(&table, console_wo, MOSS_IOCTL_SET_MODE, mode) == invalid);
+      ut::expect(vfs::syscall::do_ioctl(&table, console_wo, MOSS_IOCTL_SET_MODE_DRAIN, mode) == invalid);
+      ut::expect(vfs::syscall::do_ioctl(&table, console_wo, MOSS_IOCTL_SET_MODE_FLUSH, mode) == invalid);
+      ut::expect(vfs::syscall::do_ioctl(&table, console_ro, MOSS_IOCTL_GET_MODE, 0) == MOSS_TTY_ICRNL);
+    }
+    ut::expect(vfs::syscall::do_ioctl(&table, null_fd, MOSS_IOCTL_GET_MODE, 0) == not_terminal);
+    ut::expect(vfs::syscall::do_ioctl(&table, null_fd, MOSS_IOCTL_SET_MODE, 0) == not_terminal);
+    ut::expect(vfs::syscall::do_ioctl(&table, console_ro, MOSS_IOCTL_GET_MODE, 0) == MOSS_TTY_ICRNL);
+
+    ut::expect(vfs::syscall::do_ioctl(&table, console_ro, MOSS_IOCTL_SET_MODE, static_cast<u64>(original_mode)) == 0);
+    ut::expect(vfs::syscall::do_ioctl(&table, console_wo, MOSS_IOCTL_GET_MODE, 0) == original_mode);
+  }
+
   ut::expect(vfs::syscall::do_ioctl(&table, console_ro, 0x1234, 0) == -static_cast<long>(vfs::VfsError::NotTerminal));
   ut::expect(vfs::syscall::do_lseek(&table, console_ro, 0, 0) == -static_cast<long>(vfs::VfsError::IsPipe));
   vfs::Stat status{};
@@ -836,6 +946,10 @@ void syscall_edges() {
     table.close_all();
     return;
   }
+  bool periodic = false;
+  ut::expect(vfs::syscall::do_poll(nullptr, 0, 0, periodic) == MOSS_POLLNVAL);
+  ut::expect(vfs::syscall::do_poll(&table, static_cast<int>(file_fd), read_events, periodic) == read_events);
+  ut::expect(vfs::syscall::do_poll(&table, static_cast<int>(dev_fd), MOSS_POLLIN, periodic) == MOSS_POLLIN);
   alignas(8) u8 directory_entry[sizeof(vfs::DirEntry)]{};
   ut::expect(
       vfs::syscall::do_getdents(&table, file_fd, vfs::OutputBuffer::kernel(directory_entry, sizeof(directory_entry))) ==
@@ -1362,6 +1476,65 @@ void ramfs_errors() {
   ut::expect(vfs::file_pool_usage() == files);
 }
 
+static void pipe_copyout_oom(vfs::FdTable &table, long first_fd) {
+  auto created = process::user_space::create_user_address_space();
+  if (!ut::expect(created.has_value())) {
+    return;
+  }
+  auto &space = **created;
+  constexpr auto base = process::user_layout::MMAP_BASE;
+  constexpr auto address = base + page_size - sizeof(long);
+  constexpr auto flags = process::vma_flags::READ | process::vma_flags::WRITE | process::vma_flags::DEMAND_ZERO;
+  long ends[2] = {-1, -1};
+  // Both words are writable, but only the first is resident when the allocator runs dry.
+  if (!ut::expect(space.add_vma(base, base + 2 * page_size, flags, process::VmaType::MMAP)) ||
+      !ut::expect(space.copy_to_user(address, ends, sizeof(long)) == 0)) {
+    return;
+  }
+  const auto copy_out = [](void *context, u64 dst, const void *src, usize size) noexcept {
+    return static_cast<process::AddressSpace *>(context)->copy_to_user(dst, src, size);
+  };
+  const auto output = vfs::OutputBuffer::user(address, sizeof(ends), &space, copy_out);
+  const auto before = vfs::pool_usage();
+  PagePressure pressure;
+  if (!ut::expect(pressure.acquire(1))) {
+    return;
+  }
+  const auto check_rollback = [&](VirtAddr dst, auto &first) {
+    ut::expect(space.copy_from_user(&first, dst, sizeof(first)) == 0 && first == first_fd);
+    const auto *second = mm::PageTableManager::get_user_pte(space.pgd_phys, base + page_size);
+    ut::expect(second && second->raw == 0);
+    ut::expect(!table.get_file(first_fd) && !table.get_file(first_fd + 1) && vfs::pool_usage() == before);
+  };
+  constexpr long fault = -static_cast<long>(vfs::VfsError::BadAddress);
+  ut::expect(vfs::syscall::do_pipe(&table, output) == fault);
+  check_rollback(address, ends[0]);
+
+  constexpr auto address32 = base + page_size - sizeof(int);
+  constexpr long pipe_flags = vfs::O_NONBLOCK | vfs::O_CLOEXEC;
+  int fds[2] = {-1, -1};
+  const auto output32 = vfs::OutputBuffer::user(address32, sizeof(fds), &space, copy_out);
+  ut::expect(space.copy_to_user(address32, fds, sizeof(int)) == 0);
+  ut::expect(vfs::syscall::do_pipe2(&table, output32, pipe_flags) == fault);
+  check_rollback(address32, fds[0]);
+
+  // Retry with just the missing page, the last inode and the last PipeState.
+  pressure.give_one();
+  ut::expect(vfs::syscall::do_pipe(&table, output) == 0);
+  ut::expect(space.copy_from_user(ends, address, sizeof(ends)) == 0 && ends[0] == first_fd && ends[1] == first_fd + 1);
+  ut::expect(table.close_fd(first_fd) == 0);
+  ut::expect(table.close_fd(first_fd + 1) == 0);
+
+  // Neither int may come from the overlapping native-long result.
+  fds[0] = -1;
+  ut::expect(space.copy_to_user(address32, fds, sizeof(fds)) == 0);
+  ut::expect(vfs::syscall::do_pipe2(&table, output32, pipe_flags) == 0);
+  ut::expect(space.copy_from_user(fds, address32, sizeof(fds)) == 0 && fds[0] == first_fd && fds[1] == first_fd + 1);
+  ut::expect(table.descriptor_flags(fds[0]) == 1 && table.descriptor_flags(fds[1]) == 1);
+  ut::expect(vfs::syscall::do_fcntl(&table, fds[0], 3) == (vfs::O_RDONLY | vfs::O_NONBLOCK));
+  ut::expect(vfs::syscall::do_fcntl(&table, fds[1], 3) == (vfs::O_WRONLY | vfs::O_NONBLOCK));
+}
+
 void pool_exhaustion() {
   const auto baseline = vfs::pool_usage();
   vfs::FdTable table;
@@ -1377,6 +1550,9 @@ void pool_exhaustion() {
   }
   const auto full = vfs::pool_usage();
   ut::expect(full.inodes == baseline.inodes + pipe_capacity && full.files == baseline.files + 2 * pipe_capacity);
+  // Pool counts alone cannot detect a rollback that resets an existing pipe.
+  ut::expect(vfs::syscall::do_fcntl(&table, 0, 4, vfs::O_NONBLOCK) == 0);
+  ut::expect(vfs::syscall::do_write(&table, 1, vfs::InputBuffer::kernel("x", 1)) == 1);
   expect_pipe_no_memory(table, last_pair + 2);
   ut::expect(table.close_fd(last_pair + 1) == 0);
   expect_pipe_no_memory(table, last_pair + 1);
@@ -1421,13 +1597,17 @@ void pool_exhaustion() {
     release_to(inodes); // Only the inode pool is full.
     expect_pipe_no_memory(table, last_pair);
     release_to(inodes - 1);
-    long ends[2] = {-1, -1};
-    ut::expect(vfs::syscall::do_pipe(&table, ends) == 0);
-    ut::expect(ends[0] == last_pair && ends[1] == last_pair + 1);
+    const auto pages = mm::PageFrameAllocator::get_memory_stats().free_pages;
+    const auto heap = mm::RuntimeHeapAllocator::get_heap_stats().allocated_bytes;
+    pipe_copyout_oom(table, last_pair);
+    ut::expect(mm::PageFrameAllocator::get_memory_stats().free_pages == pages &&
+               mm::RuntimeHeapAllocator::get_heap_stats().allocated_bytes == heap);
   }
   release_to(0);
   delete[] held;
   ut::expect(vfs::pool_usage() == full);
+  char byte = 0;
+  ut::expect(vfs::syscall::do_read(&table, 0, vfs::OutputBuffer::kernel(&byte, 1)) == 1 && byte == 'x');
   table.close_all();
   ut::expect(vfs::pool_usage() == baseline);
 }

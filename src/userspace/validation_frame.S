@@ -86,11 +86,13 @@ frame_register_probe:
     mrs x1, fpsr
     stp x0, x1, [sp, #272]
     // Distinct halves catch lane swaps as well as missing/incorrect vectors.
-    // Bases 256/512 simply separate low/high lane seeds from each other.
+    // Distinct upper words also catch zero-extension of a truncated lane.
     .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
     str q\n, [sp, #(288 + \n * 16)]
     mov x0, #(256 + \n)
     mov x1, #(512 + \n)
+    movk x0, #0xa55a, lsl #48
+    movk x1, #0x5aa5, lsl #48
     ins v\n\().d[0], x0
     ins v\n\().d[1], x1
     .endr
@@ -258,10 +260,12 @@ frame_register_probe_return:
     mov x2, #-(1100 + \n)
     umov x0, v\n\().d[0]
     mov x1, #(256 + \n)
+    movk x1, #0xa55a, lsl #48
     cmp x0, x1
     b.ne .Lbad_arm_fp
     umov x0, v\n\().d[1]
     mov x1, #(512 + \n)
+    movk x1, #0x5aa5, lsl #48
     cmp x0, x1
     b.ne .Lbad_arm_fp
     .endr
@@ -878,4 +882,88 @@ frame_register_probe_return:
     ret
 #endif
 .size frame_register_probe, . - frame_register_probe
+
+#if defined(__riscv)
+// Keep the marker out of compiled code, which may use gp for global accesses.
+.global signal_gp_probe
+.type signal_gp_probe, @function
+signal_gp_probe:
+    addi sp, sp, -16
+    sd gp, 0(sp)
+    sd a2, 8(sp)
+    mv a7, a0
+    mv gp, a1
+    ecall
+    mv t0, gp
+    ld gp, 0(sp)
+    ld a2, 8(sp)
+    addi sp, sp, 16
+    sd t0, 0(a2)
+    ret
+.size signal_gp_probe, . - signal_gp_probe
+#endif
+
+#if defined(__x86_64__)
+// Keep caller-saved XMM registers live across the GP probe without intervening C code.
+.global signal_xmm_probe
+.type signal_xmm_probe, @function
+signal_xmm_probe:
+    pushq %rcx // Save the output pointer and align RSP for the call.
+    subq $1536, %rsp // Three aligned FXSAVE images: caller, expected, observed.
+    fxsave64 (%rsp)
+    // Complete set_signal_fp's +/- pair with six distinct, exact 64-bit integers.
+    .irp n,0,1,2,3,4,5
+    fildq 8*\n(%rdx)
+    .endr
+    // Rotate the full stack: FXAM sees a negative ST(0) at TOP=7 in the
+    // handler, a positive one at TOP=1 in the interrupted code (different C1).
+    fdecstp
+    cmpq $14, %rdi
+    jne .Lx87_examine
+    fincstp
+    fincstp
+.Lx87_examine:
+    fxam
+    fxsave64 512(%rsp)
+    .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+    movdqu 16*\n(%rdx), %xmm\n
+    .endr
+    call frame_register_probe
+    fxsave64 1024(%rsp)
+    movq 1536(%rsp), %rcx
+    .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+    movdqu %xmm\n, 16*\n(%rcx)
+    .endr
+    leaq 512(%rsp), %rsi
+    leaq 1024(%rsp), %rdi
+    movl 24(%rsi), %edx // Check live MXCSR before restoring the caller's copy.
+    cmpl 24(%rdi), %edx
+    jne .Lbad_signal_fp
+    cmpsl // FCW and FSW, including TOP and condition codes.
+    jne .Lbad_signal_fp
+    cmpb $0xff, (%rdi) // Abridged tag word: all eight slots must remain occupied.
+    jne .Lbad_signal_fp
+    leaq 512+32(%rsp), %rsi
+    leaq 1024+32(%rsp), %rdi
+    movl $8, %edx
+.Lx87_slot:
+    cmpsq // Compare only the 80 data bits, not the six reserved bytes.
+    jne .Lbad_signal_fp
+    cmpsw
+    jne .Lbad_signal_fp
+    addq $6, %rsi
+    addq $6, %rdi
+    decl %edx
+    jne .Lx87_slot
+    jmp .Ldone_signal_fp
+.Lbad_signal_fp:
+    // Fail the nonzero lane check without losing the fork PID needed by waitpid.
+    movq $0, (%rcx)
+.Ldone_signal_fp:
+    fxrstor64 (%rsp) // Return the original pair to check_signal_fp on every path.
+    addq $1536, %rsp
+    popq %rcx
+    ret
+.size signal_xmm_probe, . - signal_xmm_probe
+#endif
 .section .note.GNU-stack,"",@progbits

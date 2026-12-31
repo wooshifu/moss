@@ -15,8 +15,6 @@ import moss.capability;
 import moss.logging;
 import moss.timer;
 
-extern "C" void moss_validation_address_space_retiring(moss::kernel::PhysAddr root) noexcept;
-
 // ============================================================================
 // process.hpp - Base process types
 // ============================================================================
@@ -284,23 +282,22 @@ struct VmaRegion {
   const moss::kernel::u8 *backing_data; // borrowed from the image or reserved archive
   moss::kernel::usize backing_offset;   // offset into backing_data for this VMA
   moss::kernel::usize backing_size;     // valid backing data length (rest is zero)
-  // The VMA retains the owner of its page list view. Resident PTEs hold separate frame references.
+  // A file can grow after admission. Keep the page index even if the entire view is beyond EOF.
   shared_ptr<mm::SharedPages> memory_object;
-  const PhysAddr *shared_pages;
-  usize shared_page_count;
+  usize first_page;
   shared_ptr<mm::FileImage> private_image;
 
   VmaRegion() noexcept
       : start_addr(0), end_addr(0), flags(0), type(VmaType::DATA), backing_data(nullptr), backing_offset(0),
-        backing_size(0), memory_object{}, shared_pages(nullptr), shared_page_count(0) {}
+        backing_size(0), memory_object{}, first_page(0) {}
 
   VmaRegion(moss::kernel::VirtAddr start, moss::kernel::VirtAddr end, moss::kernel::u32 region_flags,
             VmaType vma_type = VmaType::DATA, const moss::kernel::u8 *backing = nullptr,
             moss::kernel::usize b_offset = 0, moss::kernel::usize b_size = 0, shared_ptr<mm::SharedPages> memory = {},
-            const PhysAddr *pages = nullptr, usize page_count = 0, shared_ptr<mm::FileImage> image = {}) noexcept
+            usize page_offset = 0, shared_ptr<mm::FileImage> image = {}) noexcept
       : start_addr(start), end_addr(end), flags(region_flags), type(vma_type), backing_data(backing),
-        backing_offset(b_offset), backing_size(b_size), memory_object(moss::move(memory)), shared_pages(pages),
-        shared_page_count(page_count), private_image(moss::move(image)) {}
+        backing_offset(b_offset), backing_size(b_size), memory_object(moss::move(memory)), first_page(page_offset),
+        private_image(moss::move(image)) {}
 
   [[nodiscard]] bool is_demand_zero() const noexcept { return (flags & vma_flags::DEMAND_ZERO) != 0; }
 
@@ -313,16 +310,14 @@ struct VmaRegion {
       return false;
     }
     const auto page = (address - start_addr) / PAGE_SIZE;
-    return memory_object ? page >= shared_page_count : page * PAGE_SIZE >= backing_size;
+    return memory_object ? first_page + page >= memory_object->count() : page * PAGE_SIZE >= backing_size;
   }
 
   // Retain the original backing owner, shifting its borrowed view with the new base.
   void trim(VirtAddr start, VirtAddr end) noexcept {
     const auto skipped = start - start_addr;
-    if (shared_pages) {
-      const auto consumed = moss::min<usize>(skipped / PAGE_SIZE, shared_page_count);
-      shared_page_count = moss::min<usize>(shared_page_count - consumed, (end - start) / PAGE_SIZE);
-      shared_pages = shared_page_count ? shared_pages + consumed : nullptr;
+    if (memory_object) {
+      first_page += skipped / PAGE_SIZE;
     }
     if (has_backing()) {
       const auto consumed = skipped < backing_size ? skipped : backing_size;
@@ -348,7 +343,8 @@ struct VmaRegion {
 
 namespace user_space {
 void release_asid(u16 tag) noexcept;
-}
+void revoke_file_pages(const mm::SharedPages &pages) noexcept;
+} // namespace user_space
 
 // Virtual memory address space — per-process PGD + VMA list
 struct AddressSpace {
@@ -370,6 +366,7 @@ public:
     ~VmTransaction() noexcept;
     VmTransaction(const VmTransaction &) = delete;
     VmTransaction &operator=(const VmTransaction &) = delete;
+    void revoke_past_eof(const VmaRegion &region) const noexcept;
   };
   [[nodiscard]] VmTransaction lock_vm() noexcept { return VmTransaction(*this); }
 
@@ -399,14 +396,7 @@ public:
   // The final owner releases tables and ASID together, including fork rollback
   // and readers which outlive exec/exit. CfsScheduler's per-CPU root owner is
   // released only after switching away; references do not serialize PTE mutation.
-  ~AddressSpace() noexcept {
-    if (pgd_phys != 0) {
-      moss_validation_address_space_retiring(pgd_phys);
-      mm::PageTableManager::free_user_page_tables(pgd_phys);
-      pgd_phys = 0;
-    }
-    user_space::release_asid(asid);
-  }
+  ~AddressSpace() noexcept;
 
   // Non-copyable (page tables are unique resources)
   AddressSpace(const AddressSpace &) = delete;
@@ -429,16 +419,6 @@ private:
                                           VirtAddr *grown_stack, bool *past_eof = nullptr) noexcept;
   [[nodiscard]] usize transfer_user_pages(VirtAddr address, void *kernel_output, const void *kernel_input, usize size,
                                           mm::UserFaultAccess access) noexcept;
-
-  // A caller may supply an unrelated array, so compare addresses before computing the byte offset.
-  [[nodiscard]] static constexpr bool valid_page_view(VirtAddr base, usize owner_count, VirtAddr view,
-                                                      usize page_count) noexcept {
-    if (base == 0 || view < base || page_count == 0 || page_count > owner_count) {
-      return false;
-    }
-    const auto offset = view - base;
-    return offset % sizeof(PhysAddr) == 0 && offset / sizeof(PhysAddr) <= owner_count - page_count;
-  }
 
   [[nodiscard]] static bool vma_conflicts(VirtAddr start, VirtAddr end, VmaType type, const VmaRegion &v) noexcept {
     if (start < v.end_addr && end > v.start_addr) {
@@ -490,15 +470,8 @@ public:
   // Mutators require a VM transaction, or an unpublished/exclusively owned
   // space. The list lock alone cannot serialize metadata with PTE changes.
   bool add_vma(VirtAddr start, VirtAddr end, u32 flags, VmaType type = VmaType::DATA, const u8 *backing = nullptr,
-               usize b_offset = 0, usize b_size = 0, shared_ptr<mm::SharedPages> memory = {},
-               const PhysAddr *pages = nullptr, usize page_count = 0, shared_ptr<mm::FileImage> image = {}) noexcept {
-    constexpr VirtAddr base = 0x1000;
-    static_assert(valid_page_view(base, 3, base + sizeof(PhysAddr), 2));
-    static_assert(!valid_page_view(base, 3, base + sizeof(PhysAddr), 3));
-    static_assert(!valid_page_view(base, 3, base, 4));
-    static_assert(!valid_page_view(base, 3, base + 1, 1));
-    static_assert(!valid_page_view(base, 3, base - sizeof(PhysAddr), 1));
-
+               usize b_offset = 0, usize b_size = 0, shared_ptr<mm::SharedPages> memory = {}, usize first_page = 0,
+               shared_ptr<mm::FileImage> image = {}) noexcept {
     constexpr u32 allowed = vma_flags::READ | vma_flags::WRITE | vma_flags::EXEC | vma_flags::DEMAND_ZERO |
                             vma_flags::READ_ONLY_ALIAS | vma_flags::FILE_MAPPING;
     const bool file = (flags & vma_flags::FILE_MAPPING) != 0;
@@ -510,20 +483,19 @@ public:
         (type == VmaType::SIGRETURN && flags != (vma_flags::READ | vma_flags::EXEC)) ||
         (file && (type != VmaType::MMAP || (flags & (vma_flags::EXEC | vma_flags::DEMAND_ZERO)) ||
                   b_size > end - start || (b_size && !backing) || (memory && (backing || b_size)))) ||
-        ((pages != nullptr) != (page_count != 0)) || (!memory && page_count != 0) ||
+        (!memory && first_page != 0) ||
         (image && (type != VmaType::MMAP || memory || !backing || backing != image->data || b_offset > image->size ||
                    !b_size || b_size > image->size - b_offset || b_size > end - start ||
                    (flags & (vma_flags::DEMAND_ZERO | vma_flags::EXEC)) != 0)) ||
-        (memory && (type != VmaType::MMAP || page_count > (end - start) / PAGE_SIZE ||
-                    (!file && page_count != (end - start) / PAGE_SIZE) ||
-                    (flags & (vma_flags::EXEC | vma_flags::DEMAND_ZERO)) != 0 ||
-                    (page_count && !valid_page_view(reinterpret_cast<VirtAddr>(memory->pages()), memory->count(),
-                                                    reinterpret_cast<VirtAddr>(pages), page_count))))) {
+        (memory &&
+         (type != VmaType::MMAP || backing || b_size || b_offset ||
+          (flags & (vma_flags::EXEC | vma_flags::DEMAND_ZERO)) != 0 || (end - start) / PAGE_SIZE > ~first_page ||
+          (!file && first_page + (end - start) / PAGE_SIZE > memory->count())))) {
       return false;
     }
     return vmas.push_front_unless([start, end, type](const VmaRegion &v) { return vma_conflicts(start, end, type, v); },
-                                  start, end, flags, type, backing, b_offset, b_size, moss::move(memory), pages,
-                                  page_count, moss::move(image));
+                                  start, end, flags, type, backing, b_offset, b_size, moss::move(memory), first_page,
+                                  moss::move(image));
   }
 
   // Resize one exact VMA without a check/update race. before_update runs while
@@ -571,6 +543,22 @@ public:
       start = vma->end_addr < end ? vma->end_addr : end;
     }
     return true;
+  }
+
+  [[nodiscard]] bool overlaps_file(VirtAddr start, const mm::SharedPages &pages, usize position,
+                                   usize count) const noexcept {
+    const auto end = start + count;
+    return vmas
+        .find_if([&](const VmaRegion &v) {
+          if (v.memory_object.get() != &pages || v.end_addr <= start || v.start_addr >= end) {
+            return false;
+          }
+          const auto base = v.first_page * PAGE_SIZE;
+          const auto first = base + (moss::max(start, v.start_addr) - v.start_addr);
+          const auto limit = base + (moss::min(end, v.end_addr) - v.start_addr);
+          return first < position + count && position < limit;
+        })
+        .has_value();
   }
 
   [[nodiscard]] VoidResult unmap_range(VirtAddr start, VirtAddr end) noexcept;
@@ -822,6 +810,8 @@ struct Thread {
   VirtAddr wait_queue;
   moss::atomic<u64> signal_mask;
   moss::atomic<u64> pending_signals;
+  // Owned by this thread from the interrupted wait through the user-return checkpoint.
+  containers::Optional<u64> interrupted_wait_mask;
 
   // True when a user-mode task has not yet entered EL0 (needs switch_to_user
   // + eret).  After the first eret, timer-IRQ preemption saves/restores via
@@ -1024,6 +1014,7 @@ private:
   // The lock protects coherent action snapshots; user copies stay outside it.
   mutable containers::IrqSpinLock signal_state_lock_;
   friend bool send_signal(Thread *thread, u32 signo) noexcept;
+  friend u32 do_signal_checkpoint(Thread *thread) noexcept;
   SignalState signal_state_{};
   void discard_pending_signals_locked(u64 mask) noexcept;
 
@@ -1225,9 +1216,6 @@ public:
   // Access wait queue for child exit notification
   containers::WaitQueue &child_exit_wait_queue() noexcept { return child_exit_wq_; }
 
-  // Iterate children (for reparenting in sys_exit)
-  template <typename Func> void for_each_child(Func func) const { children_.for_each_snapshot(func); }
-
   // wait4 rechecks with IRQs masked; avoid snapshot allocation there. The
   // callback must not modify or reenter this child list.
   template <typename Func> void for_each_child_locked(Func func) const { children_.for_each(func); }
@@ -1251,6 +1239,7 @@ private:
   containers::LockedHashMap<ProcessId, shared_ptr<Process>> processes_;
   containers::IrqSpinLock job_control_lock_;
   [[nodiscard]] bool group_exists_locked(ProcessId pgid, ProcessId sid) const noexcept;
+  void reparent_children(Process &exiting) noexcept;
   containers::AtomicCounter<ProcessId> next_pid_;
 
   containers::PerCpuAtomicCounter<u64> total_context_switches_;
@@ -1268,6 +1257,7 @@ public:
   void mark_exec_committed(Process &process) noexcept;
   [[nodiscard]] KernelResult<bool> set_process_group(const Process &caller, Process &target, ProcessId pgid) noexcept;
   [[nodiscard]] bool create_session(Process &caller) noexcept;
+  void publish_exit(Process &exiting, i32 exit_code, u32 terminating_signal) noexcept;
   [[nodiscard]] VoidResult terminate_process(ProcessId pid, i32 exit_code) noexcept;
 
   [[nodiscard]] shared_ptr<Process> find_process(ProcessId pid) const noexcept;

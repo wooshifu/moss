@@ -568,11 +568,11 @@ void clone_allocation_rollback() {
     if (!ut::expect(static_cast<bool>(memory))) {
       return;
     }
-    const auto prefix = memory->pages()[0];
-    const auto first = memory->pages()[1];
-    const auto second = memory->pages()[2];
-    if (!ut::expect((*parent)->add_vma(shared, lazy + page_size, rw, process::VmaType::MMAP, nullptr, 0, 0, memory,
-                                       memory->pages() + 1, 2)) ||
+    const auto prefix = *memory->page(0);
+    const auto first = *memory->page(1);
+    const auto second = *memory->page(2);
+    if (!ut::expect(
+            (*parent)->add_vma(shared, lazy + page_size, rw, process::VmaType::MMAP, nullptr, 0, 0, memory, 1)) ||
         !ut::expect((*parent)->resolve_fault(shared, mm::UserFaultAccess::Write, false))) {
       return;
     }
@@ -650,7 +650,7 @@ void clone_allocation_rollback() {
     }
     auto view = (*parent)->find_vma(shared);
     if (!ut::expect(view && (*child)->add_vma(view->start_addr, view->end_addr, view->flags, view->type, nullptr, 0, 0,
-                                              view->memory_object, view->shared_pages, view->shared_page_count))) {
+                                              view->memory_object, view->first_page))) {
       return;
     }
     view.reset();

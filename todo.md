@@ -32,6 +32,34 @@
 
 ## Current verification
 
+[Catalog 139](moss-todo.md#3166-pipe-read-spans-and-cpu-requirements-2026-12-31)
+passed 3,552 functional cases, nine 257-step production boots and 315 serial CTest entries.
+The pipe reader now copies up to two ring spans instead of one byte per user copy.
+With the same RV64 Debug fixture, three isolated `users` CTest runs took 2.07–2.11 s
+instead of 4.54–4.70 s. The outer limit remains five seconds.
+All [34 Pi suites](docs/rpi3b.md#physical-kernel-suite-validation) passed on each of three
+QEMU `raspi3b` builds (331 cases each). Physical acceptance remains open.
+See [shared file I/O and clock checks](moss-todo.md#3164-shared-file-io-clocks-and-concurrent-lifetimes-2026-12-31),
+[flagged pipes and native sleep](moss-todo.md#3165-flagged-pipe-recovery-and-native-sleep-calls-2026-12-31)
+and the original RV64 Debug CTest timeout. Retries do not erase the first result.
+The [later host checks](moss-todo.md#3167-catalog-139-lifecycle-and-terminal-reports-2026-12-31)
+include terminal event consistency and QEMU control sockets under long temporary paths.
+All 1,037 applicable tests passed. The Windows console check did not run on Linux.
+The final runner repeated all 3,552 default cases and 315 CTest entries on unchanged images.
+[Additional QEMU runs](moss-todo.md#3164-shared-file-io-clocks-and-concurrent-lifetimes-2026-12-31)
+covered 2- and 16-CPU handoffs, 30 three-CPU scheduler/timer repetitions, Sv39, Sstc off,
+x64 `pc` and KVM, 57 PVH and 45 DTB scenarios. Six Debug and Release images passed
+100 application workflows each. These short runs are not long-term stability evidence.
+[Fresh Debug and Release builds](moss-todo.md#3155-fresh-builds-and-x64-long-double-underflow-2026-12-30)
+passed 2,344 cases, six production boots and 204 serial CTest entries with compiler caching disabled.
+Six [catalog 139 core stability runs](moss-todo.md#3167-catalog-139-lifecycle-and-terminal-reports-2026-12-31)
+completed 1,633,400 cycles. All eleven counters matched baseline at 16,340 checkpoints.
+The earlier [catalog 129 runs](moss-todo.md#3156-core-stability-with-deferred-terminal-modes-2026-12-30)
+completed 1,995,700 cycles.
+The nine catalog 139 images each passed 1,000 four-CPU `users.applications` workflows
+(9,000 total, 1,809 checkpoints). These were routine runs. The [BusyBox stability runs](moss-todo.md#3153-busybox-stability-with-input-flushing-2026-12-30)
+completed 60,030 workflows on the earlier catalog 128 images, including RV64 Debug retry 5. The audit tracks 11 closed and 21 open items.
+
 The [2026-12-30 audit](moss-todo.md#3118-hybrid-kernel-regression-evidence) identifies exact presets, source and
 image hashes, failures and retries. Focused QEMU coverage advances the items below. Keep physical Pi 3B+
 acceptance and same-board Release/Linux performance open for current-source features.
@@ -45,7 +73,19 @@ See [synchronous I/O and sparse VM](moss-todo.md#3127-synchronous-io-and-sparse-
 and [ramfs resize and block polling](moss-todo.md#3128-ramfs-resize-and-block-polling-2026-12-30).
 [Catalog 113](moss-todo.md#3131-scheduler-fixture-isolation-and-integrated-matrix-2026-12-30) passed 3,480 QEMU cases, 306 CTest runs and nine 184-step production boots.
 See [private mappings and mount enumeration](moss-todo.md#3130-mount-enumeration-and-private-file-snapshots-2026-12-30). The earlier x64 scheduler guest exit remains unattributed.
-The catalog 108 flush failure remains unattributed.
+The catalog 108 flush failure and the [catalog 122 timeout](moss-todo.md#3140-pending-signals-and-interruptible-waits-2026-12-30) remain unattributed.
+
+See [live shared growth](moss-todo.md#3141-live-shared-file-growth-and-resource-pressure-2026-12-30) and [console input and architectural return checks](moss-todo.md#3142-console-input-and-architectural-return-checks-2026-12-30) for the catalog 123 and 124 results.
+
+See [core stability and application recovery](moss-todo.md#3143-core-lifecycle-stability-and-application-recovery-2026-12-30) and [child adoption and exit](moss-todo.md#3144-child-adoption-and-exit-2026-12-30) for the initial adoption checks. The RV64 RelWithDebInfo flush timeout remains unresolved.
+See [catalog 125 stability](moss-todo.md#3145-stability-after-the-exit-changes-2026-12-30) and [catalog 126 stop wakeups and retained status](moss-todo.md#3146-adopted-stop-wakeups-and-retained-status-2026-12-30) for the separate RV64 Debug timeouts.
+See [catalog 126 stability](moss-todo.md#3147-core-and-application-stability-after-adoption-2026-12-30) and [firmware scenarios](moss-todo.md#3148-firmware-tables-and-the-rv64-timer-2026-12-30) for later checks.
+
+The [catalog 127 matrix](moss-todo.md#3149-received-replies-x64-register-state-and-runner-cancellation-2026-12-30) covers received Replies, x64 XMM inheritance and cancellation during report publication.
+
+See [console input flushing](moss-todo.md#3150-discard-unread-console-input-2026-12-30) for the catalog 128 builds, initial timeouts and serial reruns.
+
+See [architecture variants and x64 KVM](moss-todo.md#3151-architecture-variants-and-x64-simd-exception-delivery-2026-12-30) and [core stability](moss-todo.md#3152-core-stability-with-input-flushing-2026-12-30) for additional catalog 128 checks.
 
 ## 状态口径
 
@@ -102,14 +142,14 @@ uv run qemu.py --manifest build/arm64-debug/moss-artifacts.json
 | --- | --- | --- |
 | Boot / AAL / HAL | 三架构启动、CPU 身份、per-CPU 栈与上下文、异常/IRQ、用户返回、UART；DTB 或 PVH/ACPI 资源发现、SMP/IPI、硬件定时器 | 007、023、029；001 的当前页权限隔离已关闭，真机和未知设备仍需适配/验收 |
 | 物理内存与堆 | Buddy PFA、页引用、order 分配/释放、统计；链接预留 8 MiB NOLOAD 堆，256 KiB 起始 arena，扩容限制在预留内；SlabCache/SlabAllocator 代码 | 005 及 008～010/028 的页引用生命周期；004/013 已按限定验收关闭，不能据此声称 COW 或 Slab 并发可靠 |
-| Virtual memory | Page tables, user roots, demand paging, COW, private and shared anonymous mmap, sparse range updates, private file snapshots and shared ramfs mappings, brk and guarded stack growth | 002, 008–010. Concurrent teardown, live shared resize and full fork rollback remain open |
-| 进程与调度 | ProcessManager、PID/PPID、每线程内核栈、CFS vruntime/权重、内嵌 RB 节点、插入/删除旋转与着色、idle、负载均衡和 affinity；fork/exec/wait/exit/Zombie | 014、017～020、022～023；015/016 已按当前单线程进程和静态 ELF 子集关闭，有 RB 算法不代表调度队列所有权已正确 |
-| 信号与系统调用 | syscall dispatcher、kill/sigaction/sigprocmask/sigaltstack/sigreturn、三 ISA 原生帧及基本信号返回、共享用户复制及异常 fixup、clock_gettime/clock_getres/nanosleep；恶意帧和 `clock_getres` 已有九预设通过记录 | 002、007、019～020、031；003 的原生帧输入验收已限定关闭，完整信号投递、阻塞中断和并发 VM 仍待补 |
+| Virtual memory | Page tables, user roots, demand paging, COW, private and shared anonymous mmap, sparse range updates, private snapshots, shared ramfs growth and shrink, brk and guarded stacks | 002, 008–010. Check concurrent teardown, fork rollback and resize contention |
+| Processes and scheduling | CFS and RT scheduling, affinity, process groups and sessions, fork, static exec, group waits, exit, [child adoption and reaping](docs/adr/0065-transfer-ordinary-children-on-exit.md) | 014, 017–020, 022–023. Verify remaining register state, migration, preemption and lifetime interleavings. Complete foreground job control. |
+| Signals and syscalls | Native trap frames, checked user copies, signal handlers and alternate stacks, STOP/CONT, `sigpending`, `sigsuspend`, `pause`, clocks, interruptible sleep and selected `SA_RESTART` paths | 002, 007, 019–020, 031. Verify shared VM lifetimes, timer teardown, concurrent delivery and the remaining ABI contracts. |
 | ELF / userspace / initramfs | ELF64 checked LoadPlan、逐段 PT_LOAD/VMA 后备、按 ISA 的 trampoline 和 syscall wrapper；静态 mlibc、BusyBox ash、独立 validation 映像、CPIO newc 与 VFS exec | 014；015/016 的事务与受支持静态 ELF 子集已关闭；动态加载、共享 LOAD 页和完整进程继承不是已支持能力 |
-| VFS | inode/dentry/File/FdTable、路径/mount/dcache、ramfs、devfs(console/null/zero)、stdio、open/close/read/write/lseek/fstat/dup/dup2/pipe、匿名 pipefs 与有界 I/O 视图；FD 模式检查、稳定引用及 pipe 阻塞/EOF 已实现 | 022、024～026；共享 offset/close 并发、管道多端交错和分配失败注入仍待专项验收 |
+| VFS and terminal | ramfs, devfs, shared file descriptions, mounts, truncation, pipe and console readiness, `poll`, `ppoll`, `select`, `pselect`, echo, input modes, `tcflush(TCIFLUSH)`, `tcdrain` and deferred `tcsetattr` | 018, 022, 024–026. Verify long concurrent I/O and rollback under resource pressure. Complete terminal ownership, output discard and durable storage. |
 | 核心与同步 | C++ 模块、freestanding types/std/concepts、Result、unique_ptr/shared_ptr、klog；ticket/IRQ spinlock、RAII guard、atomics、PerCpuData/计数/队列、MPSC、拥有型锁容器、WaitQueue | 尤其 006、017、018；容器节点/查找引用安全不等于使用者的复合生命周期或调度协议安全 |
-| Native IPC 与服务 | 进程局部带权限 capability 表、同步控制调用/一次性 reply、多页共享内存对象；Reply 可经请求或响应跨进程移动，提交前失败恢复原句柄，成功交接时重绑调用者优先级；嵌套调用继承当前活跃调用者的最早绝对 deadline，后续绑定也可收紧在途期限；已知调用边按 16 层上限拒绝成环或过深的绑定；File Service 根端点可按名生成封存快照供 Loader 装载；`moss-init` 监护文件、命名空间、代码审批、受限装载及进程兼容服务，Loader 原生域可衰减权限后登记到进程服务 | ADR-0012 的真实迟到 donor 入口及端到端期限验收、0024 的完整兼容服务拆分、0018 的实际 VFS 迁移等仍未完成；未绑定接收者的无限期调用仍可能等待，旧 PID/全局 ID IPC 模块尚保留测试代码 |
-| 启动机制与扩展框架 | 中断控制器、计时器及可用串口控制台保留必要的内核启动机制，实际硬件操作仍经 HAL；旧 `DeviceManager`/`Driver` 仅在验证镜像测试生命周期算法；NUMA/hugepage/reclaim/compaction/共享映射等未实现接口显式返回 Unsupported；Process 已有 uid/gid/euid/egid 字段 | ADR-0015 的设备资源 capability、隔离驱动、动态发现和 DMA 限制尚未实现；006、031～032 及其他未实现能力继续追踪 |
+| Native IPC and services | Capabilities, synchronous calls, transferable Replies, priority and deadline inheritance, Memory Objects, sealed Loader snapshots and supervision. Queued and received Reply teardown tests check channel reuse. | 006. Exercise late donors, unbound calls and concurrent cleanup. Reconcile ordinary and managed authority under [ADR-0036](docs/adr/0036-develop-a-general-purpose-hybrid-kernel.md). |
+| Boot and device ownership | Interrupts, timers and serial console use the HAL. The validation image exercises the legacy driver manager. Unsupported NUMA, huge-page, reclaim and compaction operations return explicit errors. | 006, 031–032. Complete discovery, isolated device ownership and DMA confinement |
 
 主要实现分别位于 `src/boot/`、`src/aal/`、`src/hal/`、`src/drivers/`、`src/mm/`、`src/containers/`、`src/process/`、`src/kernel/`、`src/vfs/`、`src/userspace/` 和 `third_party/mlibc/`。下面以稳定审计编号追踪未完成工作，详细源码符号见 [审计状态表](moss-todo.md#4-问题总表与当前状态)。
 
@@ -119,7 +159,7 @@ ADR-0008～0033 中的实现记录不是完成声明；其强制服务迁移边�
 
 - [x] ADR-0009/0010/0011 的第一条可运行路径：进程局部 capability、同步控制调用和单页共享内存已供独立服务使用；不代表通用权限撤销或完整数据面已完成。
 - [x] ADR-0014/0018 的第一条服务路径：`moss-init` 监护文件与命名空间服务，后者解析单层绝对路径（默认已有 `/scratch`，也可创建其他具名文件），服务死亡后的重连由用户态显式处理；内核 VFS 仍处理普通文件。
-- [x] 生产内核不再创建或链接旧的 PID/全局服务 ID IPC 管理器，也不再把它的消息计数展示为 native IPC 统计；旧模块仅留验证镜像专项回归，不作为新服务 ABI。九预设 53/53 CTest 及生产 ELF 符号检查见 3.76。
+- [x] §3.76 verified that production no longer linked the legacy PID/global-service IPC stack. Commit `efcb72dc` subsequently removed its validation-only implementation and tests. The native capability path remains in use.
 - [x] 生产启动不再创建 `DeviceManager` 或通过 `BootDriver` 重新包装已启用的中断控制器、计时器和控制台；旧匹配/回调框架仅链接验证镜像。九预设 53/53 CTest、关闭测试的独立构建及符号检查通过；内核仍保留上述启动机制，资源 capability 和隔离驱动服务仍未实现（ADR-0015，见 3.77）。
 - [x] 同步 IPC 的等待依赖参与内核 RT/CFS 有效优先级计算；嵌套调用、多调用者、基础 nice 变更、服务线程死亡和恢复有内核回归，另有实际三进程嵌套 IPC 往返（ADR-0012/0023，见 3.78）。
 - [x] 服务线程发起嵌套同步 IPC 时，以本次显式 deadline 和当前活跃调用者的最早绝对 deadline 为界；无显式截止时间的下游调用也随上游超时，迟到 Reply 被拒绝。3.100 阶段只保证调用开始时的快照；后续内核在途收紧机制见 3.107（ADR-0012/0023 的限定传播切片）。
@@ -165,7 +205,7 @@ ADR-0008～0033 中的实现记录不是完成声明；其强制服务迁移边�
   - [x] 三架构最终 text RX、rodata RO/NX、其余 RAM/device RW/NX；全部直映 NX，text/rodata 别名只读。共享内核子树按 VA 归属借用，生产创建/clone/回收与六配置 CTest 通过（工作区，3.12）。
   - [x] 五类内核对象（text/rodata/data/活动页表/MMIO）的 identity/direct-map 用户读写共 20 次均只终止违规子进程；父进程用户页、内核哨兵与根表保持，三架构九配置及同镜像 Sv39/GICv3 补验通过。合法用户地址替换攻击目标的反向对照准确变红（3.30）。
 - [ ] **MOSS-002**：统一用户地址域，限制 VMA/mmap，移除 syscall 0 原始 UART 指针旁路；实现可恢复、跨页/跨 VMA 的 uaccess。
-  - Stack guards survive later mappings. Synchronous VFS calls retain one image across copies. Partial writes preserve existing bytes after a fault. File EOF stops kernel copies and raises `SIGBUS` on direct access. Shared address-space teardown and board acceptance remain open. (§3.119, §3.127, §3.129, §3.134)
+  - Stack guards survive later mappings. Synchronous VFS calls retain one image across copies. Partial writes preserve existing bytes after a fault. Whole pages beyond EOF stop kernel copies and raise `SIGBUS` on permitted direct access, including after live shrink. Overlapping ramfs transfers preserve the readable prefix and leave non-overlapping copies on the direct path (§3.164). Shared address-space teardown and board acceptance remain open. (§3.119, §3.127, §3.129, §3.134, §3.161)
   - [x] 用户域、VMA 准入与保留 sigreturn 页检查；mmap/munmap 拒绝完整范围溢出和不支持的 flags，复制策略覆盖相邻 VMA（工作区，3.13）。
   - [x] 删除分发前原始 puts，复用有界字符串路径；超长字符串报错而非静默截断，真实 syscall 检查已加入 users（3.13）。
   - [x] 三架构共享复制及异常 fixup；真实 PFA 耗尽时输出复制返回 EFAULT，进程存活且释放压力后同址重试成功（3.20）。
@@ -193,17 +233,21 @@ ADR-0008～0033 中的实现记录不是完成声明；其强制服务迁移边�
   - [x] heap 耗尽返回失败，缓冲区模式/PFA 页哨兵及页计数不变，释放后可重新分配合并大块。
   - [x] 4/64/256 KiB 边界写入及堆/PFA 耗尽时检查页表与元数据；三架构 Debug/Release 拒绝重叠堆布局（[证据](moss-todo.md#37-堆页表与-pfa-元数据所有权2026-09-06工作区)）。
 - [ ] **MOSS-005（部分验收）**：保留洞、区间重叠/非对齐、容量/溢出、多 bank 耗尽及当前布局已验证；x64 PVH 非 RAM 描述符已纳入保留集合，initrd 与保留区别名会被拒绝。仍保守保留 kernel_end 以下，需补完整启动保留集合、回收和其他 PVH 异常内存表。
+  - All six ARM64 and RV64 presets preserved an 8,193-byte DTB reservation both at zero free pages and after release (§3.160, §3.164).
   - [x] x64 PVH 非 RAM 区间与主 RAM 重叠时，启动保留优先于可分配 RAM；旧逻辑错误完成启动，修复后三构建配置八场景及 CTest 43/43 通过（3.47）。
   - [x] x64 PVH 非 RAM 条目长度溢出时启动早期拒绝；旧逻辑错误完成启动，三构建配置九场景及 CTest 16/16 通过（3.48）。
   - [x] x64 PVH initrd 同时落在 RAM 与非 RAM 描述符内时拒绝启动；旧逻辑错误完成启动，三构建配置十场景及 CTest 16/16 通过（3.49）。
   - [x] x64 PVH 重叠 RAM 描述符在内存初始化阶段拒绝；移除 PFA 重叠检查会在后续触发 GP，三构建配置十一场景及各自 PVH CTest 通过（3.50）。
   - [x] x64 PVH 内存表计数超 128、描述符保留位非零及 RAM 起点达到 4 GiB 时启动早期拒绝；三构建配置十四场景及各自 PVH CTest 通过（3.51）。
+  - [x] x64 rejected the final PVH memory-map entry crossing 4 GiB in all three build types. (§3.148)
+  - [x] All three x64 presets rejected a zero entry count, a null table with a valid count and RAM crossing 4 GiB by one byte. All 19 PVH scenarios per preset matched their boot markers and artifact hashes (§3.164).
   - [ ] 完整显式保留集合、kernel_end 以下可用页回收及其他 PVH 异常表。
   - [x] 三架构 PFA 耗尽不返回保留页；逐页模式、initrd 校验和及释放后页数恢复通过。
   - [x] ARM64/RV64 Debug/Release 固件输入共 18 项检查；有效区间末端 UINT64_MAX 在裁剪前取整导致回绕的问题已修复，异常输入在启动阶段拒绝（[证据](moss-todo.md#35-pfa-分配归属与固件边界2026-09-06工作区)）。
   - [x] PFA 联合管理 kernel_end 以上多 bank、排序/合并相邻段、独立排除元数据；RV64 实际 DTB 验证两段/乱序八段、元数据放入后续 bank、非对齐相邻段及 RAM 表溢出（[证据](moss-todo.md#36-多-ram-bank-分配2026-09-06工作区)）。
-- [ ] **MOSS-006（部分修复）**：伪 RCU 已删除，锁容器及全部调用者已迁移；生产启动改为直接验证计时器并初始化控制台，旧 `DeviceManager` 仅留验证镜像；IRQ 注销已等待旧回调退出，IPI 部分注册失败已回滚；旧 IPC 服务/连接发布与注销已串行化，但模块现仅留验证镜像。实际硬件回调、隔离驱动资源解绑和 native IPC 进程清理/在途消息仍待闭合。
-  - The ARM64 callback path now uses the same admission and retirement protocol. Verify controller variants and native IPC cleanup. (§3.118)
+- [ ] **MOSS-006** — Locked containers replaced the old RCU wrappers. IRQ unregister drains callbacks and partial IPI registration rolls back. Commit `efcb72dc` removed the legacy IPC module. QEMU verified channel reuse after a backend exited or dropped a received Reply (§3.149, §3.154). Closing the last receiver failed only the queued caller, not the delivered Reply (§3.164). ARM64 GICv3, x64 `pc` and RV64 Sv39 without Sstc passed callback retirement in QEMU (§3.167). Verify hardware callbacks, isolated driver teardown and wider IPC interleavings. (§3.52–54, §3.76–77, §3.118, §3.149)
+  - [x] QEMU verified IRQ callback retirement on ARM64 GICv3, x64 `pc` and RV64 Sv39 without Sstc on all three build types. The console IRQ probes on ARM64 and x64 received both inputs (§3.167).
+  - [ ] Repeat controller retirement and physical UART checks on hardware.
   - [x] 删除 RcuPtr 隐式析构；A/B/C 插入误删可达值已复现并修复（`c895c876`，moss-todo.md 第 3.8 节）。
   - [x] LockedList/LockedHashMap 查找复制值/拥有者，串行化摘除与发布；析构及快照回调在锁外执行（工作区，3.9）。
   - [x] 持有读者、1,024 次清空/复用、回调/析构重入与真实双 CPU 同 key 创建/删除交错用例（工作区，3.9）。
@@ -212,12 +256,12 @@ ADR-0008～0033 中的实现记录不是完成声明；其强制服务迁移边�
   - [x] 硬件 IPI 部分 SGI 注册/启用失败回滚；故障注入覆盖原有注册、两个启用失败和失败后重试（3.53）。
   - [x] IPC 服务注销与连接发布竞态已修复；旧实现会发布孤儿通道，三架构真实内核服务/连接/回收用例通过（3.54）。
 - [ ] **MOSS-007（部分实现）**：原生 TrapFrame 与用户返回已统一，完整扩展状态及全异常交错仍待验收。
-  - The handler fork probe checks x64 x87/MXCSR and RV64 thread-pointer state. Complete exception and preemption interleavings. (§3.130–131)
+  - The handler fork probe checks x64 XMM0–XMM15, all eight 80-bit x87 values, control, status, tags and MXCSR (§3.164), ARM64 vector and FP state, and RV64 thread-pointer state. KVM passed x64 SIMD exception isolation. TCG failed the same assertion. Complete exception and preemption interleavings. (§3.130–131, §3.141–142, §3.144, §3.149, §3.151)
   - [x] 三 ISA 原生帧单指针入口、全部字段/大小偏移断言、六参数/GP/条件码往返与 native sigreturn；默认 users.frame 三项九配置通过（`3461c749`，3.19）。
   - [x] 首次上下文/入口栈发布提前关 IRQ，恢复调用者原有 IRQ 状态；已捕获 RV64 `sd tp, 256(sp)` 覆盖初始 PC 的真实交错。修复前 1/4 CPU 注入均失败，修复后各 10 次通过，Sv39 另 3 次同镜像通过，均包含完整 users.vm（3.18）。
   - [ ] 完整异常入口与抢占交错验收；最初自然 `pc=0` 报告 `1789054088760333000` 未抓寄存器现场，不能以本次确认的一个原因宣称所有历史/后续启动故障已解决。
 - [ ] **MOSS-008**：仅可写私有页允许 COW；RO/text/NX/NONE 不能因 fork 或 fault 被放宽权限。
-  - Denied stale-COW writes preserve bytes, permissions and frame references. Concurrent COW OOM and a one-page retry passed on all three Debug builds. Sparse permission changes preserve inaccessible resident pages. Extend concurrent COW tests to active roots. (§3.118, §3.127)
+  - Denied stale-COW writes preserve bytes, permissions and frame references. Concurrent COW OOM and a one-page retry passed on all three Debug builds. Sparse permission changes preserve inaccessible resident pages. Two CPUs retained the active root through OOM, retry, remote removal, reuse of the same frame and read-only remapping (§3.164). Denied first instruction fetch preserved the absent RW mapping and its counts (§3.159). Verify broader VM teardown and hardware. (§3.118, §3.127, §3.154)
   - [x] ARM64 新可执行页在 RX PTE 发布前清 D-cache 到 PoU 并广播 I-cache 失效，demand 与 native domain 共用发布契约。同物理 frame 重填/跨核执行在 Pi 旧实现红、新实现绿；Pi users.vm 10/10、生产 Loader 换代 50/50，见 [3.115 验收](docs/rpi3b-instruction-cache-validation.md)。不关闭其余权限与生命周期工作。
   - [x] clone 保留真实只读页，fault 检查可写 VMA；真实页表三代引用/释放及用户态多代 COW、最后引用写入、fork 后 text/rodata 写入拒绝，三架构九配置默认回归通过（3.16）。
   - [x] 双引用 COW 页分配失败不放宽权限或损坏内容/引用；共享页错误放开写权限的变异准确变红，恢复后单页分裂、用户异常和回收验收通过（3.31）。
@@ -227,18 +271,20 @@ ADR-0008～0033 中的实现记录不是完成声明；其强制服务迁移边�
 ## P1：VM、进程、并发、VFS 与验收
 
 - [ ] **MOSS-009**：修正 RV64 demand/COW 分类及 PPN 编码；已驻留页不得被缺页路径重新填充。
-  - RV64 tests cover multiple PPNs, zero-allocation denials and sparse traversal on Sv39 and Sv48. Verify concurrent frame retirement and wider firmware coverage. (§3.118, §3.127)
+  - RV64 tests cover multiple PPNs, zero-allocation denials and sparse traversal on Sv39 and Sv48. Sv39 and Sv48 passed immediate frame reuse after remote unmap (§3.164). Verify additional retirement paths and firmware. (§3.118, §3.127)
   - [x] fault 区分读/写/执行，demand 拒绝驻留页与无权限访问，COW 使用 HAL PTE 编码；匿名页内容隔离、PROT_NONE/NX 拒绝在三架构及 RV64 Sv39/Sv48 上通过（3.16）。
   - [x] 受控 COW OOM 保持旧物理页与双引用，恢复后的编码/属性与单页分裂、父子退出后的页回收通过真实压力验收（3.31）。
-  - [ ] Cover concurrent failure during mapping replacement and subsequent frame reuse.
+  - [x] After a failed COW allocation and one-page retry, two CPUs retained the active root while the private frame was unmapped, immediately reused and remapped read-only. The old address was inaccessible between removal and reuse of the mapping (§3.164).
+  - [ ] Verify additional concurrent replacement failures and wider firmware coverage.
 - [ ] **MOSS-010**：页表 clone/map 显式失败、完整回滚；不得发布部分成功的 fork。
-  - The `users` suite covers fork FD, process, metadata and kernel-stack allocation failures. Sparse operations restore frame counts after distant page-table branches are freed. Clone failure preserves nonzero shared subviews under memory pressure. Audit remaining publication points and concurrent clone/unmap. (§3.118, §3.127, §3.130–131)
+  - The `users` suite checks FD, process and metadata allocation failures. `syscall_contracts/fork_page_failure_matrix` checks kernel-stack exhaustion and retry. Sparse operations restore frame counts. Clone failure preserves nonzero shared subviews. Clone rollback with a waiting unmap passed on inactive and active roots. Mutable exec rollback now covers the final page-table allocation on four-level targets and Sv39 (§3.158). Active-root rollback now covers page tables, kernel stack, COW and lazy-page handle copyout (§3.164). Audit remaining publication points and verify on hardware. (§3.118, §3.127, §3.130–131, §3.136–137)
   - [x] map 拒绝已有叶子与中间 block；完整缺失路径准备失败不改原树/数据页引用，逐级真实 PFA 耗尽与恢复后成功通过（3.17）。
   - [x] clone 校验与表页分配先于 PTE/引用修改，显式返回错误且 fork 检查结果；跨表级/分支的逐点 PFA 耗尽、父页权限/数据/引用保持、目标拒绝及恰好足够预算成功，三架构九配置与 Sv39 专项通过（3.17）。
   - [x] AddressSpace 对象和共享引用控制块的堆分配失败均显式返回 OOM，归还页表、ASID 和堆对象；真实控制块耗尽、泄漏变异反例、九配置及 Sv39 补验通过（3.32）。
   - [x] A clone with one free page rolls back while a second CPU waits to unmap. Retrying on the same inactive roots succeeds on all nine QEMU presets. (§3.136)
   - [x] The waiting CPU kept the parent root active through clone failure and retry, then lost read access after unmapping. All nine QEMU presets passed. (§3.137)
-  - [ ] Verify remaining fork publication and allocation failures with active roots and repeat on hardware.
+  - [x] Repeated the table and kernel-stack failure matrix with the parent root active, including COW and lazy-page handle copyout failures (§3.164).
+  - [ ] Check other publication interleavings and repeat on hardware.
 - [x] **MOSS-011（3.23 已关闭）**：活跃 ASID 使用加锁租约表，地址空间销毁前不复用，ARM64 复用前广播失效；255 个用户标签耗尽显式失败。
   - [x] `mm.transactions/asid_leases` 验证全部活跃标签唯一、耗尽、隔项释放后只复用已归还标签并恢复页计数；当前三架构 Debug/Release 均通过。
   - [x] `users.signals/pid_lifecycle` 顺序创建 300 个子进程，在同一用户 VA 写入逐次唯一模式，交替迁移 CPU0/CPU1 并重复调度；父地址空间始终保持原值，当前六配置均通过。
@@ -249,11 +295,13 @@ ADR-0008～0033 中的实现记录不是完成声明；其强制服务迁移边�
 - [x] **MOSS-013（`e7fe8c91`）**：heap 对齐/极值/错误释放和 PFA 原分配头/order、边界、保留洞分段及耗尽/合并已验证；SMP 页引用生命周期仍归 008～010/028，不能以此声称 COW 安全。
   - [x] PFA 拒绝错误 order、内部/非对齐地址、重复释放及仍有共享引用的整块释放，失败不部分改变元数据、数据或统计。
   - [x] heap 返回地址对齐、溢出拒绝、原块/请求大小追踪与错误释放检查；4,096 次混合分配/释放和计数恢复，六配置真实内核测试通过。
-- [ ] **MOSS-014** — Fork preserves GP state, saved IDs, VM cursors, shared offsets and active signal state. x64 x87/MXCSR and RV64 `tp` checks cover handler inheritance and return. Verify remaining extended register combinations. (§3.124–125, §3.130–131)
+- [ ] **MOSS-014** — Fork preserves GP state, saved IDs, VM cursors, shared offsets and active signal state. Handler-fork tests cover ARM64 q0–q31/FPCR/FPSR, x64 XMM0–XMM15, all eight x87 registers, control, status, tags and MXCSR, and RV64 `tp` and `gp` (§3.158, §3.164). ARM64 fork also preserves TPIDR_EL0 and the upper bits of both vector lanes. The explicit SIMD case passed under KVM and failed under TCG. Verify remaining register combinations and hardware. (§3.124–125, §3.130–131, §3.141–142, §3.144, §3.149, §3.151)
   - [x] ARM64 fork 实时复制 q0～q31、FPCR/FPSR；父子进程不经 exec 的全向量/状态检查在旧内核 QEMU/Pi 红、修复后绿（2026-10-18，catalog v9）。限定为 ARM64 基础 FP/NEON，不关闭全部扩展状态或整项继承验收。
   - [x] fork 从实际用户帧复制 GP，不再猜栈顶偏移；ARM64 x30 和 x86 CF 修复有不立即 exec 的用户汇编回归，九配置通过（`3461c749`，3.19）。
   - [x] x86 legacy FP 实时快照/切换/exec 默认化；yield、fork、真实 CPU1 子进程状态及 x87 异常后父继续的子检查（工作区 3.14）。
-  - [ ] 全扩展状态与信号帧；显式 users.simd_fault 在本机 TCG 仍失败，不能算 #XM 验收。
+  - [x] `users.simd_fault` observed child `SIGFPE` on all three x64 KVM presets. QEMU 11.1.3 TCG failed the assertion twice per preset. (§3.151)
+  - [x] x64 TCG and KVM checked all eight x87 values, status, control, abridged tags and XMM lanes across handler fork and return (§3.164).
+  - [ ] Complete the remaining extended state and signal-frame coverage.
 - [x] **MOSS-015（3.25 已关闭）**：exec 在独立地址空间完成参数、ELF/VMA、栈和返回现场准备后一次提交；失败保留旧进程并回收全部临时所有权。
   - [x] 不存在文件、损坏 ELF、超限/坏指针、页表逐级 PFA OOM，以及参数、可变映像对象/控制块/字节、地址空间、部分 VMA 的六级真实 heap OOM 均返回错误，旧 AS/root hash/name、栈 canary 与 FD offset 保持。
   - [x] 可变 ramfs ELF 使用可失败共享所有权和独立字节快照；libc 回归验证成功 exec 后 backing 可截断/删除，以及普通 FD 保留、CLOEXEC FD 关闭。
@@ -263,7 +311,7 @@ ADR-0008～0033 中的实现记录不是完成声明；其强制服务迁移边�
   - [x] loader 一次生成并只读消费固定容量 LoadPlan；拒绝截断/错误 header、文件与地址回绕、`filesz > memsz`、W+X、非法对齐、保留区/页重叠、过多段、解释器/动态段、孤立 file-backed TLS 和非可执行入口。
   - [x] 独立非页对齐 RX/RW fixture 检查页前缀、跨页文件字节、BSS/圆整页尾清零、真实执行/写入，以及 RX 禁写、RW 禁执行；严格拒绝 oracle 防止误接受伪装成成功，六配置 `users.exec` 28/28 通过。
   - [x] 当前契约明确拒绝 PT_INTERP/PT_DYNAMIC 和共享页的 LOAD；纯 NOBITS TLS 可作为 runtime 元数据，file-backed TLS 必须由一个 LOAD 覆盖。关闭本项不表示支持动态加载、内核 TLS 初始化或任意可加载 ELF。
-- [ ] **MOSS-017** — Deterministic checks cover RB reuse, duplicate enqueue, dispatch affinity, deferred redirects and parked budgets. The load balancer fixture keeps synthetic queues local. Trace the earlier x64 guest exit and verify sustained contention and remaining preemption points. (§3.124–125, §3.131)
+- [ ] **MOSS-017** — Deterministic checks cover RB reuse, duplicate enqueue, dispatch affinity, deferred redirects and parked budgets. The local load balancer test verifies that a second migration leaves the final eligible task on the source queue (§3.154). RR expiry survives outer unlock and is consumed once at the explicit safe point. A private queue had one dequeue winner (§3.159). A remote affinity change moved a running worker only at the unlocked checkpoint (§3.164). Trace the earlier x64 guest exit and verify contention and remaining preemption points. (§3.124–125, §3.131, §3.142)
   - [x] 全局周期扫描由 CPU0 独占，其他核不访问 tick_count_ 或 last_balance_time_，本核 CPU 时间、预算与抢占处理保留。Pi 同最终回归旧实现 7 passed/4 failed、新 scheduler 19/19；不解释历史超时或关闭完整所有权工作，见 [3.117 验收](docs/rpi3b-periodic-scan-validation.md)。
   - 当前源码已有 `task_transition_lock_`、`take_next_task()`、`migrate_ready_task()` 和 `migration_current_owner` 回归；剩余是所有权交接/抢占安全点和负载验收，不是缺少整套原子队列实现。本次不凭源码将整项关闭。
   - [x] `TicketSpinLock::try_lock()` 与普通加锁配对抢占保护：CAS 前禁止抢占，失败回滚、成功由 unlock 释放；嵌套外层锁的真实 tick 回归已通过 Pi scheduler 17/17（3.110）。本项不涵盖返回安全点与完整交接。
@@ -274,6 +322,16 @@ ADR-0008～0033 中的实现记录不是完成声明；其强制服务迁移边�
   - [x] ARM64 激活从核时补齐 `Active` 发布后的 `DSB SY → SEV` 完成顺序；三模式构建、Debug/Release CTest 5/5 与实际指令检查通过，偶发挂起完整验收另列（3.15）。
   - [x] 调用线程收紧自身 affinity 时，在返回用户态前经 bootstrap 保存 continuation，再发布到目标 CPU；旧实现的 cycle 1 确定性红例、单例绿例及 32/32 并发压力已保留（3.28）。远程目标、一般抢占迁移及完整 on-CPU 协议仍未关闭。
 - [ ] **MOSS-018** — Wait registration, interrupted waits, selected SA_RESTART calls and serialized console writes have tests. Preserve earlier boot timeouts and check physical UART output under load. (§3.120–125)
+  - [x] QEMU covered pipe and console readiness, interrupted waits, timer exhaustion and managed ash `read -t` across the applicable presets. (§3.138)
+  - [x] QEMU covered `ppoll` and `pselect` temporary masks, pending signal delivery, withdrawal and `select` readiness at EOF. (§3.139)
+  - [x] QEMU covered non-consuming `sigpending`, coalescing, ignored signals, `pause` and `sigsuspend` under `SA_RESTART`. (§3.140)
+  - [x] Managed ash reads a byte silently with a monotonic timeout and restores echo. QEMU also covered masked interruption after sleep. (§3.142)
+  - [x] QEMU verified `tcflush(TCIFLUSH)`, readiness after rejection and delivery of fresh bytes to two blocked readers. (§3.150)
+  - [x] QEMU verified `tcdrain`, `TCSADRAIN`, `TCSAFLUSH` and file lifetime across close during a blocked drain. (§3.154)
+  - [x] QEMU verified canonical Ctrl-D with buffered and empty reads, raw Ctrl-D and BusyBox `cat` (§3.158).
+  - [x] QEMU verified canonical Ctrl-U, silent discard, raw Ctrl-U and the next prompt after `cat` (§3.160).
+  - [x] All nine production probes verified both lines through BusyBox `cat`, upstream status 7 under `pipefail` and the next prompt after 32 shell launches (§3.164).
+  - [ ] Verify the descriptor waits on the physical console and measure the effect of unrelated wakeups.
   - [ ] Preserve the §3.117 prompt interleaving failure and verify the §3.120 serialization on the physical UART.
   - [x] Pi host `--check` 改按探针发送后的独立结果行与下一 prompt 完成，prompt 后异步日志不再造成误报，旧结果不能误判新往返。PTY 红绿、原始失败字节回放及新 runner 的真实 Pi 往返通过；原 90 秒失败记录不改判（[3.116](docs/rpi3b-shell-check-validation.md)）。
   - [x] Pi Release 的 16 字节输入截断已复现并读取到 PL011 RX overrun：普通 VFS console_write 在 TX 等待期间沿用 syscall 的 IRQ mask。本批只在该 task-context 操作中开放 IRQ 并恢复入口状态；同归档默认启动、getpid/exec 输出期间输入各 3/3、空闲/长输出输入 13/13 及 Pi VFS 12/12 通过（3.114）。原 90 秒失败和独立恢复记录保留。
@@ -287,11 +345,14 @@ ADR-0008～0033 中的实现记录不是完成声明；其强制服务迁移边�
   - [x] SA_RESTART 限定重启子集：waitpid、pipe 读写及 console 读；部分 I/O 保持已传字节数，nanosleep 仍返回 EINTR（3.65）。
   - [ ] 3.14～3.15 的 ARM64 Debug `containers.smp` Zombie 超时及 CPU3 WFE 现场保留为历史失败；当前镜像同配置 100 次通过且已有逐次重放脚本，旧故障因果仍未确认，不写成当前稳定超时（3.58）。
   - [x] 独立诊断确认本机 QEMU MTTCG 事件已置位但宿主线程仍睡眠；不加载 Moss 也能稳定复现，仅补宿主 kick 即继续。该诊断不算内核修复或 SMP 验收，正式 runner 模式不变（3.15）。
-- [ ] **MOSS-019** — Tests cover capacity, deadline overflow, EINTR, owner retirement, simultaneous cancellers and reuse while cancellation is in flight. Extend cross-CPU teardown stress. (§3.124–125, §3.130–131)
+- [ ] **MOSS-019** — Tests cover capacity, deadline overflow, EINTR, owner retirement, simultaneous cancellers and reuse while cancellation is in flight. Repeated cancellation preserves the peer's wait. The same timer fires exactly once more after both cancellers return (§3.154). A one-shot callback observed exit before owner release. A third CPU cancelled it and reserved the slot again (§3.157, §3.164). Extend cross-CPU teardown stress. (§3.124–125, §3.130–131, §3.141, §3.144)
+  - [x] Three-CPU QEMU ran `scheduler.smp` and `users.timers` ten times per Debug preset. CPU 2 waited for the callback and the CPU 1 exit before reusing the timer (§3.164).
+  - [x] The supervisor, process probes and managed-fork adapter supply an explicit zero remainder for native delays that do not consume one. The managed retry host probe failed before the change and passed afterwards (§3.165).
   - [x] `sleep_until()` 以 prepare/arm/commit 交接睡眠；arm 失败回滚，返回前同步取消栈上 timer（3.41）。
   - [x] `clock_getres` 以原生 `u64` 纳秒 ABI 实现：支持 clock-id 0/1、以 `ceil(10^9 / frequency_hz)` 报告硬件 tick，拒绝空输出指针和其他 clock-id；用例已进入默认 `users.timers`，最近九预设矩阵包含它。2026-09-20 的 ARM64 Debug 5/5 是较早记录。
   - [x] `nanosleep`/`clock_nanosleep` 在真实跨 CPU SIGUSR1 唤醒后返回 EINTR；相对调用写剩余纳秒，绝对调用不改 remaining；旧实现断言失败，九预设 `users.timers` 各 10/10（3.61）。
-- [ ] **MOSS-020** — QEMU covers group signals and waits, STOP/CONT, handler fork, ordinary and managed `setpgid` across exec, and session admission. Complete foreground terminal control, concurrent reparenting and board checks. (§3.124–125, §3.132–133)
+- [ ] **MOSS-020** — QEMU covers group signals and waits, STOP/CONT, handler fork, ordinary and managed `setpgid` across exec, and session admission. QEMU verified live, stopped and zombie adoption, automatic reaping in both exit orders, and preserved exit status. The action update retried handler, mask and flag changes separately (§3.164). Complete terminal ownership, foreground groups, other delivery races and board checks. (§3.124–125, §3.132–133, §3.142, §3.144, §3.146)
+  - [x] The `sigaction_race` fixture advanced through handler-only, mask-only and flag-only changes before publishing the requested action. Both the returned and installed values matched (§3.164).
   - [x] 统一用户返回检查点、结果先写回及准确终止 signo；三 ISA 基本信号与 handler 嵌套 syscall 后的 GP/返回值恢复通过（`3461c749`，3.19）。
   - [x] 默认 `users.signals` 已有 SIGCHLD、SIGPIPE、pipe/console 中断及部分传输用例；不等于所有阻塞调用已处理信号（3.41）。
   - [x] 被捕获的 SIGUSR1 中断 waitpid 后返回 EINTR，status 未写且子进程仍可 reap；九预设 `users.signals` 21/21（3.60）。
@@ -308,16 +369,20 @@ ADR-0008～0033 中的实现记录不是完成声明；其强制服务迁移边�
   - [x] `sigaction` action 用进程锁保护完整快照与替换；oldact 复制后遇受控更新会重试，三架构 Debug `users.signals` 各 34/34、`users.libc` 各 2/2、`users.exec` 各 31/31，九预设 CTest 44/44（3.74）。
 - [x] **MOSS-021（3.23 已关闭）**：信号状态由 `Process` 拥有；fork 复制 disposition、线程 mask/altstack，exec 重置非忽略 disposition 与 altstack，退出随进程回收。
   - [x] 继承/exec-reset 用例及跨越原 256 槽边界的 300 次生命周期用例在当前三架构 Debug/Release 均通过。
-- [ ] **MOSS-022** — The 1,000-cycle test checks EOF before reap and eleven resource counters. It passed nine presets and single-CPU Debug on all three architectures. Preserve the old RV64 timeout attribution gap. (§3.125)
+- [ ] **MOSS-022** — The warmup checks EOF before reap. Catalog 139 passed 1,000 BusyBox workflows per preset (§3.167). Catalog 128 passed six core runs and six application runs of 10,005 BusyBox workflows each. RV64 Debug passed on retry 5 with the original inputs and deadlines. Investigate the first timeout; four interrupted retries remain separate. (§3.125, §3.140, §3.143–147, §3.152–153)
+  - [x] Catalog 139 completed 1,000 `users.lifecycle` cycles at 1, 4 and 16 CPUs on each of nine presets, with all eleven counters stable at 297 checkpoints (§3.167). The four-CPU rows reuse §3.166.
   - [x] 默认 `users.lifecycle` 的 1,000 次 fork/COW/信号/timer/pipe/exec/exit/wait 与资源恢复随最近记录的九预设矩阵通过（3.40～3.41）。
   - [ ] 3.23 的 RV64 Debug 默认 30 秒超时和 60 秒诊断保留为旧实测；补原故障因果对照及更广负载/CPU 配置，不把旧报告写成当前稳定失败。
-- [ ] **MOSS-023** — ARM64 Debug passed 1,000 lifecycle cycles at 1, 4 and 16 CPUs. Keep historical cycle-28 attribution and longer Release stress open. (§3.118, §3.125)
-- [ ] **MOSS-024** — Shared offsets, 1,000 FD reuse cycles, one-image I/O, short writes, mount enumeration and snapshot lifetime passed QEMU. Extend sustained FD pressure. (§3.125, §3.127–131)
-- [ ] **MOSS-025** — Flagged pipe publication, failed copyout, fork, exec, atomic writes and multi-reader EOF passed QEMU checks. Verify blocking and cancellation under longer load and on hardware. (§3.124–125)
-- [ ] **MOSS-026** — Tests cover allocation rollback, concurrent pool recovery and 128 races for the final PipeState. Extend exhaustive failure coverage and sustained pressure. (§3.125)
+- [ ] **MOSS-023** — Catalogs 128, 129 and 139 each passed all six core runs on the first attempt (§3.152, §3.156, §3.167). RV64 Debug passed the application workload on retry 5. The original timeout remains unexplained (§3.153). Catalog 139 passed all 27 runs of 1,000 cycles across 1, 4 and 16 CPUs (§3.167). Catalogs 124–126 passed core stability earlier. Catalog 126 needed five restarts. It also passed 1,000 cycles at 1, 4 and 16 CPUs on nine presets after a 16-CPU RV64 Debug timeout and retry. Keep cycle-28 attribution, stack lifetime and board acceptance open. (§3.118, §3.125, §3.140, §3.143–147)
+- [ ] **MOSS-024** — Shared offsets, 1,000 FD reuse cycles, one-image I/O, short writes, mount enumeration and snapshot lifetime passed QEMU. Two CPUs also raced for the last FD 1,000 times. Positioned I/O preserved the cursor across duplication and fork (§3.163). Sequential and positioned I/O preserved overlapping mapped data including short copies at EOF (§3.164). Verify longer hardware workloads. (§3.125, §3.127–131, §3.141)
+- [ ] **MOSS-025** — Flagged publication, failed copyout, fork, exec and multi-reader EOF passed QEMU. A blocked 4,096-byte atomic write with 4,095 free bytes returned `EINTR` and left only the original byte before EOF. Two writers each preserved FIFO across four full records (§3.157). A streaming writer delivered 65,600 ordered bytes. Closing the reader mid-write returned a prefix and `SIGPIPE` (§3.164). Reads now copy at most two ring spans and retain the suffix on a short copy (§3.166). Verify longer load and hardware. (§3.124–125, §3.144)
+- [ ] **MOSS-026** — Tests cover allocation rollback, concurrent pool recovery and 128 races for the final PipeState. Both File allocations and FD reservations have failure tests. Both `pipe` and flagged `pipe2` rolled back a cross-page copyout fault at the last available inode and pipe, then succeeded with one returned page (§3.164–165). Repeat on hardware and extend concurrent pressure. (§3.125, §3.141)
+  - [x] `users.uaccess/partial_pipe_read` verified both descriptors were absent after short copyout, the retry reused the same slots with both flags, and the original pipe retained its data and EOF (§3.165).
 - [x] **MOSS-027（3.22 已关闭）**：PVH 模块表/可用 RAM 校验、严格 newc 和真实完成标记已修复；同一生产镜像的大小/位置变化、缺失/非法模块、坏 archive 与必需 init 失败七场景在 Debug/Release 通过且无假完成标记。
 - [ ] **MOSS-028（框架已落地，覆盖待补）**：保留真实内核套件、协议、失败/panic/timeout 自检；逐项补审计 T01～T12，特别是信号、坏指针、COW、资源长循环、失败回滚及确定性交错；纳入持续验收。
-  - The guest runs the final queued Reply case. Host checks reject missing tails and unsupported IRQ controller selections. JUnit now agrees with the expected-fault result. Keep the first flush failure and remaining T01–T12 coverage open. (§3.118, §3.127–128)
+  - [x] The host rejects success after a fatal event or explicit failure reason. The `self.fail` case must fail at the expected position. All 666 earlier guest logs replayed with their recorded outcome (§3.167).
+  - See [T01–T12 coverage](moss-todo.md#current-qemu-coverage-by-trigger) for the verified cases and gaps. The current `users.signals/sigchld` case replaces the retired standalone skip.
+  - The guest runs both Reply exit cases. Host checks reject missing tails and unsupported IRQ controller selections. Interrupted runs retained guest checkpoints and finalized JSON and JUnit in three Debug probes (§3.149). JUnit now agrees with the expected-fault result. The runner rejects two CPUs for the three-CPU signal fixture. QEMU image load errors propagated through all six Debug and Release CTest probes (§3.158). Injected x64 FP failures now report assertions after peer cleanup (§3.159). A failed local write no longer finalizes a successful report (§3.164). The runner also rejects one CPU for `users`, `users.ipc` and `users.console_irq` (§3.166). Contradictory terminal events and long Unix socket paths have separate host regressions (§3.167). Keep crash recovery, the RV64 Debug libc CTest timeout and remaining T01–T12 coverage open. (§3.118, §3.127–128, §3.144, §3.146)
   - [x] 断言失败后继续执行的 case 不再误报 `invalid case start`；原始失败串口重放为 `failed/assertion`（3.56）。
   - [x] 缺少验证内核/initramfs 时装载前拒绝；取消后未运行套件保持非零退出并在 JUnit 标为 skipped（3.57）。
   - [x] ARM64 Debug `containers.smp` 同镜像逐次重放入口及当前 100 次检查（3.58）；历史 Zombie 后超时未据此关闭。
@@ -330,16 +395,16 @@ ADR-0008～0033 中的实现记录不是完成声明；其强制服务迁移边�
 ## P2：能力契约与文档
 
 - [ ] **MOSS-029（部分实现）**：x86 TSC/LAPIC 分别用 PIT 校准，RV64 使用 SBI TIME 且已有 `sstc=false` 验收；补缺失 SBI/计时设备、失败返回、时钟误差与 CPU 能力变化测试。
-  - x64 calibration reports typed errors for the PIT interval, overflow and 5% spread boundary. RV64 checks SBI TIME availability and results. Verify clock error and firmware variations. (§3.124, §3.126–127)
+  - x64 calibration reports typed errors for the PIT interval, overflow and 5% spread boundary. RV64 checks SBI TIME availability and results. RV64 rejected zero timer frequency in the kernel. OpenSBI stopped before kernel entry on the missing property. RV64 passed timer and frame checks with Sstc disabled on all three presets. Private FDT tests verify stale frequency removal, and native clocks reject unsupported IDs before copyout (§3.164). Verify missing-property handoff, clock accuracy and other firmware. (§3.124, §3.126–127, §3.148, §3.151)
 - [x] **MOSS-030（3.28～3.29 已关闭）**：内存/IPC 未实现操作返回 Unsupported，不返回固定地址、假成功率或假压力；初始化 Ready 只能在实例发布后可见。
   - [x] UnifiedMemoryManager 的 allocation-info、prefault、usage advice、reclaim/compaction、NUMA 与 huge-page 操作不再返回空成功；统一返回新增的 `MMError::NotSupported`。
   - [x] 初始化改为 `Uninitialized → Initializing → Ready → ShuttingDown` 原子状态机，实例指针先发布、Ready 后发布；确定性边界测试能在顺序变异时变红，恢复后通过（3.28）。公开原始 singleton 借用已删除，测试只接收发布边界的 opaque 指针。
   - [x] Buddy V2 的初始化/压缩/watermark/压力/碎片/统计，以及 Unified 的压力/性能/reset/history/leak 等占位接口返回明确的 `NotSupported`；未知压力使用 `UNKNOWN`，不再伪造 LOW、100% 或零统计。
   - [x] 旧 IPC 模块的共享区 create/destroy/stats/sync 只报告真实对象状态；其尚无进程地址空间所有权协议的 map/unmap/process-cleanup 明确返回 `NotSupported`，不再返回固定地址或空成功。新 capability 内存对象有独立的映射路径，不适用这条旧接口结论。三架构九 preset 的 `mm.unsupported_contracts` 均为 27/27，完整 CTest 43/43（3.29）。
 - [ ] **MOSS-031**：收敛 UserAccess/AddressSpace/TrapFrame/ProcessResources/ExecLoader 等已有职责；明确 Moss ABI、号表、定长结构与错误语义，不把同名 syscall 宣称为 Linux/POSIX ABI。
-  - Preserve scheduler slots 22–24. Verify the remaining ABI contracts alongside `truncate` and `ftruncate` at slots 54–55. (§3.118, §3.128)
+  - Preserve scheduler slots 22–24. Assertions cover `setpgrp` (26), `truncate` and `ftruncate` (54–55), `poll` (108), `setpgid` (188), `ppoll` (190), `sigpending` (191), `pread` (192) and `pwrite` (193). Independent C/C++ probes check 60 field offsets across eight structures and pin slots 154–155 and 178–179. Native clock IDs 0 and 1 share one monotonic counter (§3.164). Production delay callers now supply both `nanosleep` arguments (§3.165). Verify the remaining ABI contracts. (§3.118, §3.128, §3.154, §3.163)
 - [ ] **MOSS-032（本文档部分已更新）**：持续同步代码、启动错误、统计和 pass/fail/skip；MOSS-030 的假能力契约已关闭，其他文档与验收缺口仍需继续同步。
-  - Report each image and its actual suite scope separately. Keep hardware and performance acceptance pending. (§3.118)
+  - §3.158 separates the original images, rebuilds, emulator failures and host tests. Production cancellation preserves guest exit and progress evidence (§3.162). The host checks interrupted JUnit publication, the shell's nonzero pipeline result (§3.164) and terminal event consistency (§3.167). Keep hardware and performance acceptance pending. (§3.118)
   - [x] clang-tidy 排除过滤器改由 response file 传入，避免 vendored 文件列表超过单个命令行参数限制；真实 lint 入口恢复可执行，其他既有诊断和全仓格式差异仍单独开放（3.94）。
 
 依赖顺序及每阶段退出条件见 [审计实施顺序](moss-todo.md#11-实施顺序与可交付阶段)。各编号只有满足原验收条件后才整体关闭；上面的“已修复”子问题不免除同项剩余工作。
@@ -347,19 +412,19 @@ ADR-0008～0033 中的实现记录不是完成声明；其强制服务迁移边�
 ## 后续功能：保留需求，但不抢在 P0/P1 之前
 
 - [ ] **KPTI / 高半区布局**：作为后续隔离加固；MOSS-001 的直接 U/S 权限错误和当前页权限验收已关闭，用户/内核页表拆分及入口切换仍需另行设计。
-- [ ] **Stack and VM** — Guards, sparse range updates, private discard, private file snapshots and shared ramfs mappings passed QEMU. Whole pages beyond EOF raise `SIGBUS`. Complete changes to the shared page count, concurrent teardown and board acceptance. (§3.119–131, §3.134–135)
+- [ ] **Stack and VM** — Guards, sparse range updates, private discard, private file snapshots and shared ramfs mappings passed QEMU. Whole pages beyond EOF raise `SIGBUS`. Live shared mappings retain their ranges across growth and shrink. Complete concurrent teardown and board acceptance. (§3.119–131, §3.134–135, §3.141, §3.161)
 - [ ] **x64 端口完善**：复用已有 IDT、MMU、APIC、timer、context switch、SYSCALL、fault 和 AP startup；先完成 007/014/019 等跨架构契约，001 的页权限隔离已验收，不再从 boot stub 重写。
 - [ ] **RV64 端口完善**：复用已有 satp/trap/PLIC/SBI/context switch/ecall/HSM；先完成 007/009/014/019，按需求另增 AIA 等驱动。
 - [ ] **同 ISA 通用镜像扩展与真机验收**：已有低于 4 GiB 的多 RAM bank 分配；继续精确回收启动区、细粒度 RAM/MMIO 映射、更多启动协议/设备与真机固件交接，以不变镜像 hash 验收，不能退回 virt/板名编译矩阵。
-- [ ] **Persistent storage** — QEMU virtio-blk covers sector I/O, flush and bounded polling. Trace the earlier flush failure. Verify Pi clock, pins, media and durability, then integrate caching and recovery. (§3.119, §3.128)
+- [ ] **Persistent storage** — QEMU virtio-blk covers sector I/O, flush and bounded polling. Trace the remaining ARM64 and RV64 flush failures, including used index 9 at the deadline for 10 on both architectures. Verify Pi clock, pins, media and durability, then integrate caching and recovery. (§3.119, §3.128, §3.140–142, §3.144)
 - [ ] **网络设备与协议栈**：先完成 Pi USB 主机/LAN7800，再接内核 Ethernet/ARP/IP/UDP/TCP 与 socket 路径；virtio-net 仅是补充回归设备。
 - [ ] **隔离驱动资源契约**：按 ADR-0036 保留首批内核设备数据路径；后续隔离设备时补 capability 限定的 MMIO/端口、IRQ、DMA 与独占复位权限、用户态枚举/绑定及故障回收。不得把未约束 DMA 的用户驱动称为已隔离。
 - [ ] **userspace libc/ABI 兼容**：已集成静态 mlibc，BusyBox 和验证程序使用现有用户态运行时；继续按实际程序需求补 syscall/errno/启动契约与不支持能力的明确返回，不重复实现一套最小 libc。
 - [ ] **NUMA**：固件拓扑、per-node zones 与实际分配策略；现有策略/距离矩阵不是完整 NUMA。
 - [ ] **Huge pages**：已有早期大块映射和管理接口；补用户大页分配/回收与 PMD/PUD 映射。THP/hugetlbfs 按需求单列。
 - [ ] **Memory reclaim** — Explicit private page discard passed QEMU checks. Implement reclaimable page ownership, replacement policy and watermark-triggered recovery. (§3.124–125)
-- [ ] **Memory compaction**：迁移、PTE/TLB 更新和扫描/触发；先修空成功接口，再接真实算法。
-- [ ] **POSIX shared memory** — Named objects under `/dev/shm`, fork, descriptor coherence, unlink and name reuse passed QEMU. Empty mappings and EOF faults passed QEMU. Live resize within the final page passed QEMU. Changing page count still returns `EBUSY`. Complete coordinated invalidation, reclaim and board checks. (§3.129, §3.134–135)
+- [ ] **Memory compaction** — The current API returns `NotSupported`. Implement migration, PTE/TLB updates, scanning and triggers. (§3.29)
+- [ ] **POSIX shared memory** — Named objects under `/dev/shm`, fork, descriptor coherence, unlink and name reuse passed QEMU. Empty mappings and EOF faults passed QEMU. Live growth and shrink passed QEMU, including truncation to zero and zero-filled regrowth. Complete reclaim, contention and board checks. (§3.129, §3.134–135, §3.141, §3.161)
 - [ ] **Credentials and permissions** — Supplementary groups, fork and exec inheritance, BusyBox and path checks passed QEMU. Complete set-ID executables, managed-session policy and board acceptance. (§3.122)
 
 ## `e7fe8c91` 内存修复的验证证据

@@ -549,10 +549,14 @@ bool moss::kernel::mm::resolve_user_demand_fault(const UserFaultContext &context
   PhysAddr page_pa = 0;
   if (shared) {
     const usize page_index = (fault_page - vma_start) / PAGE_SIZE;
-    if ((vma_flags & VMA_EXEC) != 0 || page_index >= context.shared_page_count) {
+    if ((vma_flags & VMA_EXEC) != 0 || page_index > ~context.first_page) {
       return false;
     }
-    page_pa = context.shared_pages[page_index];
+    const auto frame = context.shared_pages->page(context.first_page + page_index);
+    if (!frame) {
+      return false;
+    }
+    page_pa = *frame;
     // SharedPages owns the original reference. Each resident PTE
     // acquires another before publication, including fork aliases.
     if (mm::PageFrameAllocator::page_ref_get(page_pa) == 0) {

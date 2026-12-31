@@ -31,11 +31,12 @@ def production_console_source():
     ring = braced_definition(interface, "class RxRing") + ";"
     start = source.index("containers::IrqSpinLock event_lock;")
     end = source.index("void receive()", start)
-    markers = ("void receive()", "int try_getc()", "int getc_blocking()")
+    markers = ("void receive()", "bool rx_ready()", "int try_getc()", "int getc_blocking()")
     helpers = "\n".join(braced_definition(source, marker) for marker in markers)
     helpers = helpers.replace('asm volatile("wfi" ::: "memory");', "arch::cpu_idle_once();")
     helpers = helpers.replace('asm volatile("hlt" ::: "memory");', "arch::cpu_idle_once();")
-    return "namespace console_rx {\n" + ring + source[start:end] + helpers + "\n}\n"
+    ready = braced_definition(source, 'extern "C" bool console_rx_ready()')
+    return f"namespace moss::kernel::drivers::console {{\n{ring}\n{source[start:end]}{helpers}\n}}\n{ready}\n"
 
 
 HOST_MODEL = r"""
@@ -59,6 +60,7 @@ static u32 current_cpu;
 static u32 switches;
 static u32 ready_publications;
 static u32 deferred_wakes;
+static u32 poll_notifications;
 
 // The standalone fixture uses the production image's no-op validation hooks.
 extern "C" void moss_validation_console_before_register() noexcept {}
@@ -134,7 +136,13 @@ namespace uart {
 static void ack_rx_interrupt() {}
 static int getc() { if (!fifo_bytes) return -1; --fifo_bytes; return 'k'; }
 }
+extern "C" bool console_rx_ready() noexcept;
 namespace moss::abi::bridge {
+static void moss_poll_notify() noexcept {
+  if (event_locked) fail("poll notified while holding the console event lock");
+  if (!console_rx_ready()) fail("poll notified before input became readable");
+  ++poll_notifications;
+}
 static void *moss_prepare_io_wait() {
   auto *thread = process::g_scheduler->prepare_sleep();
   if (interrupted) process::g_scheduler->task_wakeup(thread, thread->wake_cpu);
@@ -152,6 +160,7 @@ static void perform_switch();
 
 
 HOST_DRIVER = r"""
+namespace console_rx = moss::kernel::drivers::console;
 static bool is_scenario(const char *name) { return std::strcmp(scenario, name) == 0; }
 
 static void deliver_uart() {
@@ -245,10 +254,18 @@ int main(int argc, char **argv) {
   const bool original_irqs = irqs_enabled;
   if (is_scenario("fast")) console_rx::ring.put('k');
   if (is_scenario("signal-pending")) interrupted = true;
+  if (is_scenario("poll")) {
+    console_rx::receive();
+    if (console_rx_ready() || poll_notifications != 0) fail("empty UART interrupt signalled readability");
+    deliver_uart();
+    if (poll_notifications != 1) fail("UART input did not notify poll exactly once");
+    if (!console_rx_ready() || !console_rx_ready()) fail("unread byte lost readiness across polls");
+  }
 
-  const int character = console_rx::getc_blocking();
+  const int character = is_scenario("poll") ? console_rx::try_getc() : console_rx::getc_blocking();
   const int expected = is_scenario("signal") || is_scenario("signal-pending") ? -1 : 'k';
   if (character != expected) fail("console did not return the expected UART/signal result");
+  if (is_scenario("poll") && console_rx_ready()) fail("console still readable after consuming the byte");
   if (irqs_enabled != original_irqs) fail("console changed its caller's IRQ mask");
   if (!console_rx::ring.empty()) fail("console left the returned byte queued");
   if (console_rx::waiters != nullptr) fail("completed console read left a registered waiter");
@@ -289,6 +306,7 @@ def console_binary(request, tmp_path_factory):
         "before-save",
         "spurious-then-uart",
         "fast",
+        "poll",
         "before-mask",
         "signal",
         "signal-pending",

@@ -4,11 +4,12 @@ import os
 import shutil
 import socket
 import sys
-import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
+
+from scripts.qemu_sockets import socket_directory
 
 
 @pytest.fixture
@@ -57,8 +58,5 @@ def windows_sanitizer_runtime():
 
 @pytest.fixture
 def qmp_sockets():
-    # Unix socket addresses have a bounded pathname. pytest's per-test names
-    # exceed that bound under macOS's long temp root; mirror the runner's short
-    # temporary directory and retain automatic cleanup on assertion failures.
-    with tempfile.TemporaryDirectory(prefix="moss-qmp-") as directory:
+    with socket_directory() as directory:
         yield Path(directory)

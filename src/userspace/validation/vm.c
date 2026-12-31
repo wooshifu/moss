@@ -8,10 +8,13 @@ enum vm_fault_access {
   VM_FAULT_EXECUTE,
 };
 
-static int instruction_on_cpu(long entry, long expected, unsigned cpu) {
+static int vm_pin_cpu(unsigned cpu) {
   const unsigned mask = 1U << cpu; // Native affinity uses one bit per CPU.
-  return syscall3(SYS_SCHED_SETAFFINITY, 0, sizeof(mask), (long)&mask) == 0 && current_cpu() == (long)cpu &&
-         ((long (*)(void))entry)() == expected;
+  return syscall3(SYS_SCHED_SETAFFINITY, 0, sizeof(mask), (long)&mask) == 0 && current_cpu() == (long)cpu;
+}
+
+static int instruction_on_cpu(long entry, long expected, unsigned cpu) {
+  return vm_pin_cpu(cpu) && ((long (*)(void))entry)() == expected;
 }
 
 unsigned long vm_instruction_publication(void) {
@@ -323,8 +326,22 @@ unsigned long vm_shared_anonymous(void) {
   return errors;
 }
 
+static int vm_zeroed(const volatile unsigned char *data, long length) {
+  for (long i = 0; i < length; ++i) {
+    if (data[i] != 0) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static int vm_wait_stopped(long child) {
+  int status = 0;
+  return child > 1 && waitpid(child, &status, 2 /* WUNTRACED */) == child && status == ((SIGSTOP << 8) | 0x7f);
+}
+
 static int vm_shared_file_unmap(void) {
-  const long page = 4096, past_eof = 3 * page, length = 4 * page;
+  const long page = 4096, past_eof = 3 * page, length = 5 * page;
   const char *path = "/vm-shared";
   const long fd = syscall3(SYS_OPEN, (long)path, O_RDWR | O_CREAT | O_EXCL, 0600);
   if (fd < 0 || syscall1(SYS_UNLINK, (long)path) != 0 || syscall2(SYS_FTRUNCATE, fd, 3 * page + 2) != 0 ||
@@ -354,12 +371,24 @@ static int vm_shared_file_unmap(void) {
   if (!wait_exit(child, 0) || data[0] != 'B' || data[2 * page] != 'C') {
     return 15;
   }
-  if (syscall2(SYS_MUNMAP, area, page) != 0 || syscall2(SYS_FTRUNCATE, fd, 2 * page) != -16 /* EBUSY */) {
+  unsigned char byte;
+  if (syscall3(SYS_LSEEK, fd, 3 * page, 0) != 3 * page || read((int)fd, &byte, 1) != 1 || byte != 'C') {
     return 16;
   }
-  unsigned char byte;
-  if (syscall3(SYS_LSEEK, fd, 3 * page, 0) != 3 * page || read((int)fd, &byte, 1) != 1 || byte != 'C' ||
-      write((int)fd, "D", 1) != 1 || data[2 * page + 1] != 'D') {
+
+  // Shrink into the left fragment. The hole stays unmapped and the resident right page crosses EOF.
+  data[page - 1] = '!';
+  if (syscall2(SYS_FTRUNCATE, fd, page + 1) != 0 || syscall3(SYS_LSEEK, fd, 0, 1) != 3 * page + 1 ||
+      syscall3(SYS_LSEEK, fd, 0, 2) != page + 1 || data[0] != 'B' || !vm_zeroed(data + 1, page - 1) ||
+      !vm_fault(area + page, VM_FAULT_READ) || !vm_fault_signal(area + 2 * page, VM_FAULT_READ, SIGBUS)) {
+    return 28;
+  }
+  if (syscall2(SYS_FTRUNCATE, fd, 3 * page + 2) != 0 || data[0] != 'B' || !vm_zeroed(data + 2 * page, page) ||
+      !vm_fault(area + page, VM_FAULT_READ) || syscall2(SYS_MUNMAP, area, page) != 0) {
+    return 29;
+  }
+  if (syscall3(SYS_LSEEK, fd, 3 * page, 0) != 3 * page || write((int)fd, "CD", 2) != 2 || data[2 * page] != 'C' ||
+      data[2 * page + 1] != 'D') {
     return 17;
   }
   if (data[2 * page + 2] != 0 || data[past_eof - 1] != 0 || !vm_eof_faults(area + past_eof)) {
@@ -374,8 +403,7 @@ static int vm_shared_file_unmap(void) {
     }
     _exit(syscall2(SYS_FTRUNCATE, fd, 3 * page + 3) == 0 ? 0 : 2);
   }
-  int status = 0;
-  if (resize <= 1 || waitpid(resize, &status, 2 /* WUNTRACED */) != resize || status != ((SIGSTOP << 8) | 0x7f)) {
+  if (!vm_wait_stopped(resize)) {
     return 21;
   }
   volatile unsigned char *const tail = data + 2 * page;
@@ -388,21 +416,101 @@ static int vm_shared_file_unmap(void) {
     return 22;
   }
   if (!wait_exit(resize, 0) || syscall3(SYS_LSEEK, fd, 0, 2) != 3 * page + 3 || tail[0] != 'C' || tail[1] != 0 ||
-      tail[2] != 0 || syscall2(SYS_FTRUNCATE, fd, 4 * page + 1) != -16 ||
-      !vm_fault_signal(area + past_eof, VM_FAULT_READ, SIGBUS)) {
+      tail[2] != 0 || !vm_fault_signal(area + past_eof, VM_FAULT_READ, SIGBUS)) {
     return 23;
   }
 
-  // Even the fragment wholly past EOF pins the shared backing.
-  if (syscall2(SYS_MUNMAP, area + 2 * page, page) != 0 || syscall2(SYS_FTRUNCATE, fd, 2 * page) != -16 ||
-      syscall2(SYS_MUNMAP, area + past_eof, page) != 0 || syscall2(SYS_FTRUNCATE, fd, 2 * page) != 0 ||
-      syscall3(SYS_LSEEK, fd, 0, 2) != 2 * page || syscall2(SYS_FTRUNCATE, fd, 0) != 0) {
+  // Grow in the child. Both split views must resolve the former SIGBUS page to file page four.
+  volatile unsigned char *const added = data + past_eof;
+  tail[page - 1] = '!';
+  const long grow = fork();
+  if (grow == 0) {
+    if (syscall2(SYS_FTRUNCATE, fd, 4 * page + 1) != 0 || close((int)fd) != 0 || !vm_zeroed(tail + 3, 2 * page - 3)) {
+      _exit(1);
+    }
+    added[0] = 'E';
+    _exit(0);
+  }
+  if (!wait_exit(grow, 0) || tail[0] != 'C' || tail[page - 1] != 0 || added[0] != 'E') {
+    return 24;
+  }
+  if (syscall3(SYS_LSEEK, fd, -1, 2) != 4 * page || read((int)fd, &byte, 1) != 1 || byte != 'E' ||
+      write((int)fd, "F", 1) != 1 || added[1] != 'F' || !vm_eof_faults(area + 4 * page)) {
+    return 25;
+  }
+
+  // Only the fragment at file page five survives. Grow into it, then revoke it by shrinking to zero.
+  const long fragment = area + 4 * page;
+  if (syscall2(SYS_MUNMAP, area + 2 * page, 2 * page) != 0 || syscall2(SYS_FTRUNCATE, fd, 2 * page) != 0 ||
+      syscall3(SYS_LSEEK, fd, 0, 2) != 2 * page || !vm_fault_signal(fragment, VM_FAULT_READ, SIGBUS) ||
+      syscall3(SYS_LSEEK, fd, 5 * page, 0) != 5 * page || write((int)fd, "I", 1) != 1 || data[4 * page] != 'I' ||
+      syscall2(SYS_FTRUNCATE, fd, 0) != 0 || !vm_fault_signal(fragment, VM_FAULT_READ, SIGBUS) ||
+      syscall2(SYS_MUNMAP, fragment, page) != 0) {
     return 19;
   }
-  const long empty = syscall6(SYS_MMAP, 0, page, 3, 1 /* MAP_SHARED */, fd, 0);
-  if (empty <= 0 || !vm_eof_faults(empty) || syscall2(SYS_FTRUNCATE, fd, page) != -16 ||
-      syscall2(SYS_MUNMAP, empty, page) != 0 || syscall2(SYS_FTRUNCATE, fd, page) != 0 || close((int)fd) != 0) {
+
+  // Both views start on an empty file. The second must retain its offset across both extensions.
+  const long empty = syscall6(SYS_MMAP, 0, 2 * page, 3, 1 /* MAP_SHARED */, fd, 0);
+  const long beyond = syscall6(SYS_MMAP, 0, 2 * page, 3, 1 /* MAP_SHARED */, fd, 2 * page);
+  volatile unsigned char *const first = (volatile unsigned char *)empty;
+  volatile unsigned char *const last = (volatile unsigned char *)beyond;
+  if (empty <= 0 || beyond <= 0 || !vm_eof_faults(empty) || syscall2(SYS_FTRUNCATE, fd, page) != 0 ||
+      syscall3(SYS_LSEEK, fd, 0, 2) != page || !vm_zeroed(first, page) ||
+      !vm_fault_signal(beyond, VM_FAULT_READ, SIGBUS)) {
     return 20;
+  }
+  first[0] = 'G';
+  if (syscall3(SYS_LSEEK, fd, 2 * page + 1, 0) != 2 * page + 1 || write((int)fd, "H", 1) != 1 ||
+      syscall3(SYS_LSEEK, fd, 0, 2) != 2 * page + 2 || first[0] != 'G' || !vm_zeroed(first + page, page) ||
+      last[0] != 0 || last[1] != 'H' || !vm_zeroed(last + 2, page - 2) ||
+      !vm_fault_signal(beyond + page, VM_FAULT_READ, SIGBUS)) {
+    return 26;
+  }
+  if (syscall3(SYS_LSEEK, fd, 0, 0) != 0 || read((int)fd, &byte, 1) != 1 || byte != 'G') {
+    return 27;
+  }
+
+  // Stop only after the peer has read the offset view. Its next load must fault in the same address space.
+  struct TopInfo topology;
+  if (topinfo(&topology) != 0 || !vm_pin_cpu(0)) {
+    return 30;
+  }
+  first[page] = 'J';
+  last[page - 1] = '!';
+  const long reader = fork();
+  if (reader == 0) {
+    if (close((int)fd) != 0 || !vm_pin_cpu(topology.nr_cpus > 1 ? 1 : 0) || last[1] != 'H' ||
+        kill(getpid(), SIGSTOP) != 0) {
+      _exit(1);
+    }
+    (void)last[1];
+    _exit(2);
+  }
+  if (!vm_wait_stopped(reader)) {
+    return 31;
+  }
+  if (syscall3(SYS_MPROTECT, empty + page, page, 0) != 0 || syscall2(SYS_FTRUNCATE, fd, page) != 0 ||
+      kill(reader, SIGCONT) != 0) {
+    kill(reader, SIGKILL);
+    waitpid(reader, 0, 0);
+    return 32;
+  }
+  if (!wait_signal(reader, SIGBUS) || syscall3(SYS_LSEEK, fd, 0, 2) != page || first[0] != 'G' ||
+      !vm_fault(empty + page, VM_FAULT_READ) || syscall3(SYS_MPROTECT, empty + page, page, 3) != 0 ||
+      !vm_fault_signal(empty + page, VM_FAULT_READ, SIGBUS) || !vm_fault_signal(beyond, VM_FAULT_WRITE, SIGBUS)) {
+    return 33;
+  }
+
+  // Neither the removed file bytes nor dirty bytes beyond the old EOF may reappear.
+  if (syscall2(SYS_FTRUNCATE, fd, 3 * page) != 0 || first[0] != 'G' || !vm_zeroed(first + page, page) ||
+      !vm_zeroed(last, page) || !vm_fault_signal(beyond + page, VM_FAULT_READ, SIGBUS)) {
+    return 34;
+  }
+  last[1] = 'K';
+  if (syscall3(SYS_LSEEK, fd, 2 * page + 1, 0) != 2 * page + 1 || read((int)fd, &byte, 1) != 1 || byte != 'K' ||
+      syscall2(SYS_MUNMAP, empty, 2 * page) != 0 || syscall2(SYS_MUNMAP, beyond, 2 * page) != 0 ||
+      syscall2(SYS_FTRUNCATE, fd, page) != 0 || close((int)fd) != 0) {
+    return 35;
   }
   return 0;
 }
@@ -738,10 +846,11 @@ unsigned long vm_brk_lifecycle(void) {
   return errors;
 }
 
-#if defined(__x86_64__) || defined(__riscv)
 // Only the disposable processes change their thread pointer. Moss targets RV64IMAC without F/D.
 static void set_fork_state(const unsigned *tls) {
-#if defined(__x86_64__)
+#if defined(__aarch64__)
+  asm volatile("msr tpidr_el0, %0" : : "r"(tls) : "memory");
+#elif defined(__x86_64__)
   if (syscall2(SYS_ARCH_PRCTL, 0x1002, (long)tls)) { // ARCH_SET_FS
     _exit(11);
   }
@@ -754,7 +863,9 @@ static void set_fork_state(const unsigned *tls) {
 
 static void check_fork_state(const unsigned *tls) {
   long base = 0;
-#if defined(__x86_64__)
+#if defined(__aarch64__)
+  asm volatile("mrs %0, tpidr_el0" : "=r"(base) : : "memory");
+#elif defined(__x86_64__)
   unsigned value, mxcsr;
   asm volatile("fistl %0; stmxcsr %1" : "=m"(value), "=m"(mxcsr) : : "memory");
   if (value != *tls || mxcsr != *tls) {
@@ -770,7 +881,6 @@ static void check_fork_state(const unsigned *tls) {
     _exit(14);
   }
 }
-#endif
 
 unsigned long vm_fork_inheritance(void) {
   // munmap does not rewind mmap_next. Keep both sides of the probe disposable.
@@ -803,11 +913,9 @@ unsigned long vm_fork_inheritance(void) {
   }
 
   const long parent = getpid();
-#if defined(__x86_64__) || defined(__riscv)
   // Distinct TLS slots also select masked round-down and round-up on x64.
   const unsigned parent_tls = 0x3f80, child_tls = 0x5f80;
   set_fork_state(&parent_tls);
-#endif
   const long child = fork();
   if (child != 0) {
     int status = -1;
@@ -817,18 +925,14 @@ unsigned long vm_fork_inheritance(void) {
     if (status != 0) {
       _exit(0x80 | (status >> 8)); // Mark failures in the child rather than the parent.
     }
-#if defined(__x86_64__) || defined(__riscv)
     check_fork_state(&parent_tls);
-#endif
   } else {
-#if defined(__x86_64__) || defined(__riscv)
     check_fork_state(&parent_tls);
     set_fork_state(&child_tls);
     if (sched_yield() != 0) {
       _exit(15);
     }
     check_fork_state(&child_tls);
-#endif
     const long self = getpid();
     if (parent <= 0 || self <= 0 || self == parent || getppid() != parent) {
       _exit(5);

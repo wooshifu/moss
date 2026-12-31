@@ -60,22 +60,40 @@ TRANSFER_CHUNK = 256 * 1024
 PROMPT = b"moss$ "
 PROBE_COMMAND = b"echo MOSS_RPI_INPUT_OK\n"
 PROBE_RESULT = b"\nMOSS_RPI_INPUT_OK\n"
-# These suites need no host input injection, lifecycle release or benchmark
-# calibration. Add other suites only with their corresponding host contracts.
+# Console fixtures share QEMU's live protocol. Lifecycle release and benchmark
+# calibration still require separate host support. Unlike interrupts.smp, the
+# irqchip fixture replaces live controller state and CTest isolates it on one CPU.
 VALIDATION_WORKLOADS = (
+    "containers",
+    "containers.smp",
+    "drivers",
+    "fdt",
+    "heap",
+    "interrupts.smp",
     "mm",
     "mm.concurrent",
+    "mm.lifetime",
     "mm.permissions",
+    "mm.tlb_broadcast",
     "mm.transactions",
+    "mm.uaccess",
+    "process",
+    "resources",
     "scheduler",
+    "scheduler.smp",
     "storage",
+    "timers",
     "vfs",
+    "vfs.smp",
     "users",
     "users.busybox",
+    "users.console_irq",
     "users.exec",
     "users.frame",
     "users.ipc",
     "users.libc",
+    "users.lifecycle",
+    "users.signals",
     "users.sysinfo",
     "users.timers",
     "users.uaccess",
@@ -372,7 +390,7 @@ def collect_validation(
                     pending += data
                     while b"\n" in pending:
                         line, pending = pending.split(b"\n", 1)
-                        state.accept(line.rstrip(b"\r"))
+                        state.accept_live(line.rstrip(b"\r"), lambda data: write_all(fd, data))
                     if len(pending) > 65536:  # Same partial-line ceiling as run_guest().
                         raise ValueError("unbounded partial serial line")
                 # Two chunks retain a panic marker split across reads without
@@ -420,11 +438,15 @@ def collect_validation(
         "termination": termination,
         "elapsed_seconds": time.monotonic() - start,
         "serial_log": str(log),
+        "serial_inputs": state.serial_inputs,
+        "checkpoints": state.checkpoints,
     }
 
 
 def validate(args):
     """Snapshot a matched validation set; never deploy the production image by mistake."""
+    if args.workload not in VALIDATION_WORKLOADS:
+        raise ValueError(f"unsupported Pi 3B+ validation workload: {args.workload}")
     # Keep production deployment helpers usable by rpi_perf's stdlib-only
     # script environment; only validation needs the shared protocol packages.
     from scripts.kernel_validation import CATALOG_VERSION, Protocol

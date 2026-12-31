@@ -37,6 +37,7 @@ def test_mlibc_managed_fork_retries_parent_attach_on_eagain(tmp_path):
     header = (root / "src/userspace/syscall.h").read_text(encoding="utf-8")
     # Keep the ABI declarations but leave all native syscall instructions out of the host probe.
     abi = header[header.index("\n#include") : header.index("#ifdef __riscv")]
+    sleep = header[header.index("static inline long nanosleep_ns(") :].split("\n\n", 1)[0]
     # Run the production fork and IPC helpers, including errno translation, against a deterministic syscall sequence.
     helpers = source[source.index("int error(long result)") : source.index("unsigned long moss_signal_mask(")]
     fork = source[source.index("int Sysdeps<Fork>::operator()") : source.index("int Sysdeps<Waitpid>::operator()")]
@@ -71,11 +72,7 @@ long syscall1(long number, long arg) {
     *reinterpret_cast<unsigned long *>(arg) = domain;
     return 99;  // Native ID differs from the reserved Process Service PID.
   }
-  if (number == SYS_NANOSLEEP) {
-    assert(attempts == 1 && *reinterpret_cast<unsigned long *>(arg) > 0);
-    ++sleeps;
-    return 0;
-  }
+  assert(number != SYS_NANOSLEEP && "nanosleep requires an explicit remaining pointer");
   assert(number != SYS_DOMAIN_TERMINATE && "transient EAGAIN must not kill the child");
   assert(number == SYS_CAP_CLOSE && attempts == 2);
   assert(arg == domain || arg == child_session);
@@ -84,6 +81,11 @@ long syscall1(long number, long arg) {
   return 0;
 }
 long syscall2(long number, long arg, long value) {
+  if (number == SYS_NANOSLEEP) {
+    assert(attempts == 1 && *reinterpret_cast<unsigned long *>(arg) > 0 && value == 0);
+    ++sleeps;
+    return 0;
+  }
   if (number == SYS_CLOCK_GETTIME) {
     *reinterpret_cast<unsigned long *>(value) = 1;
     return 0;
@@ -128,7 +130,7 @@ int main() {
     subprocess.run(
         [compiler, "-std=c++23", "-Isrc/userspace", "-Isrc/abi/include", "-x", "c++", "-", "-o", probe],
         cwd=root,
-        input=abi + host + helpers + fork + driver,
+        input=abi + host + sleep + "\n" + helpers + fork + driver,
         text=True,
         check=True,
         timeout=90,

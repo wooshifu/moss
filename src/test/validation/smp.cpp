@@ -42,6 +42,7 @@ void wait_for_phase(const u32 &phase, u32 value) {
 
 void register_smp_cases() {
   register_containers_smp();
+  register_scheduler_smp();
   register_vfs_smp_cases();
   register_interrupt_smp();
   register_lifetime_smp();
@@ -53,6 +54,9 @@ void register_smp_cases() {
 
 long start_smp_suite() {
   if (const long mode = start_containers_smp()) {
+    return mode;
+  }
+  if (const long mode = start_scheduler_smp()) {
     return mode;
   }
   if (const long mode = start_vfs_smp_suite()) {
@@ -98,6 +102,9 @@ long smp_control(long op, long arg1, long arg2) {
   }
   if (ut::same_id(selection, "containers.smp")) {
     return control_containers_smp(op, arg1, arg2);
+  }
+  if (ut::same_id(selection, "scheduler.smp")) {
+    return control_scheduler_smp(op, arg1, arg2);
   }
   invalid_control();
 }

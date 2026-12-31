@@ -1,3 +1,4 @@
+#include <bit>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -5,19 +6,24 @@
 #include <mlibc/all-sysdeps.hpp>
 #include <mlibc/arch-defs.hpp>
 #include <mlibc/tcb.hpp>
+#include <poll.h>
 #include <stddef.h>
 #include <string.h>
 #include <sys/auxv.h>
 #include <sys/mman.h>
+#include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/sysinfo.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <unistd.h>
 
 #define MOSS_SYSCALL_RAW_ONLY
 #include <moss-process-protocol.h>
 #include <moss/monitor.h>
+#include <moss/poll.h>
+#include <moss/terminal.h>
 #include <moss-syscall.h>
 
 namespace {
@@ -177,7 +183,7 @@ int attach_child(unsigned long session, unsigned long id, unsigned long domain) 
     if (!result || (domain && result != EAGAIN) || attempt + 1 == FORK_ATTACH_RETRIES)
       return result;
     unsigned long delay = fork_attach_retry_ns;
-    syscall1(SYS_NANOSLEEP, reinterpret_cast<long>(&delay));
+    nanosleep_ns(&delay);
   }
 }
 
@@ -257,11 +263,10 @@ extern "C" int moss_monitor_key(unsigned timeout_ms) {
       errno = error(result);
       return -1;
     }
-    // shortcut: native stdio has no timed readiness wait. Poll at most 100
-    // times/second (10 ms input latency); replace when console poll is wired.
-    const unsigned long poll_ns = 10000000;
-    unsigned long delay = deadline - now < poll_ns ? deadline - now : poll_ns;
-    result = syscall2(SYS_NANOSLEEP, reinterpret_cast<long>(&delay), 0);
+    // Another reader may consume the byte before TRY_GETC. Keep the original deadline.
+    const unsigned long remaining = (deadline - now + 999999) / 1000000;
+    struct pollfd input = {0, POLLIN, 0};
+    result = syscall3(SYS_POLL, reinterpret_cast<long>(&input), 1, remaining > INT_MAX ? INT_MAX : remaining);
     if (result >= 0)
       result = syscall2(SYS_CLOCK_GETTIME, MOSS_CLOCK_MONOTONIC, reinterpret_cast<long>(&now));
     if (result < 0) {
@@ -310,6 +315,20 @@ int Sysdeps<Read>::operator()(int fd, void *buffer, size_t size, ssize_t *read) 
   long result = syscall3(SYS_READ, fd, reinterpret_cast<long>(buffer), size);
   if (result >= 0)
     *read = result;
+  return error(result);
+}
+int Sysdeps<Pread>::operator()(int fd, void *buffer, size_t size, off_t offset, ssize_t *read) {
+  static_assert(SYS_PREAD == 192);
+  long result = syscall6(SYS_PREAD, fd, reinterpret_cast<long>(buffer), size, offset, 0, 0);
+  if (result >= 0)
+    *read = result;
+  return error(result);
+}
+int Sysdeps<Pwrite>::operator()(int fd, const void *buffer, size_t size, off_t offset, ssize_t *written) {
+  static_assert(SYS_PWRITE == 193);
+  long result = syscall6(SYS_PWRITE, fd, reinterpret_cast<long>(buffer), size, offset, 0, 0);
+  if (result >= 0)
+    *written = result;
   return error(result);
 }
 int Sysdeps<Open>::operator()(const char *path, int flags, mode_t mode, int *fd) {
@@ -524,6 +543,100 @@ int Sysdeps<Fcntl>::operator()(int fd, int command, va_list args, int *out) {
 int Sysdeps<Pipe>::operator()(int *fds, int flags) {
   static_assert(sizeof(int) == 4 && O_NONBLOCK == 0x800 && O_CLOEXEC == 0x80000);
   return error(syscall2(SYS_PIPE2, reinterpret_cast<long>(fds), flags));
+}
+int Sysdeps<Poll>::operator()(struct pollfd *fds, nfds_t count, int timeout, int *num_events) {
+  static_assert(SYS_POLL == 108);
+  static_assert(sizeof(pollfd) == sizeof(moss_pollfd) && alignof(pollfd) == alignof(moss_pollfd) &&
+                offsetof(pollfd, fd) == offsetof(moss_pollfd, fd) &&
+                offsetof(pollfd, events) == offsetof(moss_pollfd, events) &&
+                offsetof(pollfd, revents) == offsetof(moss_pollfd, revents));
+  static_assert(POLLIN == MOSS_POLLIN && POLLPRI == MOSS_POLLPRI && POLLOUT == MOSS_POLLOUT &&
+                POLLERR == MOSS_POLLERR && POLLHUP == MOSS_POLLHUP && POLLNVAL == MOSS_POLLNVAL &&
+                POLLRDNORM == MOSS_POLLRDNORM && POLLWRNORM == MOSS_POLLWRNORM);
+  // Ordinary read, write and poll share the kernel descriptor table even in a managed session.
+  long result = syscall3(SYS_POLL, reinterpret_cast<long>(fds), count, timeout);
+  if (result >= 0)
+    *num_events = result;
+  return error(result);
+}
+static int wait_for_events(struct pollfd *fds, nfds_t count, const struct timespec *timeout,
+                           const sigset_t *mask, int flags, int *num_events) {
+  static_assert(SYS_PPOLL == 190 && sizeof(long) == 8);
+  constexpr long ns_per_second = 1000000000;
+  constexpr auto nanoseconds = [](timespec ts) -> long {
+    if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= ns_per_second)
+      return -EINVAL;
+    if (ts.tv_sec > (LONG_MAX - ts.tv_nsec) / ns_per_second)
+      return -EOVERFLOW;
+    return ts.tv_sec * ns_per_second + ts.tv_nsec;
+  };
+  static_assert(nanoseconds({1, 1}) == ns_per_second + 1 && nanoseconds({0, ns_per_second}) == -EINVAL);
+  static_assert(nanoseconds({-1, 0}) == -EINVAL && nanoseconds({0, -1}) == -EINVAL);
+  static_assert(nanoseconds({LONG_MAX / ns_per_second, LONG_MAX % ns_per_second}) == LONG_MAX);
+  static_assert(nanoseconds({LONG_MAX / ns_per_second, LONG_MAX % ns_per_second + 1}) == -EOVERFLOW);
+  const long duration = timeout ? nanoseconds(*timeout) : -1;
+  if (timeout && duration < 0)
+    return error(duration);
+  const unsigned long input = mask ? moss_signal_mask(*mask) : 0;
+  long result = syscall6(SYS_PPOLL, reinterpret_cast<long>(fds), count, duration,
+                         mask ? reinterpret_cast<long>(&input) : 0, flags, 0);
+  if (result >= 0)
+    *num_events = result;
+  return error(result);
+}
+int Sysdeps<Ppoll>::operator()(struct pollfd *fds, nfds_t count, const struct timespec *timeout,
+                               const sigset_t *mask, int *num_events) {
+  return wait_for_events(fds, count, timeout, mask, 0, num_events);
+}
+int Sysdeps<Pselect>::operator()(int num_fds, fd_set *read_set, fd_set *write_set, fd_set *except_set,
+                                 const struct timespec *timeout, const sigset_t *mask, int *num_events) {
+  if (num_fds < 0 || num_fds > FD_SETSIZE)
+    return EINVAL;
+  constexpr int max_fds = 256; // vfs::MAX_FDS bounds descriptors even when fd_set is larger.
+  pollfd fds[max_fds];
+  nfds_t count = 0;
+  for (int fd = 0; fd < num_fds; ++fd) {
+    short events = 0;
+    if (read_set && FD_ISSET(fd, read_set))
+      events |= POLLIN;
+    if (write_set && FD_ISSET(fd, write_set))
+      events |= POLLOUT;
+    if (except_set && FD_ISSET(fd, except_set))
+      events |= POLLPRI;
+    if (!events)
+      continue;
+    if (fd >= max_fds)
+      return EBADF;
+    fds[count++] = {fd, events, 0};
+  }
+
+  int ready_fds;
+  if (int e = wait_for_events(fds, count, timeout, mask, MOSS_PPOLL_SELECT, &ready_fds))
+    return e;
+  // Leave all caller sets intact if any descriptor was invalid.
+  for (nfds_t i = 0; i < count; ++i)
+    if (fds[i].revents & POLLNVAL)
+      return EBADF;
+
+  if (read_set)
+    FD_ZERO(read_set);
+  if (write_set)
+    FD_ZERO(write_set);
+  if (except_set)
+    FD_ZERO(except_set);
+  int bits = 0;
+  for (nfds_t i = 0; i < count; ++i) {
+    const auto events = static_cast<unsigned>(fds[i].events & fds[i].revents);
+    if (events & POLLIN)
+      FD_SET(fds[i].fd, read_set);
+    if (events & POLLOUT)
+      FD_SET(fds[i].fd, write_set);
+    if (events & POLLPRI)
+      FD_SET(fds[i].fd, except_set);
+    bits += std::popcount(events);
+  }
+  *num_events = bits;
+  return 0;
 }
 int Sysdeps<Dup>::operator()(int fd, int flags, int *newfd) {
   if (flags)
@@ -781,6 +894,24 @@ int Sysdeps<Sigaction>::operator()(int signo, const struct sigaction *action, st
   }
   return error(result);
 }
+int Sysdeps<Sigpending>::operator()(sigset_t *set) {
+  if (!set)
+    return EFAULT;
+  long result = syscall0(SYS_SIGPENDING);
+  if (result >= 0)
+    libc_signal_mask(static_cast<unsigned long>(result), *set);
+  return error(result);
+}
+int Sysdeps<Sigsuspend>::operator()(const sigset_t *mask) {
+  if (!mask)
+    return EFAULT;
+  int ready;
+  return sysdep<Ppoll>(nullptr, 0, nullptr, mask, &ready);
+}
+int Sysdeps<Pause>::operator()() {
+  int ready;
+  return sysdep<Ppoll>(nullptr, 0, nullptr, nullptr, &ready);
+}
 int Sysdeps<Sigprocmask>::operator()(int how, const sigset_t *set, sigset_t *previous) {
   unsigned long input = set ? moss_signal_mask(*set) : 0, output = 0;
   long result = syscall3(SYS_SIGPROCMASK, how, set ? reinterpret_cast<long>(&input) : 0,
@@ -951,4 +1082,90 @@ int Sysdeps<TcbSet>::operator()(void *pointer) {
 int Sysdeps<FutexWait>::operator()(int *, int, const timespec *) { return ENOSYS; }
 int Sysdeps<FutexWake>::operator()(int *, bool) { return ENOSYS; }
 int Sysdeps<Isatty>::operator()(int fd) { return error(syscall3(SYS_IOCTL, fd, MOSS_IOCTL_ISATTY, 0)); }
+
+static constexpr termios libc_termios(long mode) {
+  termios attr{};
+  attr.c_iflag = (mode & MOSS_TTY_ICRNL) ? ICRNL : 0;
+  attr.c_cflag = CS8;
+  attr.c_lflag = ((mode & MOSS_TTY_ECHO) ? ECHO : 0) | ((mode & MOSS_TTY_ICANON) ? ICANON : 0);
+  attr.c_cc[VMIN] = 1;
+  attr.c_cc[VEOF] = MOSS_TTY_VEOF;
+  attr.c_cc[VKILL] = MOSS_TTY_VKILL;
+  return attr;
+}
+
+int Sysdeps<Tcgetattr>::operator()(int fd, struct termios *attr) {
+  if (!attr)
+    return EFAULT;
+  long mode = syscall3(SYS_IOCTL, fd, MOSS_IOCTL_GET_MODE, 0);
+  if (mode < 0)
+    return error(mode);
+  if (mode & ~(MOSS_TTY_ECHO | MOSS_TTY_ICANON | MOSS_TTY_ICRNL))
+    return EIO;
+  *attr = libc_termios(mode);
+  return 0;
+}
+
+static constexpr int moss_terminal_command(int action) {
+  switch (action) {
+  case TCSANOW:
+    return MOSS_IOCTL_SET_MODE;
+  case TCSADRAIN:
+    return MOSS_IOCTL_SET_MODE_DRAIN;
+  case TCSAFLUSH:
+    return MOSS_IOCTL_SET_MODE_FLUSH;
+  default:
+    return -EINVAL;
+  }
+}
+
+static_assert(moss_terminal_command(TCSANOW) == MOSS_IOCTL_SET_MODE);
+static_assert(moss_terminal_command(TCSADRAIN) == MOSS_IOCTL_SET_MODE_DRAIN);
+static_assert(moss_terminal_command(TCSAFLUSH) == MOSS_IOCTL_SET_MODE_FLUSH);
+static_assert(moss_terminal_command(-1) == -EINVAL && moss_terminal_command(3) == -EINVAL);
+
+static constexpr int moss_terminal_mode(const termios &attr) {
+  if ((attr.c_iflag & ~ICRNL) || attr.c_oflag || attr.c_cflag != CS8 || (attr.c_lflag & ~(ECHO | ICANON)) ||
+      attr.c_line || attr.c_ibaud || attr.c_obaud)
+    return -EINVAL;
+  constexpr auto supported = libc_termios(0);
+  for (int i = 0; i < NCCS; ++i)
+    if (attr.c_cc[i] != supported.c_cc[i])
+      return -EINVAL;
+  return ((attr.c_lflag & ECHO) ? MOSS_TTY_ECHO : 0) | ((attr.c_lflag & ICANON) ? MOSS_TTY_ICANON : 0) |
+         ((attr.c_iflag & ICRNL) ? MOSS_TTY_ICRNL : 0);
+}
+
+static_assert([] {
+  auto attr = libc_termios(MOSS_TTY_ECHO | MOSS_TTY_ICANON | MOSS_TTY_ICRNL);
+  attr.c_lflag &= ~(ECHO | ICANON);
+  if (moss_terminal_mode(attr) != MOSS_TTY_ICRNL)
+    return false;
+  attr.c_cc[VTIME] = 1;
+  return moss_terminal_mode(attr) == -EINVAL;
+}());
+
+int Sysdeps<Tcsetattr>::operator()(int fd, int action, const struct termios *attr) {
+  if (!attr)
+    return EFAULT;
+  int command = moss_terminal_command(action);
+  if (command < 0)
+    return error(command);
+  int mode = moss_terminal_mode(*attr);
+  if (mode < 0)
+    return error(mode);
+  return error(syscall3(SYS_IOCTL, fd, command, mode));
+}
+
+int Sysdeps<Tcflush>::operator()(int fd, int queue) {
+  if (queue == TCIFLUSH)
+    return error(syscall3(SYS_IOCTL, fd, MOSS_IOCTL_FLUSH_INPUT, 0));
+  if (queue == TCOFLUSH || queue == TCIOFLUSH)
+    return ENOTSUP;
+  return EINVAL;
+}
+
+int Sysdeps<Tcdrain>::operator()(int fd) {
+  return error(syscall3(SYS_IOCTL, fd, MOSS_IOCTL_DRAIN_OUTPUT, 0));
+}
 } // namespace mlibc

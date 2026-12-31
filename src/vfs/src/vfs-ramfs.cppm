@@ -40,7 +40,8 @@ struct SharedView {
   bool writable;
 };
 
-[[nodiscard]] long map_shared(void *fd_table_ptr, long fd, bool write, SharedView &view) noexcept;
+[[nodiscard]] long map_shared(void *fd_table_ptr, long fd, bool write, mm::SharedPages::Revoke &revoke,
+                              SharedView &view) noexcept;
 
 /// The caller holds namespace_lock. Byte zero is the start of the output buffer.
 [[nodiscard]] usize read_locked(const Inode &inode, usize position, OutputBuffer buffer) noexcept;

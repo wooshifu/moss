@@ -8,6 +8,7 @@ set(KERNEL_SOURCES
     src/syscall_table.cpp
     src/control_ipc.cpp
     src/memory_mapping.cpp
+    src/poll.cpp
 )
 
 # Architecture-specific assembly files

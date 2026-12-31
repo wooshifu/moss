@@ -110,6 +110,7 @@ def build_qemu_args(
     dtb: Path | None = None,
     debug_mode: bool = False,
     validation: bool = False,
+    kvm: bool = False,
     extra_args: list[str] | None = None,
 ) -> list[str]:
     """Construct an invocation without inspecting CMake files or modifying images."""
@@ -141,7 +142,7 @@ def build_qemu_args(
         "-m",
         f"{memory_mib}M",
         "-accel",
-        f"tcg,tb-size={TCG_CACHE_MIB}" if validation else "tcg",
+        "kvm" if kvm else (f"tcg,tb-size={TCG_CACHE_MIB}" if validation else "tcg"),
         "-kernel",
         str(image),
         "-no-reboot",

@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -35,8 +36,9 @@ from qemu import (
     resolve_resources,
 )
 from scripts.artifacts import Artifacts
-from scripts.qemu_diagnostics import capture_coverage, capture_failure, qmp_session
-from scripts.qemu_sockets import server_socket
+from scripts.pfa_fixture import checked_reservation
+from scripts.qemu_diagnostics import capture_coverage, capture_failure, qmp_session, read_pmemsave
+from scripts.qemu_sockets import server_socket, socket_directory
 
 CATALOG = {
     "drivers": [
@@ -158,6 +160,7 @@ CATALOG = {
         "map_and_wait_edges",
     ],
     "containers.smp": ["interleaving"],
+    "scheduler.smp": ["competing_take"],
     "vfs.smp": ["shared_references"],
     "interrupts.smp": ["irq_context_retirement"],
     "mm.lifetime": ["held_readers", "hardware_root", "kernel_root"],
@@ -169,6 +172,8 @@ CATALOG = {
         "fork_unmap",
         "active_fork_unmap",
         "cow_oom_retry",
+        "active_cow_oom_retry",
+        "file_shrink",
     ],
     "mm.uaccess": ["copy_unmap", "copy_fork"],
     "mm.tlb_broadcast": [
@@ -385,6 +390,7 @@ CATALOG = {
         "code_service_survival",
         "sched_profile",
         "queued_reply_exit",
+        "received_reply_exit",
     ],
     "users.signals": [
         "basic_handler",
@@ -422,7 +428,10 @@ CATALOG = {
         "console_partial_interrupt",
         "console_restarted",
         "console_multi_reader",
+        "console_eof",
+        "console_kill",
         "group_signal_wait",
+        "adoption",
     ],
     "users.console_irq": ["irq_before_registration"],
     "users.simd_fault": ["isolation"],  # Explicit x86 acceptance; TCG may not deliver #XM.
@@ -476,8 +485,8 @@ CATALOG = {
         )
     },
 }
-# Use elapsed time for virtio block polling and retain flush failure diagnostics.
-CATALOG_VERSION = 119
+# 回绕的管道读在第二段短复制时仍须保留未读后缀。
+CATALOG_VERSION = 139
 FUNCTIONAL = [
     "drivers",
     "storage",
@@ -502,6 +511,7 @@ FUNCTIONAL = [
     "vfs",
     "timers",
     "scheduler",
+    "scheduler.smp",
     "process",
     "users",
     "users.vm",
@@ -536,11 +546,24 @@ BENCHMARK_KINDS = {
     for name in ("fault", "cow", "switch", "wakeup", "timer", "lifecycle", "signal", "pipe")
 }
 SELFTESTS = ["self", "self.fail", "self.panic", "self.timeout"]
-# Five is the midpoint of CTest's ten-cycle application profile: it preserves
-# the full workload while proving liveness before a slow TCG run can consume a
-# whole 30-second no-progress window. Core recovery remains sampled every 100
-# cycles to keep its 1,000/10,000-cycle runs from becoming protocol-bound.
+# BusyBox workflows need frequent evidence of progress within the 30-second
+# watchdog. Core cycles are much cheaper and can sample less often.
 LIFECYCLE_INTERVAL = {"users.lifecycle": 100, "users.applications": 5}
+
+# A None trigger sends input on case start. Other triggers must match an entire serial line.
+CONSOLE_INPUTS = {
+    ("users.signals", "console_partial_interrupt"): ((None, b"kk"),),
+    ("users.signals", "console_restarted"): ((b"MOSS_CONSOLE_RESTART_READY", b"r"),),
+    ("users.signals", "console_eof"): ((b"MOSS_CONSOLE_EOF_READY", b"a\x04\x04b\n\x04"),),
+    ("users.signals", "console_kill"): ((b"MOSS_CONSOLE_KILL_READY", b"\x15bad\x15ok\n\x15"),),
+    ("users.signals", "console_multi_reader"): (
+        (b"MOSS_CONSOLE_FLUSH_READY", b"z"),
+        (b"MOSS_CONSOLE_FLUSH_READY", b"z"),
+        (b"MOSS_CONSOLE_MULTI_READY", b"ab"),
+    ),
+    ("users.console_irq", "irq_before_registration"): ((b"MOSS_CONSOLE_IRQ_READY", b"r"),) * 2,
+}
+
 RESOURCE_FIELDS = (
     "heap_bytes",
     "free_pages",
@@ -635,6 +658,8 @@ class Protocol:
         self.case_started: float | None = None
         self.last_progress: float | None = None
         self.cases: list[dict] = []
+        self.serial_inputs: list[dict[str, str]] = []
+        self.pending_inputs: tuple[tuple[bytes | None, bytes], ...] = ()
         self.checkpoints: list[dict] = []
         self.clock: dict | None = None
         self.calibration: list[dict] = []
@@ -642,6 +667,22 @@ class Protocol:
         self.fatal: str | None = None
         self.end: dict | None = None
         self.failed = False
+
+    def accept_live(self, line: bytes, send: Callable[[bytes], None]) -> None:
+        """Answer console fixtures only on the live transport. Replays use accept()."""
+        previous = self.active
+        self.accept(line)
+        if not self.active:
+            return
+        if previous is None:
+            self.pending_inputs = CONSOLE_INPUTS.get((self.workload, self.active), ())
+        if not self.pending_inputs:
+            return
+        trigger, data = self.pending_inputs[0]
+        if trigger == (None if previous is None else line):
+            send(data)
+            self.pending_inputs = self.pending_inputs[1:]
+            self.serial_inputs.append({"case": self.active, "hex": data.hex()})
 
     def accept(self, line: bytes) -> None:
         if b"@@MOSS " not in line:
@@ -651,7 +692,12 @@ class Protocol:
         record = Record.model_validate(load_json(line[7:])).model_dump()
         if record["workload"] != self.workload or self.end:
             raise ValueError("wrong workload or record after completion")
+        if self.fatal:
+            raise ValueError("protocol record after fatal event")
         event = record["event"]
+        # Only the host assigns not_run. Protocol v1 has no guest skip outcome.
+        if "skipped" in record:
+            integer(record, "skipped", maximum=0)
         if event == "ready":
             if self.ready:
                 raise ValueError("duplicate ready")
@@ -697,6 +743,8 @@ class Protocol:
                 raise ValueError("case completion without matching start")
             count = integer(record, "failed")
             passed = integer(record, "passed")
+            if not count and self.pending_inputs:
+                raise ValueError(f"missing console input for {self.active}")
             if (
                 not count
                 and self.workload in LIFECYCLE_INTERVAL
@@ -792,12 +840,7 @@ class Protocol:
                 raise ValueError("iteration count changed during sampling")
             self.batches.append(record)
         elif event == "fatal":
-            if (
-                not self.active
-                or self.fatal
-                or record.get("case") != self.active
-                or record.get("kind") not in ("panic", "timeout")
-            ):
+            if not self.active or record.get("case") != self.active or record.get("kind") not in ("panic", "timeout"):
                 raise ValueError("invalid fatal evidence")
             self.fatal = record["kind"]
         elif event == "end":
@@ -805,6 +848,10 @@ class Protocol:
                 raise ValueError("incomplete active case")
             if integer(record, "selected") != len(self.expected) or integer(record, "failed", 0, 1) != int(self.failed):
                 raise ValueError("completion accounting mismatch")
+            if (not self.failed or self.expected_outcome == "assertion") and record.get(
+                "reason", "complete"
+            ) != "complete":
+                raise ValueError("invalid completion reason")
             if not self.failed and len(self.cases) != len(self.expected):
                 raise ValueError("missing cases")
             if not self.failed and self.workload.startswith("bench."):
@@ -861,7 +908,10 @@ class Protocol:
         if termination != "protocol_end":
             return "error", "unexpected_process_exit"
         if self.failed:
-            return ("passed", "assertion") if expected == "assertion" else ("failed", "assertion")
+            # 只有首项的预期断言可以通过自测，后续 not_run 必须保持未执行。
+            if expected == "assertion" and len(self.cases) == 1:
+                return "passed", "assertion"
+            return "failed", "assertion"
         return ("passed", "pass") if expected == "pass" else ("failed", "expected_failure_not_observed")
 
 
@@ -978,11 +1028,14 @@ def run_guest(cfg: Artifacts, workload: str, directory: Path, settings: dict, it
             "stability": int(settings.get("stability", False)),
         }.items()
     )
+    if settings.get("pfa_reservation"):
+        bootargs += " moss.pfa_reservation=1"
     args = build_qemu_args(
         cfg,
         smp=settings["cpus"],
         memory_mib=settings["memory_mib"],
         validation=True,
+        kvm=settings.get("kvm", False),
         qemu=settings.get("qemu"),
         machine=settings.get("machine"),
         cpu=settings.get("cpu"),
@@ -1002,10 +1055,17 @@ def run_guest(cfg: Artifacts, workload: str, directory: Path, settings: dict, it
     failure_capture = {"status": "not_needed"}
     coverage_capture = {"status": "not_requested"}
     diagnostic_elapsed = 0.0
-    serial_inputs = []
     console_listener = console = None
     coverage_marker_seen = False
     coverage_wait_deadline = None
+
+    peak_checked = False
+
+    def check_reserved_ram(sample: str) -> None:
+        with qmp_session(sockets / "control.sock", process, time.monotonic() + 5) as command:
+            data = read_pmemsave(command, address, len(seed), directory / f"reserved-{sample}.bin")
+            if data != seed:
+                raise ValueError(f"reserved RAM changed during allocation ({sample})")
 
     def send_serial(data: bytes) -> None:
         if console is not None:
@@ -1016,8 +1076,14 @@ def run_guest(cfg: Artifacts, workload: str, directory: Path, settings: dict, it
 
     try:
         disks = virtio_disks(directory, args) if workload == "storage.virtio" else {}
+        reservation = checked_reservation(cfg.arch, settings["dtb"]) if settings.get("pfa_reservation") else None
+        if reservation:
+            address, seed = reservation
+            path = directory / "reserved-before.bin"
+            path.write_bytes(seed)
+            args += ["-device", f"loader,file={str(path).replace(',', ',,')},addr={address:#x},force-raw=on"]
         # Keep control endpoints private to this guest, including diagnostics.
-        qmp_directory = tempfile.TemporaryDirectory(prefix="moss-qmp-")
+        qmp_directory = socket_directory()
         sockets = Path(qmp_directory.name)
         args += [
             "-qmp",
@@ -1027,11 +1093,10 @@ def run_guest(cfg: Artifacts, workload: str, directory: Path, settings: dict, it
         ]
         if settings.get("host_cpus"):
             args += ["-S"]
-        if (
-            sys.platform == "win32"
-            and (settings.get("stability") or workload in ("users.signals", "users.console_irq"))
-            and "-chardev" in args
-        ):
+        needs_input = (
+            reservation is not None or settings.get("stability") or workload in ("users.signals", "users.console_irq")
+        )
+        if sys.platform == "win32" and needs_input and "-chardev" in args:
             # The Windows stdio backend does not preserve piped serial input.
             # Match the production probe's byte-preserving loopback transport.
             chardev = args.index("-chardev") + 1
@@ -1049,9 +1114,7 @@ def run_guest(cfg: Artifacts, workload: str, directory: Path, settings: dict, it
         ):
             process = subprocess.Popen(
                 args,
-                stdin=subprocess.PIPE
-                if settings.get("stability") or workload in ("users.signals", "users.console_irq")
-                else subprocess.DEVNULL,
+                stdin=subprocess.PIPE if needs_input else subprocess.DEVNULL,
                 stdout=serial_out,
                 stderr=diagnostics,
             )
@@ -1077,41 +1140,20 @@ def run_guest(cfg: Artifacts, workload: str, directory: Path, settings: dict, it
                 while b"\n" in pending:
                     line, pending = pending.split(b"\n", 1)
                     line = line.rstrip(b"\r")
-                    state.accept(line)
+                    state.accept_live(line, send_serial)
+                    if reservation and line == b"MOSS_PFA_RESERVED_PEAK":
+                        if peak_checked or state.active != "exhaustion":
+                            raise ValueError("unexpected reserved RAM peak check")
+                        check_reserved_ram("peak")
+                        send_serial(b"R")
+                        peak_checked = True
                     if line.strip() == b"MOSS_COVERAGE_FINALIZED":
                         coverage_marker_seen = True
-                    if (
-                        workload == "users.signals"
-                        and state.active == "console_partial_interrupt"
-                        and not any(item["case"] == state.active for item in serial_inputs)
-                    ):
-                        # The fixture consumes one byte before forking, then checks
-                        # that a caught signal returns the second as a partial read.
-                        send_serial(b"kk")
-                        serial_inputs.append({"case": state.active, "hex": "6b6b"})
-                    if (
-                        workload == "users.signals"
-                        and state.active == "console_multi_reader"
-                        and line == b"MOSS_CONSOLE_MULTI_READY"
-                    ):
-                        send_serial(b"ab")
-                        serial_inputs.append({"case": state.active, "hex": "6162"})
-                    if (
-                        workload == "users.signals"
-                        and state.active == "console_restarted"
-                        and line == b"MOSS_CONSOLE_RESTART_READY"
-                    ):
-                        send_serial(b"r")
-                        serial_inputs.append({"case": state.active, "hex": "72"})
-                    if (
-                        workload == "users.console_irq"
-                        and state.active == "irq_before_registration"
-                        and line == b"MOSS_CONSOLE_IRQ_READY"
-                    ):
-                        send_serial(b"r")
-                        serial_inputs.append({"case": state.active, "hex": "72"})
                 if len(pending) > 65536:
                     raise ValueError("unbounded partial serial line")
+                if settings.get("cancelled"):
+                    reason = "cancelled"
+                    break
                 if state.end:
                     termination = "protocol_end"
                     if not cfg.build.get("coverage") or coverage_marker_seen:
@@ -1154,6 +1196,10 @@ def run_guest(cfg: Artifacts, workload: str, directory: Path, settings: dict, it
                 if coverage_wait_deadline is not None and now >= coverage_wait_deadline:
                     break
                 time.sleep(0.02)
+            if reservation and termination == "protocol_end" and not state.failed:
+                if not peak_checked:
+                    raise ValueError("missing reserved RAM peak check")
+                check_reserved_ram("after")
     except (OSError, ValueError) as error:
         reason = f"infrastructure: {error}"
     except KeyboardInterrupt:
@@ -1272,7 +1318,7 @@ def run_guest(cfg: Artifacts, workload: str, directory: Path, settings: dict, it
         "case_timeout_kind": "no_progress" if progress_deadline else "total",
         "guest_timeout_seconds": guest_timeout,
         "stability_release_seconds": stability_release_seconds,
-        "serial_inputs": serial_inputs,
+        "serial_inputs": state.serial_inputs,
         "qemu_args": args,
         "serial_log": str(serial_path),
         "qemu_log": str(error_path),
@@ -1439,9 +1485,6 @@ def comparison(before: dict, after: dict) -> list[dict]:
 
 
 def write_reports(report: dict, output: Path) -> None:
-    temporary = output / "results.json.tmp"
-    temporary.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
-    temporary.replace(output / "results.json")
     root = ET.Element("testsuites")
     for guest in report["guests"]:
         suite = ET.SubElement(root, "testsuite", name=guest["workload"])
@@ -1460,7 +1503,25 @@ def write_reports(report: dict, output: Path) -> None:
         for case in CATALOG[name]:
             node = ET.SubElement(suite, "testcase", name=case, classname=name)
             ET.SubElement(node, "skipped", message="guest not run")
-    ET.ElementTree(root).write(output / "junit.xml", encoding="utf-8", xml_declaration=True)
+    # Publish the canonical JSON last, restoring the previous JUnit view if that fails.
+    junit = output / "junit.xml"
+    with tempfile.TemporaryDirectory(dir=output) as staging:
+        results = Path(staging) / "results.json"
+        xml = Path(staging) / "junit.xml"
+        previous = Path(staging) / "previous.xml"
+        results.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+        ET.ElementTree(root).write(xml, encoding="utf-8", xml_declaration=True)
+        if junit.is_file():
+            shutil.copyfile(junit, previous)
+        xml.replace(junit)
+        try:
+            results.replace(output / "results.json")
+        except OSError:
+            if previous.exists():
+                previous.replace(junit)
+            else:
+                junit.unlink()
+            raise
 
 
 app = typer.Typer()
@@ -1478,6 +1539,10 @@ def run(
     machine: str | None = None,
     cpu: str | None = None,
     qemu: str | None = None,
+    kvm: Annotated[bool, typer.Option("--kvm", help="Require KVM acceleration on a compatible host.")] = False,
+    pfa_reservation: Annotated[
+        bool, typer.Option("--pfa-reservation", help="Check the unaligned_reserved RAM fixture.")
+    ] = False,
     dtb: Path | None = None,
     output: Annotated[Path | None, typer.Option()] = None,
     workload: Annotated[list[str] | None, typer.Option()] = None,
@@ -1541,10 +1606,16 @@ def run(
         raise typer.BadParameter("mm.uaccess requires at least 2 CPUs; select single-worker workloads for 1 CPU")
     if "mm.tlb_broadcast" in selected and cpus < 2:
         raise typer.BadParameter("mm.tlb_broadcast requires at least 2 CPUs")
-    if "scheduler" in selected and cpus < 2:
-        raise typer.BadParameter("scheduler migration probe requires at least 2 CPUs")
+    if cpus < 2 and ("scheduler" in selected or "scheduler.smp" in selected):
+        raise typer.BadParameter("scheduler validation requires at least 2 CPUs")
+    if cpus < 2:
+        for name in ("users", "users.ipc", "users.console_irq"):
+            if name in selected:
+                raise typer.BadParameter(f"{name} requires at least 2 CPUs")
     if "users.timers" in selected and cpus < 3:
         raise typer.BadParameter("users.timers cancellation probe requires at least 3 CPUs")
+    if "users.signals" in selected and cpus < 3:
+        raise typer.BadParameter("users.signals console_multi_reader requires at least 3 CPUs")
     if any(
         not math.isfinite(value) or value <= 0
         for value in (startup_timeout, case_timeout, guest_timeout)
@@ -1554,6 +1625,10 @@ def run(
     cfg = Artifacts.load(manifest)
     if workload is None and not (benchmark or selftest or stability):
         selected = functional_workloads(cfg.arch, machine)
+    if pfa_reservation and (
+        selected != ["pfa"] or cfg.arch not in ("ARM64", "RISCV64") or machine not in (None, "virt") or not dtb
+    ):
+        raise typer.BadParameter("--pfa-reservation requires the ARM64 or RV64 virt pfa suite and its fixture DTB")
     if "storage.virtio" in selected and not supports_virtio_disks(cfg.arch, machine):
         raise typer.BadParameter("storage.virtio requires an ARM64 or RISCV64 virt machine")
     if "irqchip" in selected and cfg.arch != "ARM64":
@@ -1604,6 +1679,8 @@ def run(
         guest_timeout=guest_timeout,
         stability=stability,
     )
+    if pfa_reservation:
+        settings["pfa_reservation"] = True
     governors = {}
     for host_cpu in host_cpu_ids or ():
         governor = Path(f"/sys/devices/system/cpu/cpu{host_cpu}/cpufreq/scaling_governor")
@@ -1618,8 +1695,8 @@ def run(
             "cpu_governors": governors,
         },
         "settings": settings,
-        "accelerator": "tcg",
-        "tcg_cache_mib": TCG_CACHE_MIB,
+        "accelerator": "kvm" if kvm else "tcg",
+        "tcg_cache_mib": None if kvm else TCG_CACHE_MIB,
         "clock_policy": 1,
         "fixture_sha256": sha256(cfg.require("validation_initramfs")),
         "dtb_sha256": sha256(dtb) if dtb else None,
@@ -1641,38 +1718,50 @@ def run(
         if cfg.files.get("validation_debug_symbols") is not None
         else None,
     }
-    write_reports(report, output)
-    previous_handler = signal.getsignal(signal.SIGTERM)
+    execution = dict(settings, qemu=qemu, machine=machine, cpu=cpu, dtb=dtb, gdb=gdb, kvm=kvm, cancelled=False)
 
-    def cancelled(_signum: int, _frame: Any) -> None:
-        raise KeyboardInterrupt
+    def request_cancel(_signum: int, _frame: Any) -> None:
+        # Raising here can interrupt child ownership, reaping or report publication.
+        execution["cancelled"] = True
 
-    signal.signal(signal.SIGTERM, cancelled)
+    previous_term = signal.signal(signal.SIGTERM, request_cancel)
+    previous_int = signal.signal(signal.SIGINT, request_cancel)
     try:
-        for name in selected:
-            count = iterations
-            if prior and not count:
-                old = next((g for g in prior["guests"] if g["workload"] == name and g.get("measurement")), None)
-                if old and saved_measurement(prior, old) is not None:
-                    count = old["batches"][0]["operations"]
-            execution = dict(settings, qemu=qemu, machine=machine, cpu=cpu, dtb=dtb, gdb=gdb)
-            result = run_guest(cfg, name, output / name, execution, count)
-            report["guests"].append(result)
+        try:
             write_reports(report, output)
-            typer.echo(f"{name}: {result['status']} ({result['observed']})")
-            if result["observed"] == "cancelled":
-                break
-    except KeyboardInterrupt:
-        report["cancelled"] = True
-    finally:
-        signal.signal(signal.SIGTERM, previous_handler)
+            for name in selected:
+                if execution["cancelled"]:
+                    break
+                count = iterations
+                if prior and not count:
+                    old = next((g for g in prior["guests"] if g["workload"] == name and g.get("measurement")), None)
+                    if old and saved_measurement(prior, old) is not None:
+                        count = old["batches"][0]["operations"]
+                result = run_guest(cfg, name, output / name, execution, count)
+                report["guests"].append(result)
+                write_reports(report, output)
+                typer.echo(f"{name}: {result['status']} ({result['observed']})")
+                if result["observed"] == "cancelled":
+                    execution["cancelled"] = True
+        except KeyboardInterrupt:
+            execution["cancelled"] = True
+        # Never retry a failed checkpoint as a finalized run.
         report["finalized"] = True
         report["not_run"] = selected[len(report["guests"]) :]
         if prior:
             report["comparison"] = comparison(prior, report)
-        write_reports(report, output)
+        if not execution["cancelled"]:
+            write_reports(report, output)
+        # A first signal during the final write requires one more publication.
+        if execution["cancelled"]:
+            report["cancelled"] = True
+            write_reports(report, output)
+    finally:
+        signal.signal(signal.SIGINT, previous_int)
+        signal.signal(signal.SIGTERM, previous_term)
     typer.echo(str(output / "results.json"))
-    raise typer.Exit(int(bool(report["not_run"]) or any(item["status"] != "passed" for item in report["guests"])))
+    guest_failed = any(item["status"] != "passed" for item in report["guests"])
+    raise typer.Exit(int(execution["cancelled"] or bool(report["not_run"]) or guest_failed))
 
 
 if __name__ == "__main__":

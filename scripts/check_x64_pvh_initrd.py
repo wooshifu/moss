@@ -10,7 +10,6 @@ import socket
 import struct
 import subprocess
 import sys
-import tempfile
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -22,7 +21,7 @@ if __package__ in (None, ""):
 from qemu import build_qemu_args, resolve_qemu
 from scripts.artifacts import Artifacts
 from scripts.gen_initramfs import make_cpio_entry, make_cpio_trailer
-from scripts.qemu_sockets import connect_socket, server_socket
+from scripts.qemu_sockets import connect_socket, server_socket, socket_directory
 
 # One MiB is large enough to move QEMU's page-aligned module interval while
 # remaining negligible beside the minimum supported 256-MiB guest RAM.
@@ -189,13 +188,26 @@ def mutate_pvh_boot_info(
         (module_list,) = struct.unpack_from("<Q", start, PVH_MODULE_LIST_OFFSET)
         if magic != PVH_MAGIC:
             raise RuntimeError("QEMU did not provide PVH start info")
-        if mutation == "oversized-memory-map":
+        if mutation in ("empty-memory-map", "oversized-memory-map"):
             count_address = start_info + PVH_MEMORY_COUNT_OFFSET
-            invalid_count = PVH_MAX_MEMORY_ENTRIES + 1
+            invalid_count = 0 if mutation == "empty-memory-map" else PVH_MAX_MEMORY_ENTRIES + 1
             replacement = struct.pack("<I", invalid_count)
             if remote.command(f"M{count_address:x},{len(replacement):x}:{replacement.hex()}") != b"OK":
-                raise RuntimeError("QEMU rejected the oversized-memory-map mutation")
+                raise RuntimeError(f"QEMU rejected the {mutation} mutation")
             details = {"memory_map_entries": invalid_count}
+        elif mutation in ("null-memory-map", "memory-map-cross-limit"):
+            original_map, count = struct.unpack_from("<QI", start, PVH_MEMORY_MAP_OFFSET)
+            if not original_map or not 1 < count <= PVH_MAX_MEMORY_ENTRIES:
+                raise RuntimeError("QEMU did not provide a multi-entry PVH memory map")
+            map_address = 0
+            if mutation == "memory-map-cross-limit":
+                # Keep the count intact and put only the last entry's two u32 fields beyond 4 GiB.
+                map_address = PVH_BOOT_ADDRESS_LIMIT - count * PVH_MEMORY_ENTRY_BYTES + 8
+            pointer_address = start_info + PVH_MEMORY_MAP_OFFSET
+            replacement = struct.pack("<Q", map_address)
+            if remote.command(f"M{pointer_address:x},{len(replacement):x}:{replacement.hex()}") != b"OK":
+                raise RuntimeError(f"QEMU rejected the {mutation} mutation")
+            details = {"memory_map_address": map_address, "memory_map_entries": count}
         elif mutation == "invalid-module":
             if not module_count or not module_list:
                 raise RuntimeError("QEMU did not provide the expected PVH module descriptor")
@@ -219,6 +231,7 @@ def mutate_pvh_boot_info(
             "ram-overlap",
             "entry-reserved",
             "ram-above-limit",
+            "ram-cross-limit",
         ):
             map_address, count = struct.unpack_from("<QI", start, PVH_MEMORY_MAP_OFFSET)
             if not map_address or not 1 < count <= PVH_MAX_MEMORY_ENTRIES:
@@ -305,13 +318,15 @@ def mutate_pvh_boot_info(
                         raise RuntimeError("Expected a multi-page PVH module below 4 GiB")
                     size = PVH_BOOT_ADDRESS_LIMIT + X64_PAGE_BYTES - base
                     details.update(reserved_base=base, reserved_size=size)
-            elif mutation == "ram-above-limit":
-                base, size = PVH_BOOT_ADDRESS_LIMIT, 1
+            elif mutation in ("ram-above-limit", "ram-cross-limit"):
+                # Both end one byte beyond 4 GiB; only the second starts inside the identity map.
+                below_limit = X64_PAGE_BYTES if mutation == "ram-cross-limit" else 0
+                base, size = PVH_BOOT_ADDRESS_LIMIT - below_limit, below_limit + 1
                 details = {"ram_base": base, "ram_size": size, "replaced_entry": reserved}
             else:
                 base, size, _, _ = entries[reserved]
                 details = {"reserved_entry": reserved, "reserved_bits": 1}
-            replacement_type = PVH_RAM_TYPE if mutation in ("ram-overlap", "ram-above-limit") else reserved_kind
+            replacement_type = PVH_RAM_TYPE if mutation.startswith("ram-") else reserved_kind
             replacement_reserved = 1 if mutation == "entry-reserved" else 0
             replacement = struct.pack("<QQII", base, size, replacement_type, replacement_reserved)
             if remote.command(f"M{entry_address:x},{len(replacement):x}:{replacement.hex()}") != b"OK":
@@ -498,12 +513,29 @@ def main() -> int:
             "ram-overlap",
         ),
         (
+            "empty-memory-map",
+            base,
+            BASE_MEMORY_MIB,
+            b"BOOT ERROR: invalid PVH start info",
+            False,
+            "empty-memory-map",
+        ),
+        (
             "oversized-memory-map",
             base,
             BASE_MEMORY_MIB,
             b"BOOT ERROR: invalid PVH start info",
             False,
             "oversized-memory-map",
+        ),
+        ("null-memory-map", base, BASE_MEMORY_MIB, b"BOOT ERROR: invalid PVH memory map", False, "null-memory-map"),
+        (
+            "memory-map-cross-limit",
+            base,
+            BASE_MEMORY_MIB,
+            b"BOOT ERROR: invalid PVH memory map",
+            False,
+            "memory-map-cross-limit",
         ),
         (
             "entry-reserved",
@@ -521,12 +553,20 @@ def main() -> int:
             False,
             "ram-above-limit",
         ),
+        (
+            "ram-cross-limit",
+            base,
+            BASE_MEMORY_MIB,
+            b"BOOT ERROR: invalid PVH RAM range",
+            False,
+            "ram-cross-limit",
+        ),
         ("invalid-archive", invalid, BASE_MEMORY_MIB, b"Error: Invalid initramfs archive", False, None),
         ("missing-init", no_init, BASE_MEMORY_MIB, b"Error: Required init executable is missing", False, None),
     )
     results: dict[str, dict[str, Any]] = {}
-    # AF_UNIX paths are bounded independently of the report output location.
-    with tempfile.TemporaryDirectory(prefix="moss-pvh-gdb-") as socket_dir:
+    longest_name = max((name for name, *_, mutation in scenarios if mutation), key=len)
+    with socket_directory(f"{longest_name}.sock") as socket_dir:
         for name, initrd, memory_mib, expected, positive, mutation in scenarios:
             result = run_case(
                 cfg,

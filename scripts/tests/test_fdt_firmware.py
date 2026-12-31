@@ -10,7 +10,27 @@ from pathlib import Path
 
 import pytest
 
+from scripts import check_pfa_firmware as firmware
+from scripts import pfa_fixture
+
 ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.mark.parametrize("arch,base", [("ARM64", 0x44000025), ("RISCV64", 0x84000025)])
+def test_unaligned_reservation_matches_fixture(tmp_path, monkeypatch, arch, base):
+    dtb = tmp_path / "fixture.dtb"
+    cells = f"0 {base:x} 0 2001"
+
+    def read_property(*args):
+        assert args == ("fdtget", "-t", "x", str(dtb), f"/reserved-memory/test2@{base:x}", "reg")
+        return cells
+
+    monkeypatch.setattr(pfa_fixture, "command", read_property)
+    address, data = pfa_fixture.checked_reservation(arch, dtb)
+    assert address == base and len(data) == 8193 and data[0] and data[-1]
+    cells = f"0 {base:x} 0 2000"
+    with pytest.raises(ValueError, match="unexpected test reservation"):
+        pfa_fixture.checked_reservation(arch, dtb)
 
 
 def without_modules(source):
@@ -78,6 +98,7 @@ int main(int argc, char **argv) {
     window(host.firmware_mailbox);
     std::printf("}");
   }
+  std::printf(",\"timebase_frequency\":%llu", static_cast<unsigned long long>(p.timebase_frequency));
   std::printf(",\"virtio_mmio\":[");
   for (unsigned i = 0; i < p.virtio_mmio_count; ++i) {
     if (i) std::printf(",");
@@ -364,6 +385,56 @@ def test_virtio_mmio_requires_valid_ram_map(parser_binary, tmp_path):
     assert not info["memory_valid"] and info["virtio_mmio"] == []
 
 
+@pytest.mark.parametrize(("case", "expected"), [("timebase_missing", "missing"), ("timebase_zero", "0 0 0 0")])
+def test_rv64_timebase_firmware(parser_binary, tmp_path, case, expected):
+    if not shutil.which("fdtget") or not shutil.which("fdtput"):
+        pytest.skip("fdtget and fdtput are required for the RV64 firmware fixtures")
+    tree = compile_tree(
+        tmp_path,
+        """/dts-v1/;
+/ {
+  #address-cells = <1>; #size-cells = <1>;
+  memory@80000000 { device_type = "memory"; reg = <0x80000000 0x10000000>; };
+  cpus { #address-cells = <1>; #size-cells = <0>; timebase-frequency = <24000000>;
+    cpu@0 { device_type = "cpu"; reg = <0>;
+      intc: interrupt-controller { interrupt-controller; #interrupt-cells = <1>; };
+    };
+  };
+  plic@c000000 { compatible = "sifive,plic-1.0.0"; reg = <0xc000000 0x400000>;
+    interrupts-extended = <&intc 9>;
+  };
+};""",
+    )
+    info = parse_tree(parser_binary, tree)
+    assert info["memory_valid"] and info["intc_valid"] and info["timebase_frequency"] == 24_000_000
+    firmware.invalidate_timebase(tree, case)
+    assert firmware.command("fdtget", "-t", "bx", "-d", "missing", str(tree), "/cpus", "timebase-frequency") == expected
+    assert parse_tree(parser_binary, tree) == {**info, "timebase_frequency": 0}
+
+
+@pytest.mark.parametrize("case", ["timebase_missing", "timebase_zero"])
+def test_rv64_timebase_kernel_rejection(case):
+    serial = "OpenSBI v1.8.1\r\nError: Hardware init failed\r\n\r\n=== RISC-V 64 PANIC ===\r\n"
+    assert firmware.timebase_rejection(case, serial) == "kernel rejected the timebase"
+    assert firmware.timebase_rejection(case, "Error: Hardware init failed unexpectedly") is None
+    assert firmware.timebase_rejection(case, "startup_timeout") is None
+    assert firmware.timebase_rejection(case, "Error: Memory management setup failed") is None
+
+
+def test_only_missing_timebase_allows_opensbi_timer_failure():
+    serial = (
+        "\r\nOpenSBI v1.8.1\r\n\r\n"
+        "fdt_driver_init_by_offset: clint@2000000 (sifive,clint0) init failed: -1006\r\n"
+        "init_coldboot: timer init failed (error -1006)\r\n"
+    )
+    outcome = firmware.timebase_rejection("timebase_missing", serial)
+    assert outcome == "OpenSBI timer init failed (-1006) before kernel entry"
+    assert firmware.timebase_rejection("timebase_zero", serial) is None
+    assert firmware.timebase_rejection("timebase_missing", serial.replace("-1006", "-1005")) is None
+    assert firmware.timebase_rejection("timebase_missing", serial.replace("clint@2000000", "other")) is None
+    assert firmware.timebase_rejection("timebase_missing", serial + "=== RISC-V 64 PANIC ===\n") is None
+
+
 @pytest.mark.parametrize("timer", ["arm,armv7-timer", "arm,armv8-timer"])
 @pytest.mark.parametrize(
     ("pool", "memory_valid"),
@@ -407,6 +478,7 @@ def test_real_binding_timer_uart_and_memory(parser_binary, tmp_path, timer, pool
     # BCM local source 3 maps to HAL IRQ 19; ARMCTRL bank 2 source 25 maps to IRQ 89.
     assert parse_tree(parser_binary, tree) == {
         "memory_valid": memory_valid,
+        "timebase_frequency": 0,
         "timer": 19,
         "uart": 89,
         "intc_valid": True,
