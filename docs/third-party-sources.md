@@ -188,10 +188,10 @@ while the public sleep adapter keeps its writable remainder. The
 checks both native sleep arguments.
 
 ARM64, x64 and RV64 use static mlibc. The [BusyBox configuration](../third_party/busybox/moss.config) and
-[CMake source list](../third_party/busybox/moss-sources.cmake) select 35 BusyBox applets including both shell names
+[CMake source list](../third_party/busybox/moss-sources.cmake) select 36 BusyBox applets including both shell names
 (`ash` and `sh`), `basename`, `cat`, `chgrp`, `chmod`, `chown`, `cmp`, `cp`, `cut`, `date`, `dirname`, `find`, `free`,
-`grep`, `head`, `kill`, `ln`, `ls`, `mkdir`, `mv`, `nproc`, `ps`, `readlink`, `rm`, `rmdir`, `sleep`, `sort`, `tee`,
-`top`, `touch`, `tr`, `uname`, `uniq` and `wc`. `ls -l` shows timestamps and link targets.
+`grep`, `head`, `kill`, `ln`, `ls`, `mkdir`, `mv`, `nproc`, `ps`, `readlink`, `rm`, `rmdir`, `sleep`, `sort`, `sync`,
+`tee`, `top`, `touch`, `tr`, `uname`, `uniq` and `wc`. `ls -l` shows timestamps and link targets.
 Ash supplies `echo`, `printf` and `test` as builtins. `find` supports name, path, type and size filters, depth
 bounds, Boolean expressions and NUL-delimited output. Time filters, execution, deletion and the `sed` applet
 are disabled. Verbose command help is uncompressed.

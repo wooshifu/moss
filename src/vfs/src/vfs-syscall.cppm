@@ -67,6 +67,9 @@ long do_utimens(void *fd_table_ptr, const char *path, const u64 *times, AccessId
                 bool follow = true) noexcept;
 long do_futimens(void *fd_table_ptr, long fd, const u64 *times, AccessIdentity identity) noexcept;
 
+/// Volatile files have nothing to write back (ADR-0077); pipes and devices reject the request.
+long do_fsync(void *fd_table_ptr, long fd) noexcept;
+
 /// Symbolic and hard links (ADR-0076). readlink copies the target without a terminator into a
 /// MAX_PATH_LEN buffer and returns its length.
 long do_symlink(const char *target, const char *path, AccessIdentity identity, void *fd_table_ptr) noexcept;

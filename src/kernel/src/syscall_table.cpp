@@ -3054,6 +3054,16 @@ long sys_ftruncate(long fd, long length, long /*unused*/, long /*unused*/, long 
 }
 
 // Mode arguments carry a 32-bit mode_t; only permission and set-ID bits are kept (ADR-0074).
+// ramfs and devfs keep no durable copy; fsync and fdatasync only validate the descriptor (ADR-0077).
+long sys_fsync(long fd, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/) noexcept {
+  return vfs::syscall::do_fsync(get_current_fd_table(), fd);
+}
+
+long sys_sync(long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/,
+              long /*unused*/) noexcept {
+  return 0;
+}
+
 long sys_chmod(long path_addr, long mode, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/) noexcept {
   if (mode < 0 || mode > 0xFFFFFFFFL) {
     return -errc::EINVAL;
@@ -4281,9 +4291,9 @@ const SyscallDescriptor SYSCALL_TABLE[static_cast<int>(SyscallNumber::MAX_SYSCAL
     {"rename", handlers::sys_rename, 2, true, "重命名文件"},
     {"truncate", handlers::sys_truncate, 2, true, "Resize a file by path"},
     {"ftruncate", handlers::sys_ftruncate, 2, true, "Resize an open file"},
-    {"fsync", handlers::sys_not_implemented, 1, false, "同步文件"},
-    {"fdatasync", handlers::sys_not_implemented, 1, false, "同步文件数据"},
-    {"sync", handlers::sys_not_implemented, 0, false, "同步所有文件"},
+    {"fsync", handlers::sys_fsync, 1, true, "Flush a file's data and metadata"},
+    {"fdatasync", handlers::sys_fsync, 1, true, "Flush a file's data"},
+    {"sync", handlers::sys_sync, 0, true, "Flush all filesystems"},
     {"mount", handlers::sys_not_implemented, 5, false, "挂载文件系统"},
 
     // === 内存管理 (60-79) ===
@@ -4295,7 +4305,7 @@ const SyscallDescriptor SYSCALL_TABLE[static_cast<int>(SyscallNumber::MAX_SYSCAL
     {"mlockall", handlers::sys_not_implemented, 1, false, "锁定所有内存页"},
     {"munlockall", handlers::sys_not_implemented, 0, false, "解锁所有内存页"},
     {"madvise", handlers::sys_madvise, 3, true, "Discard private anonymous pages"},
-    {"msync", handlers::sys_not_implemented, 3, false, "同步内存映射"},
+    {"msync", handlers::sys_msync, 3, true, "Flush a file mapping"},
     {"brk", handlers::sys_brk, 1, true, "设置数据段大小"},
     {"sbrk", handlers::sys_not_implemented, 1, false, "调整数据段大小"},
     {"mremap", handlers::sys_not_implemented, 5, false, "重新映射内存"},

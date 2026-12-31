@@ -1957,6 +1957,27 @@ static int monitor_state(pid_t pid, unsigned int state) {
   return 0;
 }
 
+// Three demand pages distinguish resident memory from reserved VMAs and
+// eager stack accounting. Unmap must remove exactly those mapped leaves.
+static __attribute__((noinline)) int resident_tracks_pages(long domain) {
+  struct moss_domain_info before = {0}, after = {0}, released = {0};
+  const size_t page_size = (size_t)sysconf(_SC_PAGESIZE);
+  const size_t sample_size = 3 * page_size;
+  volatile unsigned char *pages = mmap(NULL, sample_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (pages == MAP_FAILED) {
+    return 0;
+  }
+  int valid = syscall3(SYS_DOMAIN_INFO, domain, (long)&before, sizeof(before)) == 0;
+  for (size_t offset = 0; offset < sample_size; offset += page_size) {
+    pages[offset] = 1;
+  }
+  valid &= syscall3(SYS_DOMAIN_INFO, domain, (long)&after, sizeof(after)) == 0 &&
+           after.resident_bytes >= before.resident_bytes + sample_size;
+  return munmap((void *)pages, sample_size) == 0 &&
+         syscall3(SYS_DOMAIN_INFO, domain, (long)&released, sizeof(released)) == 0 && valid &&
+         released.resident_bytes == after.resident_bytes - sample_size;
+}
+
 static int monitor_probe(void) {
   struct moss_system_info system;
   struct moss_domain_info before = {0}, after = {0};
@@ -1986,24 +2007,10 @@ static int monitor_probe(void) {
   }
   valid &= syscall3(SYS_DOMAIN_INFO, domain, (long)&after, sizeof(after)) == 0 &&
            after.cpu_time_ns > before.cpu_time_ns && after.sampled_ns >= before.sampled_ns;
-  // Three demand pages distinguish resident memory from reserved VMAs and
-  // eager stack accounting. Unmap must remove exactly those mapped leaves.
-  const size_t page_size = (size_t)sysconf(_SC_PAGESIZE);
-  const size_t sample_size = 3 * page_size;
-  volatile unsigned char *pages = mmap(NULL, sample_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (pages == MAP_FAILED) {
-    valid = 0;
-  } else {
-    valid &= syscall3(SYS_DOMAIN_INFO, domain, (long)&before, sizeof(before)) == 0;
-    for (size_t offset = 0; offset < sample_size; offset += page_size) {
-      pages[offset] = 1;
-    }
-    valid &= syscall3(SYS_DOMAIN_INFO, domain, (long)&after, sizeof(after)) == 0 &&
-             after.resident_bytes >= before.resident_bytes + sample_size;
-    valid &= munmap((void *)pages, sample_size) == 0 &&
-             syscall3(SYS_DOMAIN_INFO, domain, (long)&before, sizeof(before)) == 0 &&
-             before.resident_bytes == after.resident_bytes - sample_size;
-  }
+  // The first pass faults in this image's code and stack for the sequence. Only the second,
+  // identical pass is measured; see src/userspace/LESSONS.md on warming measured paths.
+  (void)resident_tracks_pages(domain);
+  valid &= resident_tracks_pages(domain);
   // Reading a key must validate the descriptor and reject payloads before
   // consuming console input; the runner sends the actual q only in top.
   valid &= syscall3(SYS_IOCTL, -1, MOSS_IOCTL_TRY_GETC, 0) == -EBADF &&

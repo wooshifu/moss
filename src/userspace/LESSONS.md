@@ -69,6 +69,12 @@ new kernel. A non-inlined helper now unmaps an untouched page first and then mea
 release. The three-frame requirement is unchanged. Run the command above with
 `--workload users.libc`.
 
+On the same date the ARM64 Debug production boot failed `moss-process.elf monitor-probe` twice
+after new mlibc sysdeps shifted the static image. Adding two diagnostic `printf` calls made it pass,
+with exactly three pages released. The resident-memory check now repeats the same non-inlined
+sequence and measures only the second pass. Run `uv run scripts/check_production_boot.py
+--manifest build/arm64-debug/moss-artifacts.json`.
+
 ## Declare non-returning syscall wrappers at the call site
 
 2026-12-30, Clang 24. The child path in [vm_fork_inheritance](validation/vm.c) ends in

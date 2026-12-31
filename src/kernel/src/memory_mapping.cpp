@@ -279,4 +279,19 @@ long sys_madvise(long addr, long length, long advice, long /*unused*/, long /*un
                         [](auto &as, VirtAddr start, VirtAddr end) { return as.discard_range(start, end); });
 }
 
+// Shared ramfs mappings use the file's own frames, so there is nothing to write back (ADR-0077).
+long sys_msync(long addr, long length, long flags, long /*unused*/, long /*unused*/, long /*unused*/) noexcept {
+  constexpr long MS_ASYNC = 1, MS_INVALIDATE = 2, MS_SYNC = 4;
+  if ((flags & ~(MS_ASYNC | MS_INVALIDATE | MS_SYNC)) || (flags & (MS_ASYNC | MS_SYNC)) == (MS_ASYNC | MS_SYNC) ||
+      (static_cast<usize>(addr) & (PAGE_SIZE - 1))) {
+    return -errc::EINVAL;
+  }
+  if (length == 0) {
+    return 0;
+  }
+  return change_mapping(addr, length, [](auto &as, VirtAddr start, VirtAddr end) {
+    return as.allows_user_access(start, end - start, 0) ? VoidResult{} : VoidResult{ErrorCode::NotFound};
+  });
+}
+
 } // namespace moss::kernel::syscall::handlers

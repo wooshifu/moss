@@ -293,7 +293,7 @@ CATALOG = {
     ],
     "users.lifecycle": ["core_paths_recovery"],
     "users.applications": ["core_application_recovery"],
-    "users.libc": ["static_runtime", "filesystem_permissions", "file_modes", "file_times", "links"],
+    "users.libc": ["static_runtime", "filesystem_permissions", "file_modes", "file_times", "links", "flush_calls"],
     "users.sysinfo": ["snapshot", "affinity", "memory", "commands"],
     "users.exec": [
         "rejects_invalid_entry",
@@ -356,6 +356,7 @@ CATALOG = {
         "chmod_chown",
         "touch_date",
         "ln_readlink",
+        "sync",
     ],
     "users.timers": [
         "relative_sleep",
@@ -488,8 +489,8 @@ CATALOG = {
         )
     },
 }
-# Symbolic and hard links gained users.libc and users.busybox cases.
-CATALOG_VERSION = 143
+# File flushes on volatile files gained users.libc and users.busybox cases.
+CATALOG_VERSION = 144
 FUNCTIONAL = [
     "drivers",
     "storage",

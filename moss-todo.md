@@ -4600,6 +4600,36 @@ links. `fchmodat` with `AT_SYMLINK_NOFOLLOW` still returns `ENOTSUP`. Dirfd-rela
 than `AT_FDCWD` remain unsupported. Pi runs remain open. The reports are in `moss-links171.tar.zst`
 (SHA-256 prefix `45b9466f4ac9`).
 
+### 3.172 Flushes on volatile files (2026-12-31)
+
+[ADR-0077](docs/adr/0077-complete-flushes-on-volatile-files.md) replaces the `ENOSYS` handlers for
+`fsync`, `fdatasync`, `sync` and `msync`. ramfs has nothing to write back. Pipes and character devices
+reject `fsync` with `EINVAL`, and `msync` validates its flags, alignment and mapping. BusyBox gained
+`sync`. Catalog 144 adds `users.libc/flush_calls` and `users.busybox/sync`.
+
+On top of `ae827cee`, the default selections passed 407 ARM64 Debug and 402 x64 Debug cases.
+RV64 Debug passed 400 cases. Its `users.busybox` guest reached the 60-second guest deadline during
+`ln_readlink` after 28 completed cases, leaving one case unrun. During this run the host was running
+unrelated VMs and builds, with a load average of about 38 on 24 CPUs and `some` CPU pressure averaging
+30%. The same suite took 17.9 s in §3.170. Bisecting by checking out the §3.170 sources gave 28.0 s for
+`users.lifecycle` against 26.8 s for `ae827cee` under the same load, so no source change slowed it. An
+explicit `--guest-timeout 180` rerun passed all 29 BusyBox cases in 53.0 s. The default deadline is unchanged.
+
+Serial production boots passed on x64 and RV64 Debug. ARM64 Debug failed `moss-process.elf
+monitor-probe` in `run-jcmxo8bf` and again in `run-91nfgx6q`. The new mlibc functions had shifted the
+static image. A build with two diagnostic `printf` calls passed (`run-sgt513dq`) with exactly three
+resident pages released, which matches the cold-page interval in the
+[userspace lesson](src/userspace/LESSONS.md#warm-the-measured-instruction-path-before-counting-free-pages).
+The probe now repeats its non-inlined resident-memory sequence and measures only the second pass.
+The exact three-page requirement is unchanged. Two ARM64 boots then passed.
+The x64 and RV64 production boots passed again with the change (`run-69w2_f29`, `run-mukiuln8`).
+After formatting, `users.libc` and `users.busybox` passed on all three Debug presets with
+`--guest-timeout 180` under the same host load. The Release presets built. Lint, Ruff, formatting
+and 244 host tests passed.
+
+The handlers make no durability promise. A durable filesystem must add writeback and device flushes.
+The reports are in `moss-flush172.tar.zst` (SHA-256 prefix `4896155cb353`).
+
 ## 4. 问题总表与当前状态
 
 | 编号 | 优先级 | 审计主题 | 当前状态与下一步 |

@@ -39,6 +39,7 @@ set(BUSYBOX_SOURCES
     coreutils/rmdir.c
     coreutils/sleep.c
     coreutils/sort.c
+    coreutils/sync.c
     coreutils/tee.c
     coreutils/test.c
     coreutils/test_ptr_hack.c

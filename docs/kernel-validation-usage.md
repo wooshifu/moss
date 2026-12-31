@@ -526,6 +526,12 @@ chain with the 41st and a cycle failing with `ELOOP`, creation through a danglin
 on removal, renaming a link, `lchown`, no-follow `utimensat` and exec through a link.
 `users.busybox/ln_readlink` checks `ln`, `ln -s`, `readlink`, link counts in `ls -ln` and a dangling link.
 
+`users.libc/flush_calls` checks [ADR-0077](adr/0077-complete-flushes-on-volatile-files.md). `fsync` and
+`fdatasync` succeed for a file and a directory, return `EINVAL` for a pipe and `/dev/null` and `EBADF`
+for a closed descriptor. `msync` succeeds on a shared file mapping whose byte is visible through
+`pread`. It rejects combined `MS_ASYNC` and `MS_SYNC`, unknown flags and an unaligned address with
+`EINVAL`, and an unmapped range with `ENOMEM`. `users.busybox/sync` runs the `sync` applet.
+
 The `users.timers` suite requires at least three CPUs. `absolute_sleep` and
 `invalid_arguments` check [native clock IDs](adr/0073-validate-native-clock-ids.md),
 including equal tick resolution, a single nanosecond word, unchanged outputs

@@ -1088,6 +1088,48 @@ static int links_runtime(void) {
   return rmdir("/link-chain") || rmdir("/link-dir") ? 21 : 37;
 }
 
+static int flush_runtime(void) {
+  // Volatile files have nothing to write back; pipes and devices still reject a flush (ADR-0077).
+  int fd = open("/flush-file", O_CREAT | O_EXCL | O_RDWR, 0644);
+  int dir = open("/", O_RDONLY);
+  int null = open("/dev/null", O_WRONLY);
+  int pipes[2];
+  if (fd < 0 || dir < 0 || null < 0 || pipe(pipes) || write(fd, "moss", 4) != 4 || fsync(fd) || fdatasync(fd) ||
+      fsync(dir)) {
+    return 1;
+  }
+  errno = 0;
+  if (fsync(pipes[0]) != -1 || errno != EINVAL || fdatasync(null) != -1 || errno != EINVAL) {
+    return 2;
+  }
+  errno = 0;
+  if (fsync(-1) != -1 || errno != EBADF) {
+    return 3;
+  }
+  sync();
+  // A shared mapping already uses the file's pages. Flag and alignment errors come first.
+  char *map = ftruncate(fd, 4096) ? MAP_FAILED : mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (map == MAP_FAILED) {
+    return 4;
+  }
+  map[0] = 'M';
+  char data = 0;
+  if (msync(map, 4096, MS_SYNC) || msync(map, 4096, MS_ASYNC | MS_INVALIDATE) || msync(map, 0, MS_SYNC) ||
+      pread(fd, &data, 1, 0) != 1 || data != 'M') {
+    return 5;
+  }
+  errno = 0;
+  if (msync(map, 4096, MS_SYNC | MS_ASYNC) != -1 || errno != EINVAL || msync(map + 1, 1, MS_SYNC) != -1 ||
+      errno != EINVAL || msync(map, 4096, 8) != -1 || errno != EINVAL) {
+    return 6;
+  }
+  errno = 0;
+  if (munmap(map, 4096) || msync(map, 4096, MS_SYNC) != -1 || errno != ENOMEM) {
+    return 7;
+  }
+  return close(fd) || close(dir) || close(null) || close(pipes[0]) || close(pipes[1]) || unlink("/flush-file") ? 8 : 37;
+}
+
 static int terminal_mode_matches(int fd, const struct termios *expected) {
   struct termios actual;
   return !tcgetattr(fd, &actual) && actual.c_iflag == expected->c_iflag && actual.c_oflag == expected->c_oflag &&
@@ -2914,6 +2956,9 @@ int main(int argc, char **argv) {
   }
   if (!strcmp(argv[1], "links")) {
     return links_runtime();
+  }
+  if (!strcmp(argv[1], "flush")) {
+    return flush_runtime();
   }
   if (!strcmp(argv[1], "umask-after-exec")) {
     return umask(0) == 027 ? 39 : 72;

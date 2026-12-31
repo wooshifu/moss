@@ -159,6 +159,7 @@ long sys_mmap(long addr, long length, long prot, long flags, long fd, long offse
 long sys_munmap(long addr, long length, long arg2, long arg3, long arg4, long arg5) noexcept;
 long sys_mprotect(long addr, long length, long prot, long arg3, long arg4, long arg5) noexcept;
 long sys_madvise(long addr, long length, long advice, long arg3, long arg4, long arg5) noexcept;
+long sys_msync(long addr, long length, long flags, long arg3, long arg4, long arg5) noexcept;
 long sys_brk(long addr, long arg1, long arg2, long arg3, long arg4, long arg5) noexcept;
 
 // Network communication - framework implementation

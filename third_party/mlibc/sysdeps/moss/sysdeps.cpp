@@ -766,6 +766,13 @@ int Sysdeps<Madvise>::operator()(void *address, size_t size, int advice) {
   static_assert(MADV_DONTNEED == 4);
   return error(syscall3(SYS_MADVISE, reinterpret_cast<long>(address), size, advice));
 }
+int Sysdeps<Msync>::operator()(void *address, size_t size, int flags) {
+  static_assert(MS_ASYNC == 1 && MS_INVALIDATE == 2 && MS_SYNC == 4);
+  return error(syscall3(SYS_MSYNC, reinterpret_cast<long>(address), static_cast<long>(size), flags));
+}
+int Sysdeps<Fsync>::operator()(int fd) { return error(syscall1(SYS_FSYNC, fd)); }
+int Sysdeps<Fdatasync>::operator()(int fd) { return error(syscall1(SYS_FDATASYNC, fd)); }
+void Sysdeps<Sync>::operator()() { (void)syscall0(SYS_SYNC); }
 int Sysdeps<AnonAllocate>::operator()(size_t size, void **out) {
   return sysdep<VmMap>(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, out);
 }

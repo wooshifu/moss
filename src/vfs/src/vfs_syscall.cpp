@@ -136,6 +136,12 @@ long do_futimens(void *fd_table_ptr, long fd, const u64 *times, AccessIdentity i
   return change_fd(fd_table_ptr, fd, [&](Inode &inode) { return utimens_locked(inode, times, identity); });
 }
 
+long do_fsync(void *fd_table_ptr, long fd) noexcept {
+  return change_fd(fd_table_ptr, fd, [](const Inode &inode) {
+    return inode.is_regular() || inode.is_directory() ? 0L : -static_cast<long>(VfsError::InvalidArg);
+  });
+}
+
 void do_clear_setid(void *fd_table_ptr, long fd, AccessIdentity identity) noexcept {
   auto *fdt = static_cast<FdTable *>(fd_table_ptr);
   auto file = identity.uid != 0 && fdt ? fdt->acquire_file(fd) : FileRef{};
