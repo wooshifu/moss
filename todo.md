@@ -73,11 +73,11 @@ See [synchronous I/O and sparse VM](moss-todo.md#3127-synchronous-io-and-sparse-
 and [ramfs resize and block polling](moss-todo.md#3128-ramfs-resize-and-block-polling-2026-12-30).
 [Catalog 113](moss-todo.md#3131-scheduler-fixture-isolation-and-integrated-matrix-2026-12-30) passed 3,480 QEMU cases, 306 CTest runs and nine 184-step production boots.
 See [private mappings and mount enumeration](moss-todo.md#3130-mount-enumeration-and-private-file-snapshots-2026-12-30). The earlier x64 scheduler guest exit remains unattributed.
-The catalog 108 flush failure and the [catalog 122 timeout](moss-todo.md#3140-pending-signals-and-interruptible-waits-2026-12-30) remain unattributed.
+Host write pressure reproduces the catalog 108 and [catalog 122](moss-todo.md#3140-pending-signals-and-interruptible-waits-2026-12-30) flush timeouts. See [§3.168](moss-todo.md#3168-virtio-flush-latency-under-host-write-pressure-2026-12-31).
 
 See [live shared growth](moss-todo.md#3141-live-shared-file-growth-and-resource-pressure-2026-12-30) and [console input and architectural return checks](moss-todo.md#3142-console-input-and-architectural-return-checks-2026-12-30) for the catalog 123 and 124 results.
 
-See [core stability and application recovery](moss-todo.md#3143-core-lifecycle-stability-and-application-recovery-2026-12-30) and [child adoption and exit](moss-todo.md#3144-child-adoption-and-exit-2026-12-30) for the initial adoption checks. The RV64 RelWithDebInfo flush timeout remains unresolved.
+See [core stability and application recovery](moss-todo.md#3143-core-lifecycle-stability-and-application-recovery-2026-12-30) and [child adoption and exit](moss-todo.md#3144-child-adoption-and-exit-2026-12-30) for the initial adoption checks. The RV64 RelWithDebInfo flush timeout matches the host flush delay in §3.168.
 See [catalog 125 stability](moss-todo.md#3145-stability-after-the-exit-changes-2026-12-30) and [catalog 126 stop wakeups and retained status](moss-todo.md#3146-adopted-stop-wakeups-and-retained-status-2026-12-30) for the separate RV64 Debug timeouts.
 See [catalog 126 stability](moss-todo.md#3147-core-and-application-stability-after-adoption-2026-12-30) and [firmware scenarios](moss-todo.md#3148-firmware-tables-and-the-rv64-timer-2026-12-30) for later checks.
 
@@ -416,7 +416,7 @@ ADR-0008～0033 中的实现记录不是完成声明；其强制服务迁移边�
 - [ ] **x64 端口完善**：复用已有 IDT、MMU、APIC、timer、context switch、SYSCALL、fault 和 AP startup；先完成 007/014/019 等跨架构契约，001 的页权限隔离已验收，不再从 boot stub 重写。
 - [ ] **RV64 端口完善**：复用已有 satp/trap/PLIC/SBI/context switch/ecall/HSM；先完成 007/009/014/019，按需求另增 AIA 等驱动。
 - [ ] **同 ISA 通用镜像扩展与真机验收**：已有低于 4 GiB 的多 RAM bank 分配；继续精确回收启动区、细粒度 RAM/MMIO 映射、更多启动协议/设备与真机固件交接，以不变镜像 hash 验收，不能退回 virt/板名编译矩阵。
-- [ ] **Persistent storage** — QEMU virtio-blk covers sector I/O, flush and bounded polling. Trace the remaining ARM64 and RV64 flush failures, including used index 9 at the deadline for 10 on both architectures. Verify Pi clock, pins, media and durability, then integrate caching and recovery. (§3.119, §3.128, §3.140–142, §3.144)
+- [ ] **Persistent storage** — QEMU virtio-blk covers sector I/O, flush and bounded polling. Host write pressure reproduced the ARM64 and RV64 flush timeouts. Requests now wait up to the 30 s Linux block default (§3.168). Verify Pi clock, pins, media and durability, then integrate caching and recovery. (§3.119, §3.128, §3.140–142, §3.144)
 - [ ] **网络设备与协议栈**：先完成 Pi USB 主机/LAN7800，再接内核 Ethernet/ARP/IP/UDP/TCP 与 socket 路径；virtio-net 仅是补充回归设备。
 - [ ] **隔离驱动资源契约**：按 ADR-0036 保留首批内核设备数据路径；后续隔离设备时补 capability 限定的 MMIO/端口、IRQ、DMA 与独占复位权限、用户态枚举/绑定及故障回收。不得把未约束 DMA 的用户驱动称为已隔离。
 - [ ] **userspace libc/ABI 兼容**：已集成静态 mlibc，BusyBox 和验证程序使用现有用户态运行时；继续按实际程序需求补 syscall/errno/启动契约与不支持能力的明确返回，不重复实现一套最小 libc。

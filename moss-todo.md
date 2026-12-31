@@ -4483,6 +4483,37 @@ all six when only `completion.reason` was changed to `invalid_sample` in memory.
 These are reporting checks, not performance acceptance. The retained
 `moss-lifetime139.gzzNpBGI.tar.zst` archive has SHA-256 prefix `41dfa6cd6624`.
 
+### 3.168 Virtio flush latency under host write pressure (2026-12-31)
+
+The `storage.virtio/sector_io` failures on ARM64 RelWithDebInfo (catalog 108), ARM64
+Release (catalog 124) and RV64 RelWithDebInfo (catalogs 122 and 125) all stopped at
+used index 9 while the flush was request 10.
+The guest counted a full second with no stalled clock samples. The traced retries in
+§3.142 measured host `fdatasync` at 5.925–734.232 ms and passed.
+
+At `f0c4d256`, four background `dd if=/dev/zero of=build/tmp/<run>/stress<n>.bin
+bs=4M count=64 conv=fsync` loops on the loop-mounted build filesystem reproduced
+the failure in all six ARM64 Debug runs (image `647b819c334e`). With the previous
+one-second completion deadline, all four RV64 RelWithDebInfo runs also failed.
+Every serial log shows the archived signature, for example `completion timeout
+ticks=10000000 frequency=10000000 stalled=0` and `op=4 expected=10 used=9`. Reset
+then succeeded without quarantine. Under the same load, a 512-byte host write with
+`conv=fdatasync` took 0.33–2.49 s. Eight of twelve probes exceeded one second.
+The unloaded ARM64 case took 0.02 s.
+
+QEMU completes a virtio flush only after the host `fdatasync`, so the driver reported
+a slow but healthy device as failed. [Request completions](src/drivers/virtio_blk/src/virtio_blk.cppm)
+now wait up to 30 seconds, the Linux block layer's default request timeout. Reset and
+capacity handshakes keep one second. Under the same load, six ARM64 Debug
+(`d24329c89173`), six RV64 Debug (`f9886715f950`) and four RV64 RelWithDebInfo
+runs passed. The cases took 1.61–4.51 s, so each flush outlasted the old deadline.
+
+Routine CTest still bounds each entry by 5 s. A host flush above about 4.5 s
+therefore remains a harness timeout. x64 has no virtio-mmio disk path. These QEMU
+runs do not measure SD card flush latency or physical durability. The reports are in
+`moss-virtio-flush168.tar.zst` (SHA-256 prefix `f1548f831a94`), under the
+`virtio-stress*`, `red-rv-rwdi*`, `fixed-stress-*` and `green-rv-rwdi*` directories.
+
 ## 4. 问题总表与当前状态
 
 | 编号 | 优先级 | 审计主题 | 当前状态与下一步 |

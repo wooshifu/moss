@@ -170,8 +170,8 @@ static_assert([] {
   return !poll_until(clock, [&] { return ++probes == 3; }, [] { return 110; }) && probes == 2;
 }());
 
-static bool poll(const char *phase, auto ready) noexcept {
-  PollDeadline clock{.start = hal::timer::read_counter(), .second = hal::timer::frequency()};
+static bool poll(const char *phase, auto ready, u64 seconds = 1) noexcept {
+  PollDeadline clock{.start = hal::timer::read_counter(), .second = hal::timer::frequency() * seconds};
   if (poll_until(clock, ready, [] { return hal::timer::read_counter(); })) {
     return true;
   }
@@ -405,7 +405,9 @@ VoidResult Device::transfer(Operation op, u64 lba, void *destination, const void
   queue.available.index = published;
   arch::io_barrier();
   write_reg(QueueNotify, 0);
-  if (!poll("completion", [&] { return queue.used.index != index_; })) {
+  // QEMU completes a flush only after host fdatasync, which took up to 2.49 s under write
+  // pressure. Requests use the Linux block layer's 30 s default; handshakes keep one second.
+  if (!poll("completion", [&] { return queue.used.index != index_; }, 30)) {
     logging::klog::error("virtio-blk op={} expected={} used={}", static_cast<u32>(op), published,
                          static_cast<u16>(queue.used.index));
     return stop(ErrorCode::Timeout);

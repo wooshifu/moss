@@ -25,3 +25,14 @@ with the `poll_until` assertions to check readiness on that final sample and
 bounded failure when the device remains busy. Run
 `uv run ctest --preset riscv64-relwithdebinfo-test -I 29,29 --output-on-failure`.
 The original logs cannot establish whether this race caused either flush failure.
+
+2026-12-31, reproduced at `f0c4d256`. Four background `dd bs=4M count=64 conv=fsync`
+loops on the build filesystem made every ARM64 Debug and RV64 RelWithDebInfo flush
+time out after a full second with used index 9 instead of 10 and no stalled samples.
+A 512-byte host `fdatasync` took 0.33–2.49 s under the same load. QEMU completes a
+flush only after that call, so the one-second deadline reported a healthy device as
+failed. Unloaded retries and the earlier traces finished their host flushes quickly.
+Request completions now wait up to the 30 s Linux block default. Run
+`uv run scripts/kernel_validation.py run --manifest build/<preset>/moss-artifacts.json
+--workload storage.virtio` during the same `dd` loops on both architectures. See
+[§3.168](../../../moss-todo.md#3168-virtio-flush-latency-under-host-write-pressure-2026-12-31).
