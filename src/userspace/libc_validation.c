@@ -13,10 +13,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/sysinfo.h>
 #include <sys/time.h>
+#include <sys/times.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -1128,6 +1130,103 @@ static int flush_runtime(void) {
     return 7;
   }
   return close(fd) || close(dir) || close(null) || close(pipes[0]) || close(pipes[1]) || unlink("/flush-file") ? 8 : 37;
+}
+
+static int limit_is(int resource, rlim_t soft, rlim_t hard) {
+  struct rlimit limit;
+  return !getrlimit(resource, &limit) && limit.rlim_cur == soft && limit.rlim_max == hard;
+}
+
+static long user_usec(int who) {
+  struct rusage usage;
+  return getrusage(who, &usage) || usage.ru_stime.tv_sec || usage.ru_stime.tv_usec
+             ? -1
+             : usage.ru_utime.tv_sec * 1000000L + usage.ru_utime.tv_usec;
+}
+
+static int resource_limits_runtime(void) {
+  // Defaults: 256 descriptors, no core dumps, the 8 MiB stack reservation and no other limits (ADR-0078).
+  struct rlimit limit;
+  errno = 0;
+  if (!limit_is(RLIMIT_NOFILE, 256, 256) || !limit_is(RLIMIT_CORE, 0, 0) || !limit_is(RLIMIT_STACK, 8 << 20, 8 << 20) ||
+      !limit_is(RLIMIT_CPU, RLIM_INFINITY, RLIM_INFINITY) || getrlimit(99, &limit) != -1 || errno != EINVAL) {
+    return 1;
+  }
+  // Unenforced limits accept only their current values.
+  limit = (struct rlimit){RLIM_INFINITY, RLIM_INFINITY};
+  errno = 0;
+  if (setrlimit(RLIMIT_CPU, &limit)) {
+    return 2;
+  }
+  limit.rlim_cur = 10;
+  errno = 0;
+  if (setrlimit(RLIMIT_CPU, &limit) != -1 || errno != EINVAL) {
+    return 2;
+  }
+  // A lower soft limit bounds new descriptor numbers and keeps open ones.
+  limit = (struct rlimit){16, 64};
+  if (dup2(0, 200) != 200 || setrlimit(RLIMIT_NOFILE, &limit) || !limit_is(RLIMIT_NOFILE, 16, 64)) {
+    return 3;
+  }
+  int last = -1, fd;
+  while ((fd = open("/dev/null", O_RDONLY)) >= 0) {
+    last = fd;
+  }
+  if (errno != EMFILE || last != 15 || fcntl(200, F_GETFD) < 0) {
+    return 4;
+  }
+  errno = 0;
+  if (fcntl(0, F_DUPFD, 16) != -1 || errno != EINVAL || dup2(0, 16) != -1 || errno != EBADF) {
+    return 5;
+  }
+  // Fork inherits the limit and exec keeps it. Only root raises the hard value.
+  pid_t child = fork();
+  if (!child) {
+    struct rlimit raised = {16, 128};
+    char *args[] = {"libc_validation", "rlimit-after-exec", NULL};
+    if (!setuid(99) && setrlimit(RLIMIT_NOFILE, &raised) == -1 && errno == EPERM) {
+      execve("/libc_validation.elf", args, NULL);
+    }
+    _exit(70);
+  }
+  if (wait_exit(child) != 39) {
+    return 6;
+  }
+  limit = (struct rlimit){32, 16};
+  errno = 0;
+  if (setrlimit(RLIMIT_NOFILE, &limit) != -1 || errno != EINVAL) {
+    return 7;
+  }
+  limit = (struct rlimit){256, 257};
+  errno = 0;
+  if (setrlimit(RLIMIT_NOFILE, &limit) != -1 || errno != EPERM) {
+    return 8;
+  }
+  limit = (struct rlimit){256, 256};
+  for (fd = 3; fd <= last; ++fd) {
+    close(fd);
+  }
+  if (close(200) || setrlimit(RLIMIT_NOFILE, &limit) || !limit_is(RLIMIT_NOFILE, 256, 256)) {
+    return 9;
+  }
+  // A reaped child adds its charged CPU to the parent's child usage; system time stays zero.
+  const long before = user_usec(RUSAGE_CHILDREN);
+  child = fork();
+  if (!child) {
+    struct timespec start, now;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    do {
+      clock_gettime(CLOCK_MONOTONIC, &now);
+    } while (user_usec(RUSAGE_SELF) < 20000 && now.tv_sec - start.tv_sec < 20);
+    _exit(user_usec(RUSAGE_SELF) >= 20000 ? 0 : 71);
+  }
+  struct tms usage;
+  if (before < 0 || wait_exit(child) != 0 || user_usec(RUSAGE_CHILDREN) < before + 20000 ||
+      user_usec(RUSAGE_SELF) <= 0 || times(&usage) <= 0 || usage.tms_cutime < 2 || usage.tms_cstime) {
+    return 10;
+  }
+  errno = 0;
+  return getrusage(1, &(struct rusage){0}) != -1 || errno != EINVAL || sysconf(_SC_CLK_TCK) != 100 ? 11 : 37;
 }
 
 static int terminal_mode_matches(int fd, const struct termios *expected) {
@@ -2959,6 +3058,12 @@ int main(int argc, char **argv) {
   }
   if (!strcmp(argv[1], "flush")) {
     return flush_runtime();
+  }
+  if (!strcmp(argv[1], "resource-limits")) {
+    return resource_limits_runtime();
+  }
+  if (!strcmp(argv[1], "rlimit-after-exec")) {
+    return limit_is(RLIMIT_NOFILE, 16, 64) ? 39 : 72;
   }
   if (!strcmp(argv[1], "umask-after-exec")) {
     return umask(0) == 027 ? 39 : 72;

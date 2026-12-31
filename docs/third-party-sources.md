@@ -95,6 +95,8 @@ The `setuid`, `setgid`, `seteuid` and `setegid` adapters use the production sysc
 the same directories as `faccessat`. `fchmodat` returns `ENOTSUP` for `AT_SYMLINK_NOFOLLOW`, as Linux does without
 `fchmodat2`. `lchown` and `utimensat` with `AT_SYMLINK_NOFOLLOW` pass native flag 1. `link`, `symlink` and
 `readlink` use the [ADR-0076](adr/0076-link-ramfs-names.md) slots.
+`getrlimit`, `setrlimit`, `getrusage` and `times` use the [ADR-0078](adr/0078-report-resource-limits-and-cpu-usage.md)
+slots. `sysconf(_SC_CLK_TCK)` returns 100, matching the `times` adapter.
 
 [Ordinary process groups](adr/0056-control-ordinary-process-groups-in-the-kernel.md) use
 `SYS_SETPGID` (slot 188) for both arguments. Slot 26 keeps its zero-argument behavior.

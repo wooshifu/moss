@@ -536,6 +536,16 @@ bool Process::change_id(CredentialId kind, u32 id) noexcept {
   return true;
 }
 
+u64 Process::cpu_time_ns() const noexcept {
+  u64 total = 0;
+  threads_.for_each([&](const ThreadEntry &entry) {
+    if (entry.thread) {
+      total += entry.thread->se.cpu_runtime_ns.load(moss::memory_order_relaxed);
+    }
+  });
+  return total;
+}
+
 void Process::monitor_snapshot(moss::abi::DomainInfo &info) const noexcept {
   info = {};
   info.sampled_ns = timer::TimerSubsystem::instance().now_ns();
@@ -1073,6 +1083,7 @@ void ProcessManager::publish_exit(Process &exiting, i32 exit_code, u32 terminati
   if (g_scheduler) {
     g_scheduler->dequeue_task(cur);
   }
+  proc->record_exit_cpu();
 
   // Release descriptors before publishing exit: other processes must observe
   // pipe EOF and recover file-pool capacity without first reaping this zombie.

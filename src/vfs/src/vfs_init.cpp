@@ -431,6 +431,8 @@ FdTable *FdTable::clone() const noexcept {
     table->set_working_directory(cwd_);
   }
   containers::LockGuard<containers::IrqSpinLock> guard(lock_);
+  table->limit_ = limit_;
+  table->limit_max_ = limit_max_;
   for (u32 i = 0; i < MAX_FDS; ++i) {
     if (fds_[i] != nullptr) {
       table->fds_[i] = fds_[i];

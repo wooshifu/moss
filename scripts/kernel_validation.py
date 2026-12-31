@@ -293,7 +293,15 @@ CATALOG = {
     ],
     "users.lifecycle": ["core_paths_recovery"],
     "users.applications": ["core_application_recovery"],
-    "users.libc": ["static_runtime", "filesystem_permissions", "file_modes", "file_times", "links", "flush_calls"],
+    "users.libc": [
+        "static_runtime",
+        "filesystem_permissions",
+        "file_modes",
+        "file_times",
+        "links",
+        "flush_calls",
+        "resource_limits",
+    ],
     "users.sysinfo": ["snapshot", "affinity", "memory", "commands"],
     "users.exec": [
         "rejects_invalid_entry",
@@ -357,6 +365,7 @@ CATALOG = {
         "touch_date",
         "ln_readlink",
         "sync",
+        "ulimit_times",
     ],
     "users.timers": [
         "relative_sleep",
@@ -489,8 +498,8 @@ CATALOG = {
         )
     },
 }
-# File flushes on volatile files gained users.libc and users.busybox cases.
-CATALOG_VERSION = 144
+# Resource limits and CPU usage gained users.libc and users.busybox cases.
+CATALOG_VERSION = 145
 FUNCTIONAL = [
     "drivers",
     "storage",

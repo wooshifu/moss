@@ -4630,6 +4630,28 @@ and 244 host tests passed.
 The handlers make no durability promise. A durable filesystem must add writeback and device flushes.
 The reports are in `moss-flush172.tar.zst` (SHA-256 prefix `4896155cb353`).
 
+### 3.173 Resource limits and CPU usage (2026-12-31)
+
+[ADR-0078](docs/adr/0078-report-resource-limits-and-cpu-usage.md) replaces the `ENOSYS` handlers
+for `getrlimit`, `setrlimit`, `getrusage` and `times`. The descriptor table enforces `RLIMIT_NOFILE`
+for new descriptors, `F_DUPFD` and `dup2`, and fork copies the limit. Other limits report fixed
+values and refuse changes. Processes record charged CPU at exit, and `wait` adds a reaped child's
+total to its parent. All CPU time is reported as user time because Moss does not yet split it
+by mode. mlibc reports 100 clock ticks per second.
+
+Catalog 145 adds `users.libc/resource_limits` and `users.busybox/ulimit_times`. On top of
+`07e12c94`, the default selections with `--guest-timeout 180` passed 409 ARM64 Debug, 404 x64 Debug and
+404 RV64 Debug cases with validation images `7a811ae94a7c`, `dbffc66ad61a` and `548f5a4a37bb`.
+The longer guest deadline matched the §3.172 host load, with a load average of about 33. Serial
+production boots passed on all three Debug presets (`run-2c6oia7q`, `run-ikj173s9`, `run-f2y48ipc`).
+Lint then required designated initializers and an assignment outside an `if` condition. After those
+changes, `users.libc`, `users.busybox` and `vfs` passed again on all three architectures. The Release
+presets built, and Ruff, formatting and 244 host tests passed.
+
+User and system time are not separated, automatically reaped children are not counted, and `wait4`
+does not yet return usage. Pi runs remain open. The reports are in `moss-limits173.tar.zst`
+(SHA-256 prefix `d4a1cba6d7a8`).
+
 ## 4. 问题总表与当前状态
 
 | 编号 | 优先级 | 审计主题 | 当前状态与下一步 |

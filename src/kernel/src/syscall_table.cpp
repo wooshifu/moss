@@ -2398,6 +2398,7 @@ long sys_wait4(long wait_pid, long wstatus_addr, long options, long /*unused*/, 
       // Commit reaping only after copyout succeeds. EFAULT must leave the
       // exit status available for a retry with a valid userspace destination.
       proc->remove_child(zombie_pid);
+      proc->add_reaped_child_cpu(*zombie);
       (void)g_process_manager->terminate_process(zombie_pid, child_exit_code);
 
       return static_cast<long>(result_pid);
@@ -3133,6 +3134,102 @@ long sys_umask(long mask, long /*unused*/, long /*unused*/, long /*unused*/, lon
                long /*unused*/) noexcept {
   auto proc = process::current_process();
   return proc ? static_cast<long>(proc->exchange_umask(static_cast<u32>(mask))) : -errc::ESRCH;
+}
+
+// ADR-0078 native resource limits: soft then hard, all ones meaning unlimited.
+struct NativeLimit {
+  u64 soft, hard;
+};
+static constexpr long RLIMIT_STACK_ID = 3, RLIMIT_CORE_ID = 4, RLIMIT_NOFILE_ID = 7, RLIMIT_COUNT = 16;
+static constexpr u64 RLIM_UNLIMITED = ~0ULL;
+
+static bool resource_limit(long resource, vfs::FdTable &files, NativeLimit &limit) noexcept {
+  if (resource < 0 || resource >= RLIMIT_COUNT) {
+    return false;
+  }
+  if (resource == RLIMIT_NOFILE_ID) {
+    u32 soft = 0, hard = 0;
+    files.limits(soft, hard);
+    limit = {.soft = soft, .hard = hard};
+  } else if (resource == RLIMIT_CORE_ID) {
+    limit = {.soft = 0, .hard = 0}; // Moss writes no core dumps.
+  } else if (resource == RLIMIT_STACK_ID) {
+    limit = {.soft = process::user_layout::STACK_MAX, .hard = process::user_layout::STACK_MAX};
+  } else {
+    limit = {.soft = RLIM_UNLIMITED, .hard = RLIM_UNLIMITED};
+  }
+  return true;
+}
+
+long sys_getrlimit(long resource, long limit_addr, long /*unused*/, long /*unused*/, long /*unused*/,
+                   long /*unused*/) noexcept {
+  auto proc = process::current_process();
+  auto *files = proc ? static_cast<vfs::FdTable *>(proc->fd_table()) : nullptr;
+  NativeLimit limit{};
+  if (!files || !resource_limit(resource, *files, limit)) {
+    return -errc::EINVAL;
+  }
+  return copy_to_user(static_cast<u64>(limit_addr), &limit, sizeof(limit)) < 0 ? -errc::EFAULT : 0;
+}
+
+// Only RLIMIT_NOFILE is enforced; other limits accept their current values unchanged.
+long sys_setrlimit(long resource, long limit_addr, long /*unused*/, long /*unused*/, long /*unused*/,
+                   long /*unused*/) noexcept {
+  auto proc = process::current_process();
+  auto *files = proc ? static_cast<vfs::FdTable *>(proc->fd_table()) : nullptr;
+  NativeLimit current{}, requested{};
+  if (!files || !resource_limit(resource, *files, current)) {
+    return -errc::EINVAL;
+  }
+  if (copy_from_user(&requested, static_cast<u64>(limit_addr), sizeof(requested)) < 0) {
+    return -errc::EFAULT;
+  }
+  if (requested.soft > requested.hard) {
+    return -errc::EINVAL;
+  }
+  if (resource != RLIMIT_NOFILE_ID) {
+    return requested.soft == current.soft && requested.hard == current.hard ? 0 : -errc::EINVAL;
+  }
+  if (requested.hard > vfs::MAX_FDS || (requested.hard > current.hard && proc->credentials().euid != 0)) {
+    return -errc::EPERM;
+  }
+  files->set_limit(static_cast<u32>(requested.soft), static_cast<u32>(requested.hard));
+  return 0;
+}
+
+// User and system CPU nanoseconds. All charged time counts as user time (ADR-0078).
+struct NativeUsage {
+  u64 user_ns, system_ns;
+};
+
+long sys_getrusage(long who, long usage_addr, long /*unused*/, long /*unused*/, long /*unused*/,
+                   long /*unused*/) noexcept {
+  constexpr long RUSAGE_SELF = 0, RUSAGE_CHILDREN = -1;
+  auto proc = process::current_process();
+  if (!proc) {
+    return -errc::ESRCH;
+  }
+  if (who != RUSAGE_SELF && who != RUSAGE_CHILDREN) {
+    return -errc::EINVAL;
+  }
+  const NativeUsage usage{.user_ns = who == RUSAGE_SELF ? proc->cpu_time_ns() : proc->children_cpu_ns(),
+                          .system_ns = 0};
+  return copy_to_user(static_cast<u64>(usage_addr), &usage, sizeof(usage)) < 0 ? -errc::EFAULT : 0;
+}
+
+long sys_times(long times_addr, long /*unused*/, long /*unused*/, long /*unused*/, long /*unused*/,
+               long /*unused*/) noexcept {
+  struct {
+    u64 user_ns, system_ns, children_user_ns, children_system_ns, uptime_ns;
+  } times{};
+  auto proc = process::current_process();
+  if (!proc) {
+    return -errc::ESRCH;
+  }
+  times.user_ns = proc->cpu_time_ns();
+  times.children_user_ns = proc->children_cpu_ns();
+  times.uptime_ns = timer::TimerSubsystem::instance().now_ns();
+  return copy_to_user(static_cast<u64>(times_addr), &times, sizeof(times)) < 0 ? -errc::EFAULT : 0;
 }
 
 // Copy two native nanosecond times; a null array selects the current time for both (ADR-0075).
@@ -4355,10 +4452,10 @@ const SyscallDescriptor SYSCALL_TABLE[static_cast<int>(SyscallNumber::MAX_SYSCAL
     // === 系统信息和控制 (110-129) ===
     {"uname", handlers::sys_uname, 1, true, "Read native system identity"},
     {"topinfo", handlers::sys_topinfo, 1, true, "Get system/process info for top"},
-    {"getrlimit", handlers::sys_not_implemented, 2, false, "获取资源限制"},
-    {"setrlimit", handlers::sys_not_implemented, 2, false, "设置资源限制"},
-    {"getrusage", handlers::sys_not_implemented, 2, false, "获取资源使用情况"},
-    {"times", handlers::sys_not_implemented, 1, false, "获取进程时间"},
+    {"getrlimit", handlers::sys_getrlimit, 2, true, "Read a resource limit"},
+    {"setrlimit", handlers::sys_setrlimit, 2, true, "Set a resource limit"},
+    {"getrusage", handlers::sys_getrusage, 2, true, "Read CPU usage"},
+    {"times", handlers::sys_times, 1, true, "Read process and child CPU times"},
     {"ptrace", handlers::sys_not_implemented, 4, false, "进程跟踪"},
     {"syslog", handlers::sys_not_implemented, 3, false, "系统日志"},
     {"reboot", handlers::sys_not_implemented, 4, false, "系统重启"},

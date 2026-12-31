@@ -11,9 +11,11 @@
 #include <string.h>
 #include <sys/auxv.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/sysinfo.h>
+#include <sys/times.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -478,6 +480,9 @@ int Sysdeps<Sysinfo>::operator()(struct sysinfo *out) {
 }
 int Sysdeps<Sysconf>::operator()(int number, long *out) {
   switch (number) {
+  case _SC_CLK_TCK:
+    *out = 100; // ADR-0078: times() reports hundredths of a second.
+    return 0;
   case _SC_NPROCESSORS_CONF:
   case _SC_NPROCESSORS_ONLN:
   case _SC_PHYS_PAGES:
@@ -771,6 +776,41 @@ int Sysdeps<Msync>::operator()(void *address, size_t size, int flags) {
   return error(syscall3(SYS_MSYNC, reinterpret_cast<long>(address), static_cast<long>(size), flags));
 }
 int Sysdeps<Fsync>::operator()(int fd) { return error(syscall1(SYS_FSYNC, fd)); }
+// Native limits are two u64 values, soft then hard; all ones matches RLIM_INFINITY (ADR-0078).
+int Sysdeps<GetRlimit>::operator()(int resource, struct rlimit *limit) {
+  static_assert(sizeof(rlim_t) == 8 && RLIM_INFINITY == ~rlim_t{});
+  unsigned long native[2];
+  if (int e = error(syscall2(SYS_GETRLIMIT, resource, reinterpret_cast<long>(native))))
+    return e;
+  limit->rlim_cur = native[0];
+  limit->rlim_max = native[1];
+  return 0;
+}
+int Sysdeps<SetRlimit>::operator()(int resource, const struct rlimit *limit) {
+  const unsigned long native[2] = {limit->rlim_cur, limit->rlim_max};
+  return error(syscall2(SYS_SETRLIMIT, resource, reinterpret_cast<long>(native)));
+}
+int Sysdeps<GetRusage>::operator()(int scope, struct rusage *usage) {
+  unsigned long native[2];
+  if (int e = error(syscall2(SYS_GETRUSAGE, scope, reinterpret_cast<long>(native))))
+    return e;
+  memset(usage, 0, sizeof(*usage));
+  usage->ru_utime = {static_cast<time_t>(native[0] / 1000000000), static_cast<suseconds_t>(native[0] % 1000000000 / 1000)};
+  usage->ru_stime = {static_cast<time_t>(native[1] / 1000000000), static_cast<suseconds_t>(native[1] % 1000000000 / 1000)};
+  return 0;
+}
+int Sysdeps<Times>::operator()(struct tms *tms, clock_t *out) {
+  constexpr unsigned long tick_ns = 1000000000 / 100;
+  unsigned long native[5];
+  if (int e = error(syscall1(SYS_TIMES, reinterpret_cast<long>(native))))
+    return e;
+  tms->tms_utime = static_cast<clock_t>(native[0] / tick_ns);
+  tms->tms_stime = static_cast<clock_t>(native[1] / tick_ns);
+  tms->tms_cutime = static_cast<clock_t>(native[2] / tick_ns);
+  tms->tms_cstime = static_cast<clock_t>(native[3] / tick_ns);
+  *out = static_cast<clock_t>(native[4] / tick_ns);
+  return 0;
+}
 int Sysdeps<Fdatasync>::operator()(int fd) { return error(syscall1(SYS_FDATASYNC, fd)); }
 void Sysdeps<Sync>::operator()() { (void)syscall0(SYS_SYNC); }
 int Sysdeps<AnonAllocate>::operator()(size_t size, void **out) {

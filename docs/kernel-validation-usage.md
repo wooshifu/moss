@@ -532,6 +532,14 @@ for a closed descriptor. `msync` succeeds on a shared file mapping whose byte is
 `pread`. It rejects combined `MS_ASYNC` and `MS_SYNC`, unknown flags and an unaligned address with
 `EINVAL`, and an unmapped range with `ENOMEM`. `users.busybox/sync` runs the `sync` applet.
 
+`users.libc/resource_limits` checks [ADR-0078](adr/0078-report-resource-limits-and-cpu-usage.md).
+It reads the default limits and unknown resources. It refuses changes to unenforced limits and lowers
+`RLIMIT_NOFILE` while descriptor 200 stays open. The case checks `EMFILE` at the new soft limit,
+`F_DUPFD` and `dup2` bounds, inheritance through fork and exec, refused unprivileged raises, invalid
+orderings and the 256 ceiling. A child burns 20 ms of charged CPU, and the parent's child usage and
+`times` then include it. System time remains zero. `users.busybox/ulimit_times` runs ash's `ulimit`
+and `times` builtins.
+
 The `users.timers` suite requires at least three CPUs. `absolute_sleep` and
 `invalid_arguments` check [native clock IDs](adr/0073-validate-native-clock-ids.md),
 including equal tick resolution, a single nanosecond word, unchanged outputs

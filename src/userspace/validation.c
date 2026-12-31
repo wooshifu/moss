@@ -740,7 +740,9 @@ void _start(long argc, const char **argv) {
         "/busybox.elf cat /ln-hard && ! /busybox.elf cat /ln-soft 2>/dev/null && /busybox.elf rm /ln-hard /ln-soft && "
         "printf 'links ok\\n' && exit 37; exit 98",
         "printf 'data\\n' > /sync-file && /busybox.elf sync && /busybox.elf rm /sync-file && "
-        "printf 'sync ok\\n' && exit 37; exit 98"};
+        "printf 'sync ok\\n' && exit 37; exit 98",
+        // ash's ulimit sets both values; times output depends on load, so only its status is checked.
+        "ulimit -n && ulimit -n 32 && ulimit -n && times >/dev/null && printf 'limits ok\\n' && exit 37; exit 98"};
     // Keep fixture order aligned with the kernel and host users.busybox catalogs.
     // Exact stdout and the existing exit marker must both match for each applet.
     const char *expected[] = {
@@ -752,7 +754,7 @@ void _start(long argc, const char **argv) {
         "rmdir ok\n", "Moss\nmoss\nMoss\n", "kill ok\n",
         "/find-work/keep.txt\n/find-work/drop.log\n/find-work/keep.txt\n/find-work/keep.txt\n",
         "find restrictions ok\n", "-rwsr-x---\n-rwxr-x--- 7 9\n-rwxr-sr--\n", "2030-01-02 03:04:05\n2031-02-03\n",
-        "/ln-file\nmoss\n2\nlrwxrwxrwx\nmoss\nlinks ok\n", "sync ok\n"};
+        "/ln-file\nmoss\n2\nlrwxrwxrwx\nmoss\nlinks ok\n", "sync ok\n", "256\n32\nlimits ok\n"};
     _Static_assert(sizeof(scripts) / sizeof(scripts[0]) == sizeof(expected) / sizeof(expected[0]),
                    "Every BusyBox fixture needs exact expected stdout");
     for (long test = 0; test < (long)(sizeof(scripts) / sizeof(scripts[0])); ++test) {
@@ -802,7 +804,8 @@ void _start(long argc, const char **argv) {
     }
     control(3, 0, 0);
   } else if (mode == 20 || mode == 26) {
-    const char *libc_programs[] = {"runtime", "permissions", "file-modes", "file-times", "links", "flush"};
+    const char *libc_programs[] = {"runtime", "permissions", "file-modes",     "file-times",
+                                   "links",   "flush",       "resource-limits"};
     const char *system_programs[] = {"system-snapshot", "system-affinity", "system-memory", "system-commands"};
     const char **programs = mode == 20 ? libc_programs : system_programs;
     const long count = mode == 20 ? sizeof(libc_programs) / sizeof(libc_programs[0])

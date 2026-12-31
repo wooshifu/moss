@@ -1038,6 +1038,9 @@ private:
   Credentials credentials_{};
   // File creation mask (ADR-0074); only its permission bits are stored.
   moss::atomic<u32> umask_{022};
+  // ADR-0078: charged CPU of this process once it exits, and of its reaped descendants.
+  moss::atomic<u64> exit_cpu_ns_{0};
+  moss::atomic<u64> children_cpu_ns_{0};
 
 public:
   Process(ProcessId pid, ProcessId parent = INVALID_PROCESS_ID,
@@ -1115,6 +1118,13 @@ public:
   }
   [[nodiscard]] u32 umask() const noexcept { return umask_.load(); }
   [[nodiscard]] u32 exchange_umask(u32 mask) noexcept { return umask_.exchange(mask & 0777U); }
+  /// Charged CPU nanoseconds of the live threads; the running slice since the last charge is excluded.
+  [[nodiscard]] u64 cpu_time_ns() const noexcept;
+  [[nodiscard]] u64 children_cpu_ns() const noexcept { return children_cpu_ns_.load(); }
+  void record_exit_cpu() noexcept { exit_cpu_ns_.store(cpu_time_ns()); }
+  void add_reaped_child_cpu(const Process &child) noexcept {
+    (void)children_cpu_ns_.fetch_add(child.exit_cpu_ns_.load() + child.children_cpu_ns_.load());
+  }
   // Set-ID images replace the effective IDs before both are saved (ADR-0074).
   void save_exec_credentials(containers::Optional<u32> user = {}, containers::Optional<u32> group = {}) noexcept {
     containers::LockGuard<containers::IrqSpinLock> guard(monitor_lock_);

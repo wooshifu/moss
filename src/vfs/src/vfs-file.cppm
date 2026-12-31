@@ -198,7 +198,7 @@ public:
     if (!file) {
       return -static_cast<long>(VfsError::BadFd);
     }
-    if (minimum < 0 || minimum >= MAX_FDS) {
+    if (minimum < 0 || minimum >= limit_) {
       return -static_cast<long>(VfsError::InvalidArg);
     }
     const long fd = find_free_fd(static_cast<u32>(minimum));
@@ -215,12 +215,12 @@ public:
   /// An unfinished open owns its reserved slot: return -EBUSY, do not steal it.
   /// Returns fd on success.
   long duplicate_to(long source, long fd) noexcept {
-    if (fd < 0 || fd >= MAX_FDS) {
-      return -static_cast<long>(VfsError::BadFd);
-    }
     File *previous = nullptr;
     {
       containers::LockGuard<containers::IrqSpinLock> guard(lock_);
+      if (fd < 0 || fd >= limit_) {
+        return -static_cast<long>(VfsError::BadFd);
+      }
       auto *file = lookup_file(source);
       if (!file) {
         return -static_cast<long>(VfsError::BadFd);
@@ -297,6 +297,18 @@ public:
     return 0;
   }
 
+  // RLIMIT_NOFILE (ADR-0078): the soft value bounds new descriptor numbers; open ones stay.
+  void limits(u32 &soft, u32 &hard) const noexcept {
+    containers::LockGuard<containers::IrqSpinLock> guard(lock_);
+    soft = limit_;
+    hard = limit_max_;
+  }
+  void set_limit(u32 soft, u32 hard) noexcept {
+    containers::LockGuard<containers::IrqSpinLock> guard(lock_);
+    limit_ = soft;
+    limit_max_ = hard;
+  }
+
 private:
   void close_matching(bool cloexec_only) noexcept {
     u32 fd = 0;
@@ -320,7 +332,7 @@ private:
   }
 
   [[nodiscard]] long find_free_fd(u32 minimum) const noexcept {
-    for (u32 fd = minimum; fd < MAX_FDS; ++fd) {
+    for (u32 fd = minimum; fd < limit_; ++fd) {
       if (!fds_[fd] && !reserved_[fd]) {
         return static_cast<long>(fd);
       }
@@ -332,6 +344,7 @@ private:
   }
   mutable containers::IrqSpinLock lock_;
   Dentry *cwd_ = nullptr; // nullptr selects the mounted namespace root.
+  u32 limit_ = MAX_FDS, limit_max_ = MAX_FDS;
   File *fds_[MAX_FDS] = {};
   bool cloexec_[MAX_FDS] = {};
   bool reserved_[MAX_FDS] = {};
